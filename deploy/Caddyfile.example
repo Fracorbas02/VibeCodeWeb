@@ -1,0 +1,56 @@
+# ============================================================================
+# Caddyfile.example — VibeCodeWeb derrière Caddy (TLS automatique Let's Encrypt)
+#
+# Pourquoi un reverse proxy TLS : l'interface pilote un agent qui exécute du
+# code sur le serveur. Le token, le cookie de session et le contenu des
+# conversations transitent entre le navigateur et le VPS : ils doivent être
+# chiffrés (HTTPS) et le port applicatif 8787 ne doit JAMAIS être ouvert
+# directement (docs/DEPLOY.md §6).
+#
+# Installation (voir docs/DEPLOY.md §5) :
+#   sudo apt install caddy
+#   sudo cp deploy/Caddyfile.example /etc/caddy/Caddyfile
+#   # éditer : remplacer vibe.example.com par votre domaine (DNS A/AAAA → IP du VPS)
+#   sudo systemctl reload caddy
+#   curl -s https://vibe.example.com/api/health     # → {"ok":true}
+#
+# Caddy écoute sur 443 avec certificat Let's Encrypt automatique et redirige
+# le HTTP (80) vers HTTPS. Il proxifie uniquement vers 127.0.0.1:8787.
+# ============================================================================
+
+vibe.example.com {
+	# ← remplacer par votre nom de domaine (enregistrements DNS A/AAAA → IP de ce VPS ;
+	#   pour un test local, "localhost" convient — certificat auto-signé interne)
+
+	# Journaux d'accès : par défaut Caddy les envoie sur stderr (visibles via
+	# `journalctl -u caddy`). Pour un fichier dédié (fail2ban, DEPLOY.md §9),
+	# décommentez :
+	# log {
+	#     output file /var/log/caddy/vibe.example.com.access.log
+	# }
+
+	# --- SSE : flux continus du chat et des équipes (v3) -------------------
+	# GET /api/sessions/:id/stream (chat) et GET /api/teams/:id/stream
+	# (transcript live des équipes multi-agents).
+	# Connexion longue durée : flush immédiat, buffers désactivés, AUCUN
+	# timeout de lecture/écriture. L'app envoie de toute façon un heartbeat
+	# toutes les 25 s. Sans flush_interval -1, le navigateur ne recevrait
+	# les événements qu'à la fermeture de la connexion.
+	@sse path /api/sessions/*/stream /api/teams/*/stream
+	handle @sse {
+		reverse_proxy 127.0.0.1:8787 {
+			flush_interval -1
+			transport http {
+				read_buffer 0
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	# --- Tout le reste (UI statique + /api/*) ------------------------------
+	handle {
+		encode gzip zstd
+		reverse_proxy 127.0.0.1:8787
+	}
+}

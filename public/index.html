@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
+<title>VibeCodeWeb — console Vibe</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- Écran de connexion (visible tant que /api/* renvoie 401) -->
+<div id="login-view" hidden>
+  <div class="login-box">
+    <div class="login-logo"><span class="brand-mark">◆</span> VibeCodeWeb</div>
+    <p class="login-sub">Console d’administration du harnais Vibe</p>
+    <form id="login-form" autocomplete="off">
+      <label for="login-token">Jeton d’accès</label>
+      <input type="password" id="login-token" name="token" required autocomplete="current-password" placeholder="VIBECODEWEB_TOKEN">
+      <button type="submit" id="login-submit" class="primary">Se connecter</button>
+      <p id="login-error" class="banner error" hidden></p>
+    </form>
+  </div>
+</div>
+
+<!-- Application -->
+<div id="app" hidden>
+  <header id="topbar">
+    <span class="brand"><span class="brand-mark">◆</span> VibeCodeWeb</span>
+    <nav id="nav">
+      <a data-route="#/chat" href="#/chat">Chat</a>
+      <a data-route="#/teams" href="#/teams">Équipes</a>
+      <a data-route="#/agents" href="#/agents">Agents</a>
+      <a data-route="#/settings" href="#/settings">Réglages</a>
+    </nav>
+    <span class="topbar-right">
+      <span id="model-badge" class="badge model" title="Modèle actif">—</span>
+      <button type="button" id="logout-btn">Déconnexion</button>
+    </span>
+  </header>
+  <div id="banner" class="banner" hidden></div>
+
+  <div id="layout">
+    <!-- Barre latérale façon Hermes : sections SESSIONS et ÉQUIPES -->
+    <aside id="sidebar">
+      <section class="side-section">
+        <div class="side-head">
+          <span class="side-title">Sessions</span>
+          <button type="button" id="new-session-btn" class="primary">+ New session</button>
+        </div>
+        <input type="search" id="session-search" placeholder="Rechercher une session…" aria-label="Rechercher une session">
+        <ul id="session-list" class="side-list"></ul>
+      </section>
+      <section class="side-section">
+        <div class="side-head">
+          <span class="side-title">Équipes</span>
+        </div>
+        <ul id="team-list" class="side-list"></ul>
+      </section>
+    </aside>
+
+    <main id="content">
+      <!-- Vue chat -->
+      <section id="chat-view">
+        <div class="chat-header"><h2 id="session-title">Aucune session sélectionnée</h2></div>
+        <div id="chat-log" aria-live="polite"><p class="empty">Créez une session (« + New session ») ou sélectionnez-en une dans la barre latérale.</p></div>
+        <form id="composer">
+          <textarea id="composer-input" rows="1" placeholder="Message pour vibe… (Entrée : envoyer · Maj+Entrée : saut de ligne)"></textarea>
+          <div class="composer-btns">
+            <button type="submit" id="composer-send" class="primary">Envoyer</button>
+            <button type="button" id="composer-stop" class="danger" hidden>Stop</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Vue équipes -->
+      <section id="view-teams" class="view" hidden>
+        <div id="team-list-view">
+          <h2>Équipes multi-agents</h2>
+          <div id="team-cards" class="card-list"></div>
+          <form id="team-form" class="panel">
+            <h3>Nouvelle équipe</h3>
+            <div class="form-grid">
+              <label for="team-name">Nom</label>
+              <input type="text" id="team-name" required maxlength="80" placeholder="équipe-recherche">
+              <label for="team-task">Tâche commune</label>
+              <textarea id="team-task" rows="3" required maxlength="4000" placeholder="Décrivez la tâche à accomplir collectivement…"></textarea>
+              <label for="team-members">Membres</label>
+              <div id="team-members" class="member-picker"></div>
+              <label for="team-maxrounds">Tours max (1–20)</label>
+              <input type="number" id="team-maxrounds" min="1" max="20" value="6">
+            </div>
+            <div class="btn-row">
+              <button type="submit" id="team-create" class="primary">Créer l’équipe</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Vue détail d'une équipe : transcript live façon chat de groupe -->
+        <div id="team-view" hidden>
+          <div class="team-head">
+            <button type="button" id="team-back">← Équipes</button>
+            <div class="team-head-info">
+              <h2 id="team-view-title">Équipe</h2>
+              <p id="team-view-task" class="dim"></p>
+            </div>
+            <span id="team-status" class="badge st-idle">idle</span>
+            <div class="btn-row">
+              <button type="button" id="team-run-btn" class="primary">Lancer</button>
+              <button type="button" id="team-stop-btn" class="danger" hidden>Stop</button>
+              <button type="button" id="team-delete-btn" class="danger">Supprimer</button>
+            </div>
+          </div>
+          <div id="team-members-view" class="badge-row"></div>
+          <div id="team-transcript" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- Vue agents : locaux (vibe) + managés (Mistral) -->
+      <section id="view-agents" class="view" hidden>
+        <h2>Agents</h2>
+
+        <div class="panel">
+          <h3>Agents locaux (vibe)</h3>
+          <p class="dim" id="agent-context-note">Fichiers TOML de <code>~/.vibe/agents/</code> — contexte auto <code>~/.vibecodeweb/agents/&lt;nom&gt;</code>.</p>
+          <div class="agents-layout">
+            <div class="agents-side">
+              <button type="button" id="agent-new" class="primary">+ Nouvel agent</button>
+              <ul id="agent-list" class="side-list"></ul>
+            </div>
+            <div class="agent-panel">
+              <label for="agent-name">Nom de l’agent (fichier ~/.vibe/agents/&lt;nom&gt;.toml)</label>
+              <input type="text" id="agent-name" maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="mon-agent">
+              <label for="agent-editor">Définition TOML</label>
+              <textarea id="agent-editor" rows="18" spellcheck="false" placeholder="# définition de l’agent"></textarea>
+              <div class="btn-row">
+                <button type="button" id="agent-save" class="primary">Enregistrer</button>
+                <button type="button" id="agent-delete" class="danger">Supprimer</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Agents managés Mistral (Studio Agents API)</h3>
+          <p id="mistral-status" class="dim">Vérification de la configuration…</p>
+          <div id="mistral-agent-list" class="card-list"></div>
+          <form id="mistral-form">
+            <h3>Créer un agent managé</h3>
+            <div class="form-grid">
+              <label for="ma-name">Nom</label>
+              <input type="text" id="ma-name" required maxlength="80" placeholder="veille-techno">
+              <label for="ma-description">Description</label>
+              <input type="text" id="ma-description" maxlength="300">
+              <label for="ma-model">Modèle</label>
+              <select id="ma-model"></select>
+              <label for="ma-instructions">Instructions (system prompt)</label>
+              <textarea id="ma-instructions" rows="4" placeholder="Tu es un assistant…"></textarea>
+              <label for="ma-connectors">Connecteurs</label>
+              <select id="ma-connectors" multiple size="5"></select>
+              <label for="ma-tools">Outils builtin</label>
+              <div id="ma-tools" class="check-row">
+                <label class="check"><input type="checkbox" value="web_search"> web_search</label>
+                <label class="check"><input type="checkbox" value="code_interpreter"> code_interpreter</label>
+                <label class="check"><input type="checkbox" value="image_generation"> image_generation</label>
+              </div>
+            </div>
+            <div class="btn-row">
+              <button type="submit" id="ma-submit" class="primary">Créer l’agent</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Vue réglages : réglages globaux + MCP + méta + audit -->
+      <section id="view-settings" class="view" hidden>
+        <h2>Réglages</h2>
+        <form id="settings-form" class="panel">
+          <h3>Choix appliqués automatiquement aux nouvelles sessions</h3>
+          <div class="form-grid">
+            <label for="set-model">Modèle par défaut</label>
+            <select id="set-model"></select>
+            <label for="set-agent">Agent par défaut</label>
+            <select id="set-agent"></select>
+            <label for="set-approval">Politique d’approbation</label>
+            <select id="set-approval"></select>
+          </div>
+          <div class="btn-row">
+            <button type="submit" id="settings-save" class="primary">Enregistrer</button>
+          </div>
+        </form>
+
+        <h2>Outils &amp; connecteurs MCP</h2>
+        <div id="mcp-list" class="card-list"></div>
+        <form id="mcp-form" class="panel">
+          <h3>Ajouter un serveur MCP</h3>
+          <div class="form-grid">
+            <label for="mcp-name">Nom</label>
+            <input type="text" id="mcp-name" required maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="filesystem">
+            <label for="mcp-transport">Transport</label>
+            <select id="mcp-transport">
+              <option value="stdio">stdio</option>
+              <option value="http">http</option>
+              <option value="streamable-http">streamable-http</option>
+            </select>
+            <label for="mcp-url">URL (http / streamable-http)</label>
+            <input type="text" id="mcp-url" placeholder="https://…">
+            <label for="mcp-command">Commande (stdio)</label>
+            <input type="text" id="mcp-command" placeholder="npx">
+            <label for="mcp-args">Arguments, séparés par des espaces (stdio)</label>
+            <input type="text" id="mcp-args" placeholder="-y @modelcontextprotocol/server-filesystem">
+            <label for="mcp-env">Variables d’environnement (une K=V par ligne)</label>
+            <textarea id="mcp-env" rows="3" placeholder="API_KEY=…"></textarea>
+            <label for="mcp-headers">En-têtes HTTP (un N=V par ligne)</label>
+            <textarea id="mcp-headers" rows="2" placeholder="Authorization=Bearer …"></textarea>
+            <label for="mcp-apikeyenv">Variable d’environnement contenant la clé API</label>
+            <input type="text" id="mcp-apikeyenv" placeholder="MCP_API_KEY">
+          </div>
+          <div class="btn-row">
+            <button type="submit" id="mcp-submit" class="primary">Ajouter le serveur</button>
+          </div>
+        </form>
+
+        <!-- Outils personnalisés exposés à vibe via le pont MCP stdio « vibecodeweb-tools » (addendum v4 §13.4) -->
+        <h2>Outils personnalisés</h2>
+        <p class="dim">Outils <code>vcw_*</code> appelables par vibe via le pont MCP <code>vibecodeweb-tools</code> (persistés dans <code>data/tools.json</code>). Les en-têtes peuvent contenir des clés : ils sont masqués dans la liste.</p>
+        <div class="btn-row" id="tool-actions">
+          <button type="button" id="tool-new" class="primary">+ Nouvel outil</button>
+          <button type="button" id="tool-export">Exporter JSON</button>
+          <label class="btn-like" for="tool-import-file">Importer JSON</label>
+          <input type="file" id="tool-import-file" accept="application/json,.json" hidden>
+          <button type="button" id="tool-install">« (Ré)installer dans vibe »</button>
+          <span id="tool-install-status" class="dim small"></span>
+        </div>
+        <div id="tool-list" class="card-list"></div>
+        <form id="tool-form" class="panel" hidden>
+          <h3 id="tool-form-title">Nouvel outil personnalisé</h3>
+          <input type="hidden" id="tool-id">
+          <div class="form-grid">
+            <label for="tool-name">Nom (exposé sous vcw_&lt;nom&gt;)</label>
+            <input type="text" id="tool-name" required maxlength="64" pattern="[a-z][a-z0-9_]{0,63}" placeholder="ma_tache">
+            <label for="tool-description">Description (requise)</label>
+            <input type="text" id="tool-description" required maxlength="2000" placeholder="À quoi sert cet outil…">
+            <label for="tool-type">Type</label>
+            <select id="tool-type">
+              <option value="http">http</option>
+              <option value="command">command</option>
+            </select>
+            <label for="tool-params">Params (JSON schema, objet)</label>
+            <textarea id="tool-params" rows="5" spellcheck="false" placeholder='{"type":"object","properties":{...},"required":[...]}'></textarea>
+          </div>
+          <div id="tool-http-block">
+            <div class="form-grid">
+              <label for="tool-method">Méthode HTTP</label>
+              <select id="tool-method">
+                <option>GET</option>
+                <option>POST</option>
+                <option>PUT</option>
+                <option>PATCH</option>
+                <option>DELETE</option>
+              </select>
+              <label for="tool-url">URL (http(s) uniquement)</label>
+              <input type="text" id="tool-url" placeholder="https://api.exemple.com/…">
+              <label for="tool-headers">En-têtes (un N=V par ligne)</label>
+              <textarea id="tool-headers" rows="2" placeholder="Authorization=Bearer …"></textarea>
+              <label for="tool-body">Corps (template, ex. JSON avec {{param}})</label>
+              <textarea id="tool-body" rows="3" spellcheck="false" placeholder='{"q": "{{query}}"}'></textarea>
+            </div>
+          </div>
+          <div id="tool-command-block" hidden>
+            <div class="form-grid">
+              <label for="tool-command">Commande (template {{param}})</label>
+              <textarea id="tool-command" rows="3" spellcheck="false" placeholder="echo {{x}}"></textarea>
+            </div>
+          </div>
+          <p id="tool-cmd-warning" class="banner error" hidden>⚠ Type <code>command</code> : la commande s’exécute <strong>sur le serveur</strong> (comme le bash de vibe). N’y mettez jamais de secret ; les valeurs des paramètres sont injectées échappées (single quotes).</p>
+          <div class="btn-row">
+            <button type="submit" id="tool-submit" class="primary">Enregistrer</button>
+            <button type="button" id="tool-cancel">Annuler</button>
+          </div>
+        </form>
+
+        <h2>Serveur</h2>
+        <div id="meta-view" class="panel"></div>
+
+        <h2>Journal d’audit</h2>
+        <div id="audit-list"></div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,531 @@
+/**
+ * src/features/teams.js — Bloc « features » de VibeCodeWeb (addendum v3 §12.5).
+ *
+ * Équipes multi-agents (remplace bots.js supprimé) persistées dans data/teams.json
+ * via ctx.store (listTeams/getTeam/saveTeam/deleteTeam) :
+ *   - GET    /api/teams           → { teams:[Team] }
+ *   - POST   /api/teams           → body { name, task, members:[…], maxRounds? } → 201 { team }
+ *   - GET    /api/teams/:id       → { team }
+ *   - DELETE /api/teams/:id       → { ok:true } (stoppe un run actif)
+ *   - POST   /api/teams/:id/run   → 202 { runId } (409 si déjà running)
+ *   - POST   /api/teams/:id/stop  → { ok:true } (flag + SIGTERM du process courant)
+ *   - GET    /api/teams/:id/stream → SSE : hello {teamId}, team-entry {ts,memberIndex,label,text,partial?},
+ *                                   status {runId,state:"running"|"done"|"stopped"|"error"} + heartbeat 25 s
+ *
+ * Team = { id, name, task, members:[{kind:'vibe',agent,model?,approvalPolicy?,vibeSessionId?}
+ *                               | {kind:'mistral',agentId,name}],
+ *           maxRounds, status:'idle'|'running'|'done'|'stopped'|'error',
+ *           transcript:[{ts,memberIndex,label,text}], activeRunId, createdAt, updatedAt }
+ *
+ * Orchestration : boucle for round in 1..maxRounds, chaque membre dans l'ordre reçoit
+ *   prompt = "Tâche commune : <task>\n\nTranscript :\n<label: texte…>\n\nTu es <label>, membre de
+ *             l'équipe. Contribue à la tâche. Si la tâche est terminée, termine ta réponse par [TERMINÉ]."
+ *   - membre vibe    → spawn `vibe --workdir <homeDir>/agents/<a> --agent <a> [-p prompt]
+ *                       [--resume sid] --output streaming --max-turns 5
+ *                       --approval-policy <p> [--model m]`
+ *                     (vibeSessionId du membre persisté dans team.members[i])
+ *                     — addendum v4 §13.3 : workdir du membre = <homeDir>/agents/<agent>
+ *                     (créé auto, realpath) pour un contexte isolé par profil d'agent.
+ *   - membre mistral → POST {base}/v1/agents/completions non-stream {agent_id, messages:[{role:'system',content:prompt}]}
+ * La réponse (dernier message assistant) est ajoutée au transcript, diffusée en SSE team-entry,
+ * et la team est persistée à chaque étape. [TERMINÉ] dans une réponse ou maxRounds atteint → done.
+ *
+ * Sécurité : validations (name ^[A-Za-z0-9_ .-]{1,80}$, task ≤ 4000 car., 1..8 membres,
+ * maxRounds 1..20 défaut 6, agent vibe existant dans ~/.vibe/agents, agentId mistral ^ag_…$),
+ * auth/CSRF via le kit (wrap), audit de chaque mutation, spawn args tableau uniquement.
+ * Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §12.5.
+ */
+
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  HttpError,
+  RE_ID,
+  wrap,
+  auditCall,
+  sendJson,
+  vibeHome,
+  vibeBin,
+} from './mcp.js';
+import { RE_AGENT_ID } from './mistral.js';
+import { sanitizedChildEnv } from '../core/config.js';
+
+/* ================= Constantes ================= */
+
+const RE_TEAM_NAME = /^[\p{L}\p{N}_ .-]{1,80}$/u; // lettres accentuées acceptées (noms en français)
+const MAX_TASK_LEN = 4000;
+const MAX_MEMBERS = 8;
+const MIN_ROUNDS = 1;
+const MAX_ROUNDS = 20;
+const DEFAULT_MAX_ROUNDS = 6;
+const MEMBER_MAX_TURNS = 5; // §12.5 — --max-turns 5 par membre
+const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+const KILL_GRACE_MS = 5000;
+const STDERR_MAX = 64 * 1024;
+const TERM_MARKER = '[TERMINÉ]';
+
+/* ================= Accès dossiers ================= */
+
+function agentsDir(ctx) {
+  const c = ctx.config || {};
+  return c.agentsDir || path.join(vibeHome(), '.vibe', 'agents');
+}
+
+function agentTomlExists(ctx, name) {
+  try {
+    return fs.statSync(path.join(agentsDir(ctx), `${name}.toml`)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/* ================= Validation ================= */
+
+export function validateTeamPayload(ctx, body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
+  }
+  if (typeof body.name !== 'string' || !RE_TEAM_NAME.test(body.name)) {
+    throw new HttpError(400, 'bad_request', 'name invalide (attendu ^[\\p{L}\\p{N}_ .-]{1,80}$)');
+  }
+  if (typeof body.task !== 'string' || !body.task.trim() || body.task.length > MAX_TASK_LEN) {
+    throw new HttpError(400, 'bad_request', `task requis (chaîne non vide, <= ${MAX_TASK_LEN} car.)`);
+  }
+  if (!Array.isArray(body.members) || body.members.length < 1 || body.members.length > MAX_MEMBERS) {
+    throw new HttpError(400, 'bad_request', `members requis (tableau de 1 à ${MAX_MEMBERS} membres)`);
+  }
+  const members = body.members.map((m, i) => {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) {
+      throw new HttpError(400, 'bad_request', `members[${i}] doit être un objet`);
+    }
+    if (m.kind === 'vibe') {
+      if (typeof m.agent !== 'string' || !RE_ID.test(m.agent)) {
+        throw new HttpError(400, 'bad_request', `members[${i}].agent invalide (attendu ^[A-Za-z0-9_-]{1,64}$)`);
+      }
+      if (!agentTomlExists(ctx, m.agent)) {
+        throw new HttpError(400, 'bad_request', `members[${i}]: agent local « ${m.agent} » introuvable dans ~/.vibe/agents`);
+      }
+      const out = { kind: 'vibe', agent: m.agent };
+      if (m.model !== undefined && m.model !== null) {
+        if (typeof m.model !== 'string' || !m.model.trim() || m.model.length > 200) {
+          throw new HttpError(400, 'bad_request', `members[${i}].model doit être une chaîne non vide`);
+        }
+        out.model = m.model.trim();
+      }
+      if (m.approvalPolicy !== undefined && m.approvalPolicy !== null) {
+        if (!APPROVAL_POLICIES.includes(m.approvalPolicy)) {
+          throw new HttpError(400, 'bad_request', `members[${i}].approvalPolicy invalide (${APPROVAL_POLICIES.join(' | ')})`);
+        }
+        out.approvalPolicy = m.approvalPolicy;
+      }
+      return out;
+    }
+    if (m.kind === 'mistral') {
+      if (typeof m.agentId !== 'string' || !RE_AGENT_ID.test(m.agentId)) {
+        throw new HttpError(400, 'bad_request', `members[${i}].agentId invalide (attendu ^ag_[A-Za-z0-9_-]+$)`);
+      }
+      const out = { kind: 'mistral', agentId: m.agentId };
+      if (m.name !== undefined && m.name !== null) {
+        if (typeof m.name !== 'string' || !m.name.trim() || m.name.length > 80) {
+          throw new HttpError(400, 'bad_request', `members[${i}].name doit être une chaîne non vide (<= 80 car.)`);
+        }
+        out.name = m.name.trim();
+      } else {
+        out.name = m.agentId;
+      }
+      return out;
+    }
+    throw new HttpError(400, 'bad_request', `members[${i}].kind invalide (attendu 'vibe' | 'mistral')`);
+  });
+  let maxRounds = DEFAULT_MAX_ROUNDS;
+  if (body.maxRounds !== undefined && body.maxRounds !== null) {
+    if (!Number.isInteger(body.maxRounds) || body.maxRounds < MIN_ROUNDS || body.maxRounds > MAX_ROUNDS) {
+      throw new HttpError(400, 'bad_request', `maxRounds invalide (entier ${MIN_ROUNDS}..${MAX_ROUNDS}, défaut ${DEFAULT_MAX_ROUNDS})`);
+    }
+    maxRounds = body.maxRounds;
+  }
+  return { name: body.name, task: body.task, members, maxRounds };
+}
+
+function memberLabel(member) {
+  return member.kind === 'mistral' ? member.name || member.agentId : member.agent;
+}
+
+/* ================= Hub SSE équipes (hello {teamId}, team-entry, status, heartbeat) ================= */
+
+function createTeamHub(logger) {
+  const clients = new Map(); // teamId -> Set<res>
+
+  function send(res, event, data) {
+    try {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    } catch { /* client parti */ }
+  }
+
+  function add(teamId, res) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+      Connection: 'keep-alive',
+    });
+    send(res, 'hello', { teamId });
+    let set = clients.get(teamId);
+    if (!set) {
+      set = new Set();
+      clients.set(teamId, set);
+    }
+    set.add(res);
+    res.on('close', () => {
+      set.delete(res);
+      if (set.size === 0) clients.delete(teamId);
+    });
+  }
+
+  function broadcast(teamId, event, data) {
+    const set = clients.get(teamId);
+    if (!set) return;
+    for (const res of set) send(res, event, data);
+  }
+
+  const timer = setInterval(() => {
+    for (const set of clients.values()) {
+      for (const res of set) {
+        try {
+          res.write(': ping\n\n');
+        } catch { /* ignore */ }
+      }
+    }
+  }, 25_000);
+  if (typeof timer.unref === 'function') timer.unref();
+
+  return { add, broadcast };
+}
+
+/* ================= Extraction texte des entrées vibe ================= */
+
+function entryText(entry) {
+  if (!entry) return '';
+  if (typeof entry.text === 'string') return entry.text;
+  if (typeof entry.content === 'string') return entry.content;
+  if (Array.isArray(entry.content)) {
+    return entry.content
+      .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text)
+      .join('');
+  }
+  return '';
+}
+
+// Pour le log : le prompt n'est jamais loggé, seule sa longueur (§1)
+function elidePrompt(args) {
+  return args.map((a, i) => (args[i - 1] === '-p' ? `<texte:${a.length} car.>` : a));
+}
+
+/* ---------- Prompt commun §12.5 ---------- */
+function formatTranscript(team) {
+  if (!team.transcript || !team.transcript.length) return '(vide)';
+  return team.transcript.map((e) => `${e.label}: ${e.text}`).join('\n');
+}
+
+export function buildPrompt(team, label) {
+  return (
+    `Tâche commune : ${team.task}\n\n` +
+    `Transcript :\n${formatTranscript(team)}\n\n` +
+    `Tu es ${label}, membre de l'équipe. Contribue à la tâche. ` +
+    `Si la tâche est terminée, termine ta réponse par [TERMINÉ].`
+  );
+}
+
+/* ================= Routes + orchestration ================= */
+
+export function register(ctx) {
+  const { app, config, store, logger } = ctx;
+  const hub = createTeamHub(logger);
+  const runs = new Map(); // runId -> { stopRequested, child }
+
+  const hasActiveRun = (team) => Boolean(team && team.activeRunId && runs.has(team.activeRunId));
+
+  function getTeamOrError(params, res) {
+    const id = params.id;
+    if (typeof id !== 'string' || !RE_ID.test(id)) {
+      throw new HttpError(400, 'bad_request', 'id invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    }
+    const team = store.getTeam(id);
+    if (!team) throw new HttpError(404, 'not_found', 'équipe inconnue');
+    return team;
+  }
+
+  function stopRun(team) {
+    if (!hasActiveRun(team)) return false;
+    const run = runs.get(team.activeRunId);
+    run.stopRequested = true;
+    try {
+      if (run.child) run.child.kill('SIGTERM');
+    } catch { /* ignore */ }
+    return true;
+  }
+
+  /* ---------- Membre vibe : spawn CLI ---------- */
+  function runVibeMember(team, member, prompt, run, runId, memberIndex) {
+    return new Promise((resolve, reject) => {
+      const outDir = path.join(config.runsDir, `team-${team.id}-${runId}-m${memberIndex}`);
+      try {
+        fs.mkdirSync(outDir, { recursive: true });
+      } catch { /* ignore */ }
+      // addendum v4 §13.3 — workdir du membre = <homeDir>/agents/<agent> (créé + realpath,
+      // homeDir est dans allowedDirs donc le chemin reste autorisé ; member.agent est
+      // déjà validé ^[A-Za-z0-9_-]{1,64}$ par validateTeamPayload → pas de traversée)
+      const memberWorkdirRaw = path.join(config.homeDir, 'agents', member.agent);
+      try {
+        fs.mkdirSync(memberWorkdirRaw, { recursive: true });
+      } catch { /* ignore */ }
+      let memberWorkdir = memberWorkdirRaw;
+      try {
+        memberWorkdir = fs.realpathSync(memberWorkdirRaw);
+      } catch { /* ignore */ }
+      const args = [
+        '--workdir', memberWorkdir,
+        '--agent', member.agent,
+        '-p', prompt,
+        '--output', 'streaming',
+        '--max-turns', String(MEMBER_MAX_TURNS),
+        '--approval-policy', member.approvalPolicy || config.defaultApproval,
+      ];
+      if (member.model && !member.vibeSessionId) args.push('--model', member.model);
+      if (member.vibeSessionId) args.push('--resume', member.vibeSessionId);
+      args.push('--output-dir', outDir);
+      logger.info('team spawn membre vibe', member.agent, JSON.stringify(elidePrompt(args)));
+
+      let child;
+      try {
+        child = spawn(vibeBin(ctx), args, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      run.child = child;
+
+      let pending = '';
+      let stderrBuf = '';
+      let lastAssistant = '';
+      let lastSessionId = member.vibeSessionId || null;
+
+      const handleLine = (line) => {
+        let entry;
+        try {
+          entry = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (entry && entry.sessionId) lastSessionId = String(entry.sessionId);
+        if (entry && entry.type === 'message' && entry.role === 'assistant') {
+          const t = entryText(entry);
+          if (t) lastAssistant = t; // dernier message assistant
+        }
+      };
+
+      child.stdout.on('data', (chunk) => {
+        pending += chunk.toString('utf8');
+        let idx;
+        while ((idx = pending.indexOf('\n')) >= 0) {
+          const line = pending.slice(0, idx).trim();
+          pending = pending.slice(idx + 1);
+          if (line) handleLine(line);
+        }
+      });
+      child.stderr.on('data', (c) => {
+        if (stderrBuf.length < STDERR_MAX) stderrBuf += c.toString('utf8');
+      });
+
+      // timeout run (§5.11) : SIGTERM, 5 s, puis SIGKILL
+      const timer = setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        const killer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }, KILL_GRACE_MS);
+        if (typeof killer.unref === 'function') killer.unref();
+      }, config.runTimeoutSec * 1000);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      child.on('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (pending.trim()) handleLine(pending.trim());
+        if (run.stopRequested) {
+          resolve(lastAssistant); // stop : on garde la réponse partielle
+          return;
+        }
+        if (code !== 0 && code !== 3) {
+          reject(new Error(`vibe (membre ${member.agent}) exit ${code}: ${stderrBuf.slice(0, 200)}`));
+          return;
+        }
+        if (lastSessionId) member.vibeSessionId = lastSessionId; // persisté dans la team
+        resolve(lastAssistant);
+      });
+    });
+  }
+
+  /* ---------- Membre mistral : completion non-stream via ctx.mistral ---------- */
+  async function runMistralMember(member, prompt) {
+    const mistral = ctx.mistral;
+    if (!mistral || typeof mistral.complete !== 'function') {
+      throw new HttpError(503, 'no_mistral_key', 'pont mistral indisponible (MISTRAL_API_KEY non configurée)');
+    }
+    const r = await mistral.complete(member.agentId, [{ role: 'system', content: prompt }]);
+    return r.text || '';
+  }
+
+  /* ---------- Boucle d'orchestration §12.5 ---------- */
+  async function orchestrate(team, runId, run, ip) {
+    for (let round = 1; round <= team.maxRounds; round++) {
+      for (let i = 0; i < team.members.length; i++) {
+        if (run.stopRequested) return 'stopped';
+        const member = team.members[i];
+        const label = memberLabel(member);
+        const prompt = buildPrompt(team, label);
+        let text;
+        if (member.kind === 'vibe') {
+          text = await runVibeMember(team, member, prompt, run, runId, i);
+        } else {
+          text = await runMistralMember(member, prompt);
+        }
+        if (run.stopRequested) return 'stopped';
+        const entry = { ts: new Date().toISOString(), memberIndex: i, label, text };
+        team.transcript.push(entry);
+        team.updatedAt = new Date().toISOString();
+        store.saveTeam(team); // persist à chaque étape
+        hub.broadcast(team.id, 'team-entry', entry);
+        auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `len:${text.length}`);
+        if (text.includes(TERM_MARKER)) return 'done'; // [TERMINÉ] → done
+      }
+    }
+    return 'done'; // maxRounds atteint
+  }
+
+  function startTeamRun(team, ip) {
+    const runId = randomUUID();
+    const run = { stopRequested: false, child: null };
+    runs.set(runId, run);
+    team.status = 'running';
+    team.activeRunId = runId;
+    team.updatedAt = new Date().toISOString();
+    store.saveTeam(team);
+    hub.broadcast(team.id, 'status', { runId, state: 'running' });
+    auditCall(ctx, ip, 'team.run', `${team.id}/${runId}`, 'started');
+    void (async () => {
+      let state = 'done';
+      try {
+        state = await orchestrate(team, runId, run, ip);
+        if (run.stopRequested) state = 'stopped';
+      } catch (err) {
+        if (run.stopRequested) state = 'stopped';
+        else {
+          state = 'error';
+          logger.error('team run erreur', team.id, runId, String((err && err.message) || err).slice(0, 200));
+          hub.broadcast(team.id, 'error', { runId, message: 'erreur pendant le run de l\'équipe' });
+        }
+      } finally {
+        runs.delete(runId);
+        team.activeRunId = null;
+        team.status = state;
+        team.updatedAt = new Date().toISOString();
+        store.saveTeam(team);
+        hub.broadcast(team.id, 'status', { runId, state });
+        auditCall(ctx, ip, 'team.run.finish', `${team.id}/${runId}`, state);
+      }
+    })();
+    return runId;
+  }
+
+  /* ================= Routes ================= */
+
+  // GET /api/teams
+  app.get('/api/teams', wrap(ctx, 'GET', '/api/teams', async (c) => {
+    sendJson(c.res, 200, { teams: store.listTeams() });
+  }));
+
+  // POST /api/teams → 201 { team }
+  app.post('/api/teams', wrap(ctx, 'POST', '/api/teams', async (c) => {
+    const { res, body, ip } = c;
+    const v = validateTeamPayload(ctx, body);
+    const now = new Date().toISOString();
+    const team = {
+      id: randomUUID(),
+      name: v.name,
+      task: v.task,
+      members: v.members,
+      maxRounds: v.maxRounds,
+      status: 'idle',
+      transcript: [],
+      activeRunId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.saveTeam(team);
+    auditCall(ctx, ip, 'team.create', team.id, `members:${team.members.length}`);
+    sendJson(res, 201, { team });
+  }));
+
+  // GET /api/teams/:id
+  app.get('/api/teams/:id', wrap(ctx, 'GET', '/api/teams/:id', async (c) => {
+    const team = getTeamOrError(c.params, c.res);
+    sendJson(c.res, 200, { team });
+  }));
+
+  // DELETE /api/teams/:id
+  app.delete('/api/teams/:id', wrap(ctx, 'DELETE', '/api/teams/:id', async (c) => {
+    const { res, params, ip } = c;
+    const team = getTeamOrError(params, res);
+    stopRun(team); // tue le run actif s'il y en a un
+    store.deleteTeam(team.id);
+    auditCall(ctx, ip, 'team.delete', team.id, 'ok');
+    sendJson(res, 200, { ok: true });
+  }));
+
+  // POST /api/teams/:id/run → 202 { runId } (409 si déjà running)
+  app.post('/api/teams/:id/run', wrap(ctx, 'POST', '/api/teams/:id/run', async (c) => {
+    const { res, params, ip } = c;
+    const team = getTeamOrError(params, res);
+    if (hasActiveRun(team)) {
+      auditCall(ctx, ip, 'team.run', team.id, 'conflict');
+      throw new HttpError(409, 'conflict', 'un run est déjà actif sur cette équipe');
+    }
+    const runId = startTeamRun(team, ip);
+    sendJson(res, 202, { runId });
+  }));
+
+  // POST /api/teams/:id/stop → { ok:true } (flag + SIGTERM)
+  app.post('/api/teams/:id/stop', wrap(ctx, 'POST', '/api/teams/:id/stop', async (c) => {
+    const { res, params, ip } = c;
+    const team = getTeamOrError(params, res);
+    if (!hasActiveRun(team)) {
+      auditCall(ctx, ip, 'team.stop', team.id, 'no_active_run');
+      throw new HttpError(409, 'conflict', 'aucun run actif sur cette équipe');
+    }
+    stopRun(team);
+    auditCall(ctx, ip, 'team.stop', team.id, 'requested');
+    sendJson(res, 200, { ok: true });
+  }));
+
+  // GET /api/teams/:id/stream → SSE hello/team-entry/status + heartbeat
+  app.get('/api/teams/:id/stream', wrap(ctx, 'GET', '/api/teams/:id/stream', async (c) => {
+    const { res, params } = c;
+    const team = getTeamOrError(params, res);
+    hub.add(team.id, res); // prend la réponse en charge
+  }));
+}
+
+export const __test = {
+  RE_TEAM_NAME,
+  validateTeamPayload,
+  buildPrompt,
+  formatTranscript,
+  memberLabel,
+  entryText,
+};

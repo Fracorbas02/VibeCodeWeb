@@ -1,0 +1,373 @@
+// server.js — VibeCodeWeb backend-core (contrat §4)
+// node:http pur, zéro dépendance externe. Démarrage : `node server.js` (refus sans VIBECODEWEB_TOKEN >= 16 car.)
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+
+import { loadConfig } from './src/core/config.js';
+import { createLogger } from './src/core/logger.js';
+import { createAuth } from './src/core/auth.js';
+import { createApp, sendJson, httpError } from './src/core/httpd.js';
+import { createStore } from './src/core/store.js';
+import { createSseHub } from './src/core/sse.js';
+import { createVibeBridge } from './src/core/vibe.js';
+import { loadFeatures } from './src/core/features.js';
+import { createMistralBridge } from './src/features/mistral.js'; // addendum v3 §12.4
+
+const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+
+// §5.1 — refus de démarrer sans VIBECODEWEB_TOKEN (>= 16 caractères) : exit 1 + message clair
+let config;
+try {
+  config = loadConfig();
+} catch (err) {
+  console.error(`[démarrage] ERREUR : ${err.message}`);
+  process.exit(1);
+}
+
+const logger = createLogger(config.dataDir);
+fs.mkdirSync(config.runsDir, { recursive: true });
+
+const store = createStore(config.dataDir);
+const sse = createSseHub(logger);
+const audit = (ip, action, target, status) => logger.audit(ip, action, target, status);
+const auth = createAuth(config, logger);
+const vibe = createVibeBridge({ config, store, logger, sse, audit });
+// addendum v3 §12.4 — pont agents managés Mistral (runs des sessions kind=mistral + équipes)
+const mistral = createMistralBridge({ config, store, logger, sse, audit });
+const { app, handle } = createApp({ publicDir: config.publicDir, logger });
+
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/; // §5.8
+const RE_MISTRAL_AGENT_ID = /^ag_[A-Za-z0-9_-]+$/; // addendum v3 §12.4
+const MUTANTS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+const MAX_TEXT_LEN = 100_000;
+
+// addendum §11.4 — defaults effectifs = settings persistées (data/settings.json) sinon config
+function effectiveDefaults() {
+  const s = typeof store.getSettings === 'function' ? store.getSettings() : {};
+  return {
+    defaultModel: s.defaultModel || config.defaultModel,
+    defaultAgent: s.defaultAgent !== undefined ? s.defaultAgent : config.defaultAgent,
+    defaultApprovalPolicy: s.defaultApprovalPolicy || config.defaultApproval,
+  };
+}
+
+// Enveloppe commune : auth (sauf routes publiques) + X-Requested-With obligatoire sur les méthodes mutantes
+function api(method, pattern, handler, opts = {}) {
+  app.route(method, pattern, async (ctx) => {
+    const { req, res, ip } = ctx;
+    if (!opts.public && !auth.authenticate(req)) {
+      audit(ip, `${method} ${pattern}`, 'auth', 'unauthorized');
+      return httpError(res, 401, 'unauthorized', 'authentification requise (cookie vcw_session ou Bearer)');
+    }
+    if (MUTANTS.has(method) && req.headers['x-requested-with'] !== 'vibecodeweb') {
+      audit(ip, `${method} ${pattern}`, 'csrf', 'forbidden');
+      return httpError(res, 403, 'forbidden', 'header X-Requested-With: vibecodeweb requis');
+    }
+    return handler(ctx);
+  });
+}
+
+function stripEntries(s) {
+  const { entries, ...rest } = s;
+  return rest;
+}
+
+// §5.8 — workdir : existe, est un répertoire, realpath contenu dans une racine autorisée
+function checkWorkdir(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return { error: 'workdir requis (chaîne)' };
+  let real;
+  try {
+    const abs = path.resolve(raw);
+    if (!fs.statSync(abs).isDirectory()) return { error: 'workdir n\'est pas un répertoire' };
+    real = fs.realpathSync(abs);
+  } catch {
+    return { error: 'workdir inexistant ou illisible' };
+  }
+  const ok = config.allowedDirs.some((root) => real === root || real.startsWith(root + path.sep));
+  if (!ok) return { error: 'workdir hors des racines autorisées (VIBECODEWEB_ALLOWED_DIRS)' };
+  return { real };
+}
+
+function getSessionOrError(params, res) {
+  const id = params.id;
+  if (!ID_RE.test(id)) {
+    httpError(res, 400, 'bad_request', 'id invalide (^[A-Za-z0-9_-]{1,64}$)');
+    return null;
+  }
+  const s = store.getSession(id);
+  if (!s) {
+    httpError(res, 404, 'not_found', 'session inconnue');
+    return null;
+  }
+  return s;
+}
+
+// ---------- Routes core (contrat §4) ----------
+
+api('GET', '/api/health', ({ res }) => sendJson(res, 200, { ok: true }), { public: true });
+
+api('POST', '/api/login', ({ req, res, body, ip }) => {
+  if (!auth.rateLimitOk(ip)) {
+    audit(ip, 'login', 'auth', 'rate_limited');
+    return httpError(res, 429, 'rate_limited', 'trop de tentatives de login (5 / 60 s / IP)');
+  }
+  if (auth.verifyToken(body && body.token)) {
+    audit(ip, 'login', 'auth', 'success');
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': auth.sessionCookieHeader(req) });
+  }
+  audit(ip, 'login', 'auth', 'failure');
+  return httpError(res, 401, 'unauthorized', 'token invalide');
+}, { public: true });
+
+api('POST', '/api/logout', ({ req, res, ip }) => {
+  audit(ip, 'logout', 'auth', 'success');
+  return sendJson(res, 200, { ok: true }, { 'Set-Cookie': auth.expireCookieHeader(req) });
+});
+
+api('GET', '/api/meta', async ({ res }) => {
+  const vibeVersion = await vibe.getVersion();
+  const eff = effectiveDefaults();
+  sendJson(res, 200, {
+    ok: true,
+    version: pkg.version,
+    vibeVersion,
+    models: config.models || [],
+    homeDir: config.homeDir,
+    defaultModel: eff.defaultModel,
+    defaultAgent: eff.defaultAgent,
+    defaultApprovalPolicy: eff.defaultApprovalPolicy,
+    maxTurns: config.maxTurns,
+    runTimeoutSec: config.runTimeoutSec,
+    approvalPolicies: APPROVAL_POLICIES,
+    allowedDirs: config.allowedDirs,
+  });
+});
+
+// addendum §11.4 — réglages globaux persistés
+api('GET', '/api/settings', ({ res }) => {
+  sendJson(res, 200, effectiveDefaults());
+});
+
+api('PUT', '/api/settings', ({ res, body, ip }) => {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return httpError(res, 400, 'bad_request', 'corps JSON objet requis');
+  }
+  const eff = effectiveDefaults();
+  const patch = {};
+  if (body.defaultModel !== undefined) {
+    if (typeof body.defaultModel !== 'string' || !body.defaultModel.trim()) {
+      return httpError(res, 400, 'bad_request', 'defaultModel doit être une chaîne non vide');
+    }
+    const m = body.defaultModel.trim();
+    if (Array.isArray(config.models) && config.models.length > 0 && !config.models.includes(m)) {
+      return httpError(res, 400, 'bad_request', `defaultModel inconnu du catalogue vibe (${config.models.join(', ')})`);
+    }
+    patch.defaultModel = m;
+  }
+  if (body.defaultAgent !== undefined) {
+    if (typeof body.defaultAgent !== 'string') {
+      return httpError(res, 400, 'bad_request', 'defaultAgent doit être une chaîne (vide = aucun)');
+    }
+    patch.defaultAgent = body.defaultAgent.trim();
+  }
+  if (body.defaultApprovalPolicy !== undefined) {
+    if (!APPROVAL_POLICIES.includes(body.defaultApprovalPolicy)) {
+      return httpError(res, 400, 'bad_request', `defaultApprovalPolicy invalide (${APPROVAL_POLICIES.join('|')})`);
+    }
+    patch.defaultApprovalPolicy = body.defaultApprovalPolicy;
+  }
+  store.saveSettings(patch);
+  audit(ip, 'settings.update', Object.keys(patch).join(','), 'ok');
+  sendJson(res, 200, effectiveDefaults());
+});
+
+api('GET', '/api/sessions', ({ res }) => {
+  sendJson(res, 200, { sessions: store.listSessions().map(stripEntries) });
+});
+
+api('POST', '/api/sessions', ({ res, body, ip }) => {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return httpError(res, 400, 'bad_request', 'corps JSON objet requis');
+  }
+  // addendum v3 §12.4 — kind 'vibe' (défaut) | 'mistral' (agent managé)
+  const kind = body.kind === undefined ? 'vibe' : body.kind;
+  if (kind !== 'vibe' && kind !== 'mistral') {
+    return httpError(res, 400, 'bad_request', "kind invalide (attendu 'vibe' | 'mistral')");
+  }
+  const eff = effectiveDefaults(); // addendum §11.4
+  let mistralAgentId = null;
+  let agentName = ''; // addendum v4 §13.3
+  let w;
+  if (kind === 'mistral') {
+    // §12.4 — session mistral : workdir forcé à homeDir, agentId validé ^ag_[A-Za-z0-9_-]+$
+    const agentId = body.mistralAgentId;
+    if (typeof agentId !== 'string' || !RE_MISTRAL_AGENT_ID.test(agentId)) {
+      return httpError(res, 400, 'bad_request', 'mistralAgentId invalide (attendu ^ag_[A-Za-z0-9_-]+$)');
+    }
+    mistralAgentId = agentId;
+    w = { real: config.homeDir };
+  } else {
+    agentName =
+      typeof body.agent === 'string' && body.agent.trim() ? body.agent.trim() : eff.defaultAgent || '';
+    if (agentName) {
+      // addendum v4 §13.3 — contexte isolé par agent : workdir = <homeDir>/agents/<agent>
+      // (créé auto, realpath, puis checkWorkdir — homeDir est dans allowedDirs donc OK)
+      if (!ID_RE.test(agentName)) {
+        return httpError(res, 400, 'bad_request', 'agent invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+      }
+      const agentDir = path.join(config.homeDir, 'agents', agentName);
+      try {
+        fs.mkdirSync(agentDir, { recursive: true });
+      } catch (err) {
+        return httpError(res, 500, 'internal', `création du workdir agent impossible: ${err.message}`);
+      }
+      w = checkWorkdir(agentDir);
+      if (w.error) return httpError(res, 400, 'bad_request', w.error);
+    } else {
+      // addendum §11.2 — workdir optionnel, défaut = homeDir dédiée (~/.vibecodeweb)
+      w = typeof body.workdir === 'string' && body.workdir.trim()
+        ? checkWorkdir(body.workdir)
+        : { real: config.homeDir };
+      if (w.error) return httpError(res, 400, 'bad_request', w.error);
+    }
+  }
+  if (body.approvalPolicy !== undefined && !APPROVAL_POLICIES.includes(body.approvalPolicy)) {
+    return httpError(res, 400, 'bad_request', `approvalPolicy invalide (${APPROVAL_POLICIES.join('|')})`);
+  }
+  const now = new Date().toISOString();
+  const session = {
+    id: crypto.randomUUID(),
+    // addendum §11.3 — titre null si non fourni (auto depuis le 1er message)
+    title:
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 200)
+        : null,
+    workdir: w.real,
+    model:
+      typeof body.model === 'string' && body.model.trim() ? body.model.trim() : eff.defaultModel,
+    agent: kind === 'mistral' ? '' : agentName, // addendum v4 §13.3 (workdir = <homeDir>/agents/<agentName> si non vide)
+    approvalPolicy: body.approvalPolicy || eff.defaultApprovalPolicy,
+    // addendum v3 §12.4
+    kind,
+    mistralAgentId,
+    vibeSessionId: null,
+    createdAt: now,
+    updatedAt: now,
+    activeRunId: null,
+    entries: [],
+  };
+  store.insertSession(session);
+  audit(ip, 'session.create', session.id, `created:${kind}`);
+  sendJson(res, 201, { session });
+});
+
+api('GET', '/api/sessions/:id', ({ res, params }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  sendJson(res, 200, { session: s });
+});
+
+api('PATCH', '/api/sessions/:id', ({ res, params, body, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  if (body && typeof body.title === 'string' && body.title.trim()) {
+    s.title = body.title.trim().slice(0, 200);
+    s.updatedAt = new Date().toISOString();
+    store.saveSession(s);
+    audit(ip, 'session.update', s.id, 'updated');
+  }
+  sendJson(res, 200, { session: s });
+});
+
+api('DELETE', '/api/sessions/:id', ({ res, params, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  vibe.stopSession(s); // tue le run actif s'il y en a un
+  mistral.stopSession(s); // addendum v3 §12.4 — run mistral actif également
+  store.deleteSession(s.id);
+  audit(ip, 'session.delete', s.id, 'deleted');
+  sendJson(res, 200, { ok: true });
+});
+
+api('POST', '/api/sessions/:id/messages', ({ res, params, body, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  const text = body && body.text;
+  if (typeof text !== 'string' || !text.trim()) {
+    return httpError(res, 400, 'bad_request', 'text requis (chaîne non vide)');
+  }
+  if (text.length > MAX_TEXT_LEN) return httpError(res, 400, 'bad_request', 'text trop long');
+  // addendum §11.3 — titre automatique depuis le premier message
+  if (!s.title) {
+    s.title = text.trim().slice(0, 60);
+    s.updatedAt = new Date().toISOString();
+    store.saveSession(s);
+  }
+  // addendum v3 §12.4 — dispatch selon le kind de la session
+  const isMistral = s.kind === 'mistral';
+  const active = isMistral ? mistral.hasActiveRun(s) : vibe.hasActiveRun(s);
+  if (active || vibe.hasActiveRun(s)) {
+    return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
+  }
+  let runId;
+  try {
+    runId = isMistral ? mistral.startRun(s, text, { ip }) : vibe.startRun(s, text, { ip });
+  } catch (err) {
+    if (err && err.code === 'conflict') {
+      return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
+    }
+    throw err; // HttpError duck-typée (ex. 503 no_mistral_key) → gérée par httpd
+  }
+  audit(ip, 'message.send', s.id, `accepted:${runId}`);
+  sendJson(res, 202, { runId });
+});
+
+api('POST', '/api/sessions/:id/stop', ({ res, params, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  vibe.stopSession(s);
+  mistral.stopSession(s); // addendum v3 §12.4 — stoppe aussi un run mistral actif
+  audit(ip, 'run.stop', s.id, 'requested');
+  sendJson(res, 200, { ok: true });
+});
+
+api('GET', '/api/sessions/:id/stream', ({ res, params }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  sse.add(s.id, res); // prend la réponse en charge (hello + events + heartbeat)
+});
+
+api('GET', '/api/audit', ({ res, query }) => {
+  let limit = Number.parseInt(query.limit || '200', 10);
+  if (!Number.isInteger(limit) || limit < 1) limit = 200;
+  if (limit > 1000) limit = 1000;
+  sendJson(res, 200, { entries: logger.readAudit(limit) });
+});
+
+// ---------- Features (auto-load src/features/*.js, ordre alphabétique) ----------
+// addendum v3 — ctx enrichi : sse (hub §4.1) + mistral (pont §12.4, aussi utilisé par teams.js)
+const ctx = { app, config, store, logger, vibe, auth, sse, mistral };
+const loadedFeatures = await loadFeatures(ctx, config.featuresDir, logger);
+if (loadedFeatures.length > 0) logger.info('features chargées :', loadedFeatures.join(', '));
+
+// §5.2 — warning si exposé sur toutes les interfaces
+if (config.host === '0.0.0.0' || config.host === '::') {
+  logger.warn(
+    `ATTENTION : bind sur ${config.host} — le service est exposé sur TOUTES les interfaces. ` +
+      'Exige un reverse proxy TLS devant + cette authentification (token).'
+  );
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res);
+});
+
+server.listen(config.port, config.host, () => {
+  logger.info(
+    `VibeCodeWeb v${pkg.version} démarré sur http://${config.host}:${config.port} ` +
+      `(dataDir=${config.dataDir}, vibeBin=${config.vibeBin}, maxTurns=${config.maxTurns})`
+  );
+});

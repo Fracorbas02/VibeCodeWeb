@@ -1,0 +1,459 @@
+/**
+ * src/features/tools.js — Bloc backend-v4 de VibeCodeWeb (addendum v4 §13.4).
+ *
+ * Outils personnalisés (custom tools) exposés à vibe via un pont MCP stdio
+ * (src/mcp-tools-server.js, installé dans ~/.vibe/config.toml par POST /api/tools/install).
+ *
+ * Persistance : data/tools.json (mode 0600, écriture atomique tmp + rename).
+ * Tool = { id, name ^[a-z][a-z0-9_]{1,63}$, description, type:'http'|'command',
+ *          params (JSON schema objet), http?:{method,url,headers?,body?},
+ *          command?: string (template {{param}}), enabled, createdAt, updatedAt }
+ *
+ * Routes (auth + X-Requested-With sur les mutantes via le kit wrap de mcp.js) :
+ *   - GET    /api/tools            → { tools:[Tool] }
+ *   - POST   /api/tools            → 201 { tool } (409 si name existe déjà)
+ *   - PUT    /api/tools/:id        → { tool } (champs partiels, 409 si name en conflit)
+ *   - DELETE /api/tools/:id        → { ok:true }
+ *   - POST   /api/tools/:id/toggle → body { enabled:boolean } → { tool }
+ *   - GET    /api/tools/export     → JSON téléchargeable (Content-Disposition: attachment)
+ *   - POST   /api/tools/import     → body { tools:[...] } → merge par name (remplace l'existant)
+ *   - POST   /api/tools/install    → `vibe mcp add vibecodeweb-tools --transport stdio
+ *                                     --command <node> <abs>/src/mcp-tools-server.js`
+ *                                     (idempotent : test via la config = source de GET /api/mcp)
+ *
+ * Validations strictes §13.4 : name ^[a-z][a-z0-9_]{1,63}$, type http|command,
+ * url http(s) uniquement, method ∈ GET|POST|PUT|PATCH|DELETE, params = objet JSON schema
+ * valide (racine type "object"), command non vide si type=command.
+ *
+ * Sécurité : audit de chaque mutation ; JAMAIS de secret loggué — les headers HTTP
+ * peuvent contenir des clés (Authorization, etc.) : ils ne sont écrits dans aucun log
+ * (seuls id/name/type de l'outil apparaissent dans l'audit et les logs).
+ * Un outil type=command exécute du code sur le serveur (comme le bash de vibe) :
+ * avertissement côté UI/doc ; ici on se contente de ne jamais logger la commande exécutée.
+ *
+ * Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §13.4.
+ */
+
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  HttpError,
+  RE_ID,
+  wrap,
+  auditCall,
+  sendJson,
+  parseToml,
+  toMcpServer,
+  runVibe,
+  vibeHome,
+  dataDir,
+} from './mcp.js';
+
+/* ================= Constantes ================= */
+
+const RE_TOOL_NAME = /^[a-z][a-z0-9_]{1,63}$/; // §13.4
+const TOOL_TYPES = ['http', 'command'];
+const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']; // whitelist §13.4
+const RE_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // token HTTP (RFC 9110)
+const MAX_DESC = 2000;
+const MAX_PARAMS_JSON = 16_000;
+const MAX_HEADERS = 32;
+const MAX_HEADER_VALUE = 4096;
+const MAX_HTTP_BODY = 65_536;
+const MAX_COMMAND = 8192;
+const MAX_TOOLS = 500;
+const MAX_IMPORT = 200;
+const INSTALL_NAME = 'vibecodeweb-tools';
+
+// Chemin absolu du pont MCP lancé par vibe (<racine>/src/mcp-tools-server.js)
+const MCP_SERVER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp-tools-server.js');
+
+const firstLine = (s) => String(s || '').split(/\r?\n/).map((l) => l.trim()).find((l) => l) || '';
+
+/* ================= Persistance data/tools.json (0600, atomique) ================= */
+
+function createToolsStore(ctx) {
+  const file = path.join(dataDir(ctx), 'tools.json');
+  let tools = [];
+
+  function load() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const arr = Array.isArray(raw) ? raw : raw && Array.isArray(raw.tools) ? raw.tools : [];
+      tools = arr.filter((t) => t && typeof t === 'object');
+      try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    } catch {
+      tools = []; // fichier absent ou illisible → liste vide
+    }
+  }
+
+  // écriture atomique : tmp (mode 0600) + rename, puis chmod 0600 sur la cible
+  function persist() {
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch { /* ignore */ }
+    const tmp = `${file}.tmp-${randomUUID()}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ tools }, null, 2), { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600); // 0600 même si l'umask est permissif
+      fs.renameSync(tmp, file);
+      try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      throw new HttpError(500, 'internal', `persistance tools.json impossible: ${String(e.message).slice(0, 120)}`);
+    }
+  }
+
+  load();
+
+  return {
+    file,
+    list: () => tools,
+    get: (id) => tools.find((t) => t && t.id === id) || null,
+    findByName: (name) => tools.find((t) => t && t.name === name) || null,
+    save(tool) {
+      const i = tools.findIndex((t) => t && t.id === tool.id);
+      if (i >= 0) tools[i] = tool;
+      else tools.push(tool);
+      persist();
+      return tool;
+    },
+    remove(id) {
+      const i = tools.findIndex((t) => t && t.id === id);
+      if (i < 0) return false;
+      tools.splice(i, 1);
+      persist();
+      return true;
+    },
+  };
+}
+
+/* ================= Validations strictes §13.4 ================= */
+
+function validateParamsSchema(params) {
+  if (params === undefined || params === null) return { type: 'object', properties: {} };
+  if (typeof params !== 'object' || Array.isArray(params)) {
+    throw new HttpError(400, 'bad_request', 'params doit être un objet (JSON schema)');
+  }
+  if (params.type !== undefined && params.type !== 'object') {
+    throw new HttpError(400, 'bad_request', 'params.type doit être "object" (schéma racine)');
+  }
+  if (
+    params.properties !== undefined &&
+    (typeof params.properties !== 'object' || params.properties === null || Array.isArray(params.properties))
+  ) {
+    throw new HttpError(400, 'bad_request', 'params.properties doit être un objet');
+  }
+  if (params.required !== undefined && (!Array.isArray(params.required) || params.required.some((r) => typeof r !== 'string'))) {
+    throw new HttpError(400, 'bad_request', 'params.required doit être un tableau de chaînes');
+  }
+  if (JSON.stringify(params).length > MAX_PARAMS_JSON) {
+    throw new HttpError(400, 'bad_request', `params trop grand (> ${MAX_PARAMS_JSON} car. en JSON)`);
+  }
+  return params;
+}
+
+function validateHttpConfig(http) {
+  if (!http || typeof http !== 'object' || Array.isArray(http)) {
+    throw new HttpError(400, 'bad_request', 'http requis (objet {method,url,headers?,body?}) pour type=http');
+  }
+  if (typeof http.method !== 'string' || !HTTP_METHODS.includes(http.method.toUpperCase())) {
+    throw new HttpError(400, 'bad_request', `http.method invalide (whitelist ${HTTP_METHODS.join('|')})`);
+  }
+  if (typeof http.url !== 'string' || !http.url.trim()) {
+    throw new HttpError(400, 'bad_request', 'http.url requis (chaîne non vide)');
+  }
+  let u;
+  try {
+    u = new URL(http.url.trim());
+  } catch {
+    throw new HttpError(400, 'bad_request', 'http.url invalide (URL absolue attendue)');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new HttpError(400, 'bad_request', 'http.url doit être en http:// ou https:// (refus des autres protocoles)');
+  }
+  const out = { method: http.method.toUpperCase(), url: u.toString() };
+  if (http.headers !== undefined) {
+    if (typeof http.headers !== 'object' || http.headers === null || Array.isArray(http.headers)) {
+      throw new HttpError(400, 'bad_request', 'http.headers doit être un objet { "Nom": "valeur" }');
+    }
+    const entries = Object.entries(http.headers);
+    if (entries.length > MAX_HEADERS) {
+      throw new HttpError(400, 'bad_request', `http.headers: trop d'en-têtes (> ${MAX_HEADERS})`);
+    }
+    const headers = {};
+    for (const [k, v] of entries) {
+      if (typeof k !== 'string' || !RE_HEADER_NAME.test(k)) {
+        throw new HttpError(400, 'bad_request', `http.headers: nom d'en-tête invalide "${String(k).slice(0, 40)}"`);
+      }
+      if (typeof v !== 'string' || v.length > MAX_HEADER_VALUE) {
+        throw new HttpError(400, 'bad_request', `http.headers.${k}: valeur chaîne <= ${MAX_HEADER_VALUE} car. requise`);
+      }
+      headers[k] = v;
+    }
+    out.headers = headers;
+  }
+  if (http.body !== undefined) {
+    if (typeof http.body !== 'string' || http.body.length > MAX_HTTP_BODY) {
+      throw new HttpError(400, 'bad_request', `http.body doit être une chaîne <= ${MAX_HTTP_BODY} car.`);
+    }
+    out.body = http.body;
+  }
+  return out;
+}
+
+function validateCommand(command) {
+  if (typeof command !== 'string' || !command.trim()) {
+    throw new HttpError(400, 'bad_request', 'command requis (template non vide, ex. "curl ... {{url}}") pour type=command');
+  }
+  if (command.length > MAX_COMMAND) {
+    throw new HttpError(400, 'bad_request', `command trop long (> ${MAX_COMMAND} car.)`);
+  }
+  return command;
+}
+
+/**
+ * Validation d'un payload de tool NEUF (POST / import) :
+ * retourne un objet tool normalisé SANS id/createdAt/updatedAt (posés par l'appelant).
+ */
+function validateNewTool(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
+  }
+  if (typeof body.name !== 'string' || !RE_TOOL_NAME.test(body.name)) {
+    throw new HttpError(400, 'bad_request', 'name invalide (attendu ^[a-z][a-z0-9_]{1,63}$)');
+  }
+  if (typeof body.description !== 'string' || !body.description.trim() || body.description.length > MAX_DESC) {
+    throw new HttpError(400, 'bad_request', `description requise (chaîne non vide, <= ${MAX_DESC} car.)`);
+  }
+  if (typeof body.type !== 'string' || !TOOL_TYPES.includes(body.type)) {
+    throw new HttpError(400, 'bad_request', `type invalide (attendu ${TOOL_TYPES.join('|')})`);
+  }
+  const tool = {
+    name: body.name,
+    description: body.description.trim(),
+    type: body.type,
+    params: validateParamsSchema(body.params),
+    enabled: body.enabled !== undefined ? body.enabled : true,
+  };
+  if (typeof tool.enabled !== 'boolean') {
+    throw new HttpError(400, 'bad_request', 'enabled doit être un booléen');
+  }
+  if (tool.type === 'http') tool.http = validateHttpConfig(body.http);
+  else tool.command = validateCommand(body.command);
+  return tool;
+}
+
+/* ================= Helpers routes ================= */
+
+// Même source que GET /api/mcp : section [[mcp_servers]] (ou mcp_servers = [...]) de ~/.vibe/config.toml
+function listMcpServers() {
+  try {
+    const file = path.join(vibeHome(), '.vibe', 'config.toml');
+    const doc = parseToml(fs.readFileSync(file, 'utf8'));
+    const arr = doc && Array.isArray(doc.mcp_servers) ? doc.mcp_servers : [];
+    return arr.filter((s) => s && typeof s === 'object').map(toMcpServer).filter((s) => typeof s.name === 'string');
+  } catch {
+    return [];
+  }
+}
+
+/* ================= register ================= */
+
+export function register(ctx) {
+  const { app } = ctx;
+  const store = createToolsStore(ctx);
+
+  function getToolOrError(params) {
+    const id = params.id;
+    if (typeof id !== 'string' || !RE_ID.test(id)) {
+      throw new HttpError(400, 'bad_request', 'id invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    }
+    const tool = store.get(id);
+    if (!tool) throw new HttpError(404, 'not_found', 'outil inconnu');
+    return tool;
+  }
+
+  // L'ordre d'enregistrement compte : les routes statiques (export/import/install)
+  // sont enregistrées AVANT /api/tools/:id pour ne pas être capturées par le paramètre.
+
+  // GET /api/tools → { tools:[...] }
+  app.get('/api/tools', wrap(ctx, 'GET', '/api/tools', async (c) => {
+    sendJson(c.res, 200, { tools: store.list() });
+  }));
+
+  // POST /api/tools → 201 { tool }
+  app.post('/api/tools', wrap(ctx, 'POST', '/api/tools', async (c) => {
+    const { res, body, ip } = c;
+    const v = validateNewTool(body);
+    if (store.findByName(v.name)) {
+      auditCall(ctx, ip, 'tools.create', v.name, 'conflict');
+      throw new HttpError(409, 'conflict', `un outil nommé « ${v.name} » existe déjà`);
+    }
+    if (store.list().length >= MAX_TOOLS) {
+      throw new HttpError(400, 'bad_request', `trop d'outils (max ${MAX_TOOLS})`);
+    }
+    const now = new Date().toISOString();
+    // NB : on ne loggue JAMAIS http.headers (peut contenir des secrets) — seulement id/name/type
+    const tool = { ...v, id: randomUUID(), createdAt: now, updatedAt: now };
+    store.save(tool);
+    auditCall(ctx, ip, 'tools.create', `${tool.id}:${tool.name}`, `type:${tool.type}`);
+    sendJson(res, 201, { tool });
+  }));
+
+  // GET /api/tools/export → JSON téléchargeable (Content-Disposition: attachment)
+  app.get('/api/tools/export', wrap(ctx, 'GET', '/api/tools/export', async (c) => {
+    const { res, ip } = c;
+    auditCall(ctx, ip, 'tools.export', `count:${store.list().length}`, 'ok');
+    const payload = { version: 1, exportedAt: new Date().toISOString(), tools: store.list() };
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="vibecodeweb-tools.json"',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify(payload, null, 2));
+  }));
+
+  // POST /api/tools/import → body { tools:[...] } → merge par name (remplace l'existant)
+  app.post('/api/tools/import', wrap(ctx, 'POST', '/api/tools/import', async (c) => {
+    const { res, body, ip } = c;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.tools)) {
+      throw new HttpError(400, 'bad_request', 'corps attendu : { "tools": [ ... ] }');
+    }
+    if (body.tools.length < 1 || body.tools.length > MAX_IMPORT) {
+      throw new HttpError(400, 'bad_request', `tools: tableau de 1 à ${MAX_IMPORT} entrées requis`);
+    }
+    // validation stricte de TOUT le lot avant toute mutation
+    const incoming = body.tools.map((t, i) => {
+      try {
+        return validateNewTool(t);
+      } catch (e) {
+        if (e instanceof HttpError) throw new HttpError(400, 'bad_request', `tools[${i}]: ${e.message}`);
+        throw e;
+      }
+    });
+    const seen = new Set();
+    incoming.forEach((t, i) => {
+      if (seen.has(t.name)) {
+        throw new HttpError(400, 'bad_request', `tools[${i}]: name « ${t.name} » dupliqué dans le lot`);
+      }
+      seen.add(t.name);
+    });
+    if (store.list().length + incoming.length > MAX_TOOLS) {
+      throw new HttpError(400, 'bad_request', `trop d'outils au total (max ${MAX_TOOLS})`);
+    }
+    const now = new Date().toISOString();
+    let created = 0;
+    let updated = 0;
+    for (const t of incoming) {
+      const existing = store.findByName(t.name);
+      if (existing) {
+        // merge par name : remplace le contenu, conserve id/createdAt
+        store.save({ ...t, id: existing.id, createdAt: existing.createdAt, updatedAt: now });
+        updated++;
+      } else {
+        store.save({ ...t, id: randomUUID(), createdAt: now, updatedAt: now });
+        created++;
+      }
+    }
+    auditCall(ctx, ip, 'tools.import', `created:${created},updated:${updated}`, 'ok');
+    sendJson(res, 200, { ok: true, imported: incoming.length, created, updated });
+  }));
+
+  // POST /api/tools/install → enregistre le pont MCP dans vibe (idempotent)
+  app.post('/api/tools/install', wrap(ctx, 'POST', '/api/tools/install', async (c) => {
+    const { res, ip } = c;
+    // idempotence : même source que GET /api/mcp (config.toml de vibe)
+    const already = listMcpServers().find((s) => s.name === INSTALL_NAME);
+    if (already) {
+      auditCall(ctx, ip, 'tools.install', INSTALL_NAME, 'already_installed');
+      sendJson(res, 200, { ok: true, installed: false, alreadyInstalled: true, server: already });
+      return;
+    }
+    // spawn args tableau uniquement (§5.9) : node <abs>/src/mcp-tools-server.js
+    // + env pour que le pont retrouve tools.json et homeDir même si vibe les perd
+    const homeDir = (ctx.config && ctx.config.homeDir) || '';
+    const cliArgs = [
+      'mcp', 'add', INSTALL_NAME,
+      '--transport', 'stdio',
+      '--command', process.execPath,
+      '--arg', MCP_SERVER_PATH,
+      '--env', `VIBECODEWEB_DATA_DIR=${dataDir(ctx)}`,
+    ];
+    if (homeDir) cliArgs.push('--env', `VIBECODEWEB_HOME_DIR=${homeDir}`);
+    const r = await runVibe(ctx, cliArgs);
+    if (r.code !== 0) {
+      auditCall(ctx, ip, 'tools.install', INSTALL_NAME, 'error');
+      const msg = firstLine(r.stderr || r.stdout || r.error || 'échec de vibe mcp add').slice(0, 300);
+      throw new HttpError(400, 'bad_request', `vibe mcp add a échoué: ${msg}`);
+    }
+    const server = listMcpServers().find((s) => s.name === INSTALL_NAME) || null;
+    auditCall(ctx, ip, 'tools.install', INSTALL_NAME, 'ok');
+    sendJson(res, 200, { ok: true, installed: true, alreadyInstalled: false, server });
+  }));
+
+  // PUT /api/tools/:id → { tool } (champs partiels ; le name en conflit → 409)
+  app.put('/api/tools/:id', wrap(ctx, 'PUT', '/api/tools/:id', async (c) => {
+    const { res, params, body, ip } = c;
+    const existing = getToolOrError(params);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
+    }
+    // on fusionne puis on revalide le tool complet (mêmes règles strictes que POST)
+    const candidate = {
+      name: body.name !== undefined ? body.name : existing.name,
+      description: body.description !== undefined ? body.description : existing.description,
+      type: body.type !== undefined ? body.type : existing.type,
+      params: body.params !== undefined ? body.params : existing.params,
+      enabled: body.enabled !== undefined ? body.enabled : existing.enabled,
+      http: body.http !== undefined ? body.http : existing.http,
+      command: body.command !== undefined ? body.command : existing.command,
+    };
+    const v = validateNewTool(candidate);
+    const clash = store.findByName(v.name);
+    if (clash && clash.id !== existing.id) {
+      auditCall(ctx, ip, 'tools.update', `${existing.id}:${v.name}`, 'conflict');
+      throw new HttpError(409, 'conflict', `un autre outil nommé « ${v.name} » existe déjà`);
+    }
+    const tool = { ...v, id: existing.id, createdAt: existing.createdAt, updatedAt: new Date().toISOString() };
+    store.save(tool);
+    auditCall(ctx, ip, 'tools.update', `${tool.id}:${tool.name}`, `type:${tool.type}`);
+    sendJson(res, 200, { tool });
+  }));
+
+  // DELETE /api/tools/:id → { ok:true }
+  app.delete('/api/tools/:id', wrap(ctx, 'DELETE', '/api/tools/:id', async (c) => {
+    const { res, params, ip } = c;
+    const tool = getToolOrError(params);
+    store.remove(tool.id);
+    auditCall(ctx, ip, 'tools.delete', `${tool.id}:${tool.name}`, 'ok');
+    sendJson(res, 200, { ok: true });
+  }));
+
+  // POST /api/tools/:id/toggle → body { enabled:boolean } → { tool }
+  app.post('/api/tools/:id/toggle', wrap(ctx, 'POST', '/api/tools/:id/toggle', async (c) => {
+    const { res, params, body, ip } = c;
+    const tool = getToolOrError(params);
+    if (!body || typeof body !== 'object' || typeof body.enabled !== 'boolean') {
+      throw new HttpError(400, 'bad_request', 'enabled requis (booléen)');
+    }
+    tool.enabled = body.enabled;
+    tool.updatedAt = new Date().toISOString();
+    store.save(tool);
+    auditCall(ctx, ip, 'tools.toggle', `${tool.id}:${tool.name}`, `enabled:${tool.enabled}`);
+    sendJson(res, 200, { tool });
+  }));
+}
+
+export const __test = {
+  RE_TOOL_NAME,
+  HTTP_METHODS,
+  INSTALL_NAME,
+  MCP_SERVER_PATH,
+  validateNewTool,
+  validateParamsSchema,
+  validateHttpConfig,
+  validateCommand,
+  createToolsStore,
+  listMcpServers,
+};

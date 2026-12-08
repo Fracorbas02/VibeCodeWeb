@@ -1,0 +1,14 @@
+{
+  "name": "vibecodeweb",
+  "version": "1.0.0",
+  "description": "Interface web d'administration du harnais Vibe (Mistral Vibe CLI) — backend core, zéro dépendance externe, Node >= 20, stdlib uniquement.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {}
+}

@@ -1,0 +1,296 @@
+# CONTRACT.md — VibeCodeWeb
+
+Interface web d'administration du harnais Vibe (Mistral Vibe CLI) tournant sur un VPS.
+Objectif : exposer une UI web (chat + gestion) qui pilote `vibe` en mode headless sur le
+serveur, avec gestion des serveurs MCP (nouveaux outils) et des agents/bots (Mistral).
+
+Projet racine : `/home/fracorbas/Documents/GIT/perso/VibeCodeWeb/`
+
+## 1. Règles communes (obligatoires pour tous les blocs)
+
+- **Zéro dépendance npm externe.** Node.js >= 20, modules ES (`"type": "module"`), stdlib uniquement (`node:http`, `node:crypto`, `node:fs`, `node:path`, `node:child_process`, `node:url`). Le serveur doit pouvoir démarrer avec un simple `node server.js` sur un VPS nu.
+- **Frontend vanilla** : HTML + CSS + JS ES2022 pur, aucun framework, aucun CDN, **aucun script inline** (CSP stricte), aucun gestionnaire d'événements inline (`onclick=` interdit).
+- UI en **français**, thème sombre. Texte utilisateur toujours inséré via `textContent` ou après échappement HTML — jamais d'`innerHTML` avec des données.
+- **Sécurité défensive obligatoire** (voir §5) : ce service donne accès à un agent qui exécute du code sur le serveur. Aucune exception.
+- Ne jamais logger de secrets (token, clés API, contenus de messages). Logger au plus les longueurs.
+- Ne pas créer de fichiers hors de son périmètre (§3). En cas de besoin, le signaler dans le message final.
+- Ne pas modifier les fichiers d'un autre bloc. Lire `CONTRACT.md` en entier avant de commencer.
+- Identifiants/contract : noms de routes, de champs JSON, d'ids DOM définis ci-dessous — ne pas les renommer.
+
+## 2. Architecture
+
+```
+Navigateur ──HTTP/SSE──> server.js (node:http, 127.0.0.1:8787 par défaut)
+                             │ spawn (args tableau, jamais de shell string)
+                             ▼
+                       `vibe -p ... --output streaming [--resume SID] --workdir DIR ...`
+                             │ stdout NDJSON (1 entrée JSON par ligne)
+                             ▼
+                       store JSON (data/) + broadcast SSE vers les clients connectés
+```
+
+Le pont vers Vibe est prouvé : `vibe -p "..." --output streaming --max-turns N --workdir D`
+émet sur stdout des lignes NDJSON (entries du journal : `type` = `message`/`reasoning`/`tool_call`/..., champ `sessionId`). `vibe --resume <sessionId> -p "..."` reprend la conversation. `vibe mcp add|remove` gère les serveurs MCP dans `~/.vibe/config.toml` (section `[[mcp_servers]]`). Les agents custom sont des fichiers TOML dans `~/.vibe/agents/*.toml` lancés via `vibe --agent <name>`.
+
+## 3. Périmètre des fichiers (disjoints — ne toucher que ceux-là)
+
+| Bloc | Fichiers |
+|---|---|
+| backend-core | `package.json`, `.env.example`, `server.js`, `src/core/*.js` (config, logger/audit, auth, httpd, store, vibe, sse, features-loader) |
+| features | `src/features/mcp.js`, `src/features/agents.js`, `src/features/bots.js` uniquement |
+| frontend | `public/index.html`, `public/app.js`, `public/style.css` uniquement |
+| docs-deploy | `README.md`, `.gitignore`, `docs/DEPLOY.md`, `deploy/vibecodeweb.service`, `deploy/Caddyfile.example`, `deploy/nginx-site.conf.example` uniquement |
+
+Convention features : chaque fichier de `src/features/` est un module ES qui exporte
+`export function register(ctx)` (et éventuellement `export const routes` non requis).
+`ctx` = `{ app, config, store, logger, vibe, auth }` où `app` expose `app.get/post/put/patch/delete(path, handler)`.
+Le chargeur (dans `src/core/`) importe automatiquement tous les `src/features/*.js`
+(ordre alphabétique) et appelle `register(ctx)`. **Ne pas modifier `server.js` ni `src/core/`.**
+
+## 4. Contrat HTTP
+
+Préfixe `/api`. Sauf `/api/health` et `/api/login`, toutes les routes exigent une auth :
+cookie `vcw_session` **ou** header `Authorization: Bearer <VIBECODEWEB_TOKEN>`.
+Toute méthode mutante (POST/PUT/PATCH/DELETE) exige en plus le header
+`X-Requested-With: vibecodeweb` (anti-CSRF, defense in depth avec SameSite=Strict).
+
+Corps JSON uniquement, `Content-Type: application/json`, taille max 1 MiB (413 sinon).
+Erreurs : `{ "error": "<code>", "message": "..." }` — codes : `unauthorized`, `forbidden`,
+`not_found`, `bad_request`, `conflict`, `rate_limited`, `too_large`, `internal`.
+
+### Core
+- `GET /api/health` (public) → `200 {ok:true}`
+- `POST /api/login` body `{token}` → `200 {ok:true}` + `Set-Cookie: vcw_session=...` ; `401` si token faux ; `429` si rate-limit (5 tentatives/60 s/IP)
+- `POST /api/logout` → `200 {ok:true}`, cookie expiré
+- `GET /api/meta` → `{ok, version, vibeVersion, defaultModel, defaultAgent, defaultApprovalPolicy, maxTurns, runTimeoutSec, approvalPolicies:["ask","accept-edits","smart-approve","auto-approve"], allowedDirs:[...]}`
+- `GET /api/sessions` → `{sessions:[SessionSummary]}` (sans `entries`)
+- `POST /api/sessions` body `{workdir, title?, model?, agent?, approvalPolicy?}` → `201 {session:Session}` ; `400` si `workdir` hors des racines autorisées
+- `GET /api/sessions/:id` → `{session:Session}` (avec `entries`)
+- `PATCH /api/sessions/:id` body `{title?}` → `{session}`
+- `DELETE /api/sessions/:id` → `{ok:true}` (tue le run actif s'il y en a un)
+- `POST /api/sessions/:id/messages` body `{text}` → `202 {runId}` ; `409 {error:"conflict"}` si un run est déjà actif sur la session
+- `POST /api/sessions/:id/stop` → `{ok:true}` (SIGTERM sur le process fils)
+- `GET /api/sessions/:id/stream` → **SSE** (voir §4.1)
+- `GET /api/audit?limit=200` → `{entries:[{ts,ip,action,target,status}]}`
+
+### Features (mcp.js)
+- `GET /api/mcp` → `{servers:[{name, transport, url?, command?, args?, env?, headers?, enabled?}]}` (parsé depuis `~/.vibe/config.toml`, section `[[mcp_servers]]`)
+- `POST /api/mcp` body `{name, transport:"stdio"|"http"|"streamable-http", url?, command?, args?, env?{"K":"V"}, header?["N=V"], apiKeyEnv?}` → exécute `vibe mcp add ...` (spawn args tableau) puis → `201 {server}` relu depuis la config
+- `DELETE /api/mcp/:name` → `vibe mcp remove <name>` → `{ok:true}`
+
+### Features (agents.js)
+- `GET /api/agents` → `{agents:[{name, displayName?, description?, model?, enabledTools?, file}]}` (liste `~/.vibe/agents/*.toml`, parsing TOML minimal : clés simples + tableaux de chaînes)
+- `GET /api/agents/:name` → `{name, toml}` (contenu brut)
+- `PUT /api/agents/:name` body `{toml}` → écrit `~/.vibe/agents/<name>.toml` (mode 0600), `name` validé `^[A-Za-z0-9_-]{1,64}$` → `{name}`
+- `DELETE /api/agents/:name` → `{ok:true}`
+
+### Features (bots.js) — presets nommés (agent + modèle + workdir + politique) persistés dans `data/bots.json`
+- `GET /api/bots` → `{bots:[Bot]}`
+- `POST /api/bots` body `{name, description?, agent?, model?, workdir, approvalPolicy?}` → `201 {bot}` (id = uuid)
+- `PUT /api/bots/:id` body (champs partiels) → `{bot}`
+- `DELETE /api/bots/:id` → `{ok:true}`
+- `POST /api/bots/:id/run` body `{text}` → crée une session web à partir du bot, y envoie le message → `202 {sessionId, runId}`
+
+### Modèles de données
+- `Session = {id, title, workdir, model, agent, approvalPolicy, vibeSessionId|null, createdAt, updatedAt, activeRunId|null, entries:[Entry]}`
+- `Entry` = entry NDJSON brute émise par vibe (on stocke tel quel : `{id, sessionId, turnId, type, role?, content?, text?, ...}`)
+- `Bot = {id, name, description, agent, model, workdir, approvalPolicy, createdAt, updatedAt}`
+- Persistance : `data/sessions.json`, `data/bots.json` (écriture atomique tmp+rename), `data/audit.log` (lignes JSON), `data/runs/<runId>/` (export vibe via `--output-dir`).
+
+### 4.1 SSE — `GET /api/sessions/:id/stream`
+Headers : `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
+Événements :
+- `event: hello` data `{sessionId}` à la connexion
+- `event: entry` data = Entry JSON (chaque ligne NDJSON reçue de vibe)
+- `event: status` data `{runId, state:"running"|"done"|"error"|"stopped", exitCode?}`
+- `event: error` data `{runId?, message}`
+Heartbeat `: ping\n\n` toutes les 25 s. Un client SSE voit les runs de sa session (tous runs confondus de la session, filtrés côté client par runId si besoin).
+
+## 5. Exigences de sécurité (obligatoires, testables)
+
+1. **Refus de démarrer sans `VIBECODEWEB_TOKEN`** (>= 16 caractères) : exit code 1 + message clair.
+2. Bind par défaut `127.0.0.1:8787` ; si `VIBECODEWEB_HOST` est `0.0.0.0`/`::`, warning explicite au démarrage ("exposé sur toutes les interfaces — exige un reverse proxy TLS + cette auth").
+3. Cookie `vcw_session` = `base64url(payload).base64url(hmac)` avec `payload={"iat":...,"exp":...}`, HMAC-SHA256, clé = SHA256(token) (invalide le cookie si le token change). Attributs : `HttpOnly; SameSite=Strict; Path=/; Max-Age=<TTL>` ; `Secure` si la requête est HTTPS (socket chiffré, ou `X-Forwarded-Proto: https` si `VIBECODEWEB_TRUST_PROXY=true`).
+4. Comparaison du token en temps constant (`crypto.timingSafeEqual` sur buffers de même longueur).
+5. Rate-limit login : 5 tentatives / 60 s / IP → `429` ; tout échec audité.
+6. Headers de sécurité sur **chaque** réponse : `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, et CSP : `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`.
+7. Serveur de fichiers statiques : uniquement depuis `public/`, résolution `realpath` + vérification de préfixe, pas de directory listing, `index.html` par défaut, content-types sûrs (html/css/js/svg/png/ico/json/map), `Cache-Control: no-store` pour le HTML.
+8. Validation des paramètres de path : ids `^[A-Za-z0-9_-]{1,64}$` ; `workdir` doit exister, être un répertoire, et son `realpath` doit être contenu dans une des racines de `VIBECODEWEB_ALLOWED_DIRS` (défaut `$HOME`), racines résolues en realpath.
+9. `child_process.spawn` toujours avec **tableau d'args** (jamais `exec` avec string interpolée).
+10. Audit : chaque appel mutant et chaque login (succès/échec) ajoute une ligne JSON dans `data/audit.log` `{ts, ip, action, target, status}` — jamais de token ni de contenu de message.
+11. Timeout des runs : `VIBECODEWEB_RUN_TIMEOUT_SEC` (défaut 900) → SIGTERM, 5 s, puis SIGKILL.
+12. Un seul run actif par session (409 sinon) ; `stop` envoie SIGTERM.
+
+## 6. Contrat pont Vibe (`src/core/vibe.js`)
+
+- Binaire : `VIBECODEWEB_VIBE_BIN` (défaut `vibe`). Version mise en cache au démarrage (`vibe --version`).
+- Premier message d'une session :
+  `vibe --workdir <w> -p <text> --output streaming --max-turns <N> --approval-policy <p> [--model <m>] [--agent <a>] --output-dir <dataDir>/runs/<runId>`
+- Messages suivants : idem + `--resume <vibeSessionId>`.
+- `N` = `VIBECODEWEB_MAX_TURNS` (défaut 25). Env hérité du process.
+- stdout découpé en lignes ; chaque ligne non vide = JSON.parse → entry ; push dans `session.entries`, broadcast SSE `entry`, extraire `sessionId`.
+- Fin : `status` done (exitCode 0 ou 3) / error (autre) ; si `sessionId` connu → `session.vibeSessionId` ; persister ; audit.
+- stderr : bufferisé (max 64 Ko), logué tronqué en cas d'erreur.
+
+## 7. Variables d'environnement
+
+| Var | Défaut | Rôle |
+|---|---|---|
+| `VIBECODEWEB_TOKEN` | **requis** | token d'accès (Bearer + login) |
+| `VIBECODEWEB_HOST` | `127.0.0.1` | bind |
+| `VIBECODEWEB_PORT` | `8787` | port |
+| `VIBECODEWEB_ALLOWED_DIRS` | `$HOME` | racines autorisées pour `workdir` (séparées par `:`) |
+| `VIBECODEWEB_DATA_DIR` | `./data` | persistance |
+| `VIBECODEWEB_VIBE_BIN` | `vibe` | binaire vibe |
+| `VIBECODEWEB_DEFAULT_MODEL` | `mistral-large-latest` | modèle proposé par défaut |
+| `VIBECODEWEB_DEFAULT_AGENT` | `""` | agent par défaut |
+| `VIBECODEWEB_DEFAULT_APPROVAL` | `smart-approve` | politique d'approbation par défaut |
+| `VIBECODEWEB_MAX_TURNS` | `25` | `--max-turns` |
+| `VIBECODEWEB_RUN_TIMEOUT_SEC` | `900` | timeout d'un run |
+| `VIBECODEWEB_TRUST_PROXY` | `false` | honorer `X-Forwarded-Proto` pour le flag `Secure` |
+| `VIBECODEWEB_SESSION_TTL_SEC` | `43200` | durée de validité du cookie |
+
+## 8. Contrat frontend (`public/`)
+
+- Routes de hachage : `#/chat` (défaut), `#/mcp`, `#/agents`, `#/bots`, `#/settings`. Écran de login si 401.
+- ids DOM attendus : `#login-view`, `#login-token`, `#login-submit`, `#login-error`, `#app`, `#nav a[data-route]`, `#session-list`, `#new-session-form` avec `#ns-workdir`, `#ns-title`, `#ns-model`, `#ns-agent`, `#ns-approval`, `#chat-log`, `#composer` avec `#composer-input`, `#composer-send`, `#composer-stop`, `#session-title`, `#mcp-list`, `#mcp-form`, `#agent-list`, `#agent-editor`, `#agent-save`, `#agent-delete`, `#bot-list`, `#bot-form`, `#meta-view`, `#audit-list`.
+- Helper `api(path, {method, body})` : ajoute `X-Requested-With: vibecodeweb`, gère 401 → écran login, parse JSON, lève sur erreur.
+- SSE : `new EventSource('/api/sessions/' + id + '/stream')` ; `entry` → rendu, `status` done/error/stopped → réactive le composer et rafraîchit la liste ; `error` → bannière.
+- Rendu des entrées : `role:user` → `.msg.user` ; `role:assistant` → `.msg.assistant` (texte échappé puis blocs ``` → `<pre><code>`) ; `type` contenant `tool` → `.msg.tool` repliable (`<details>`) ; `reasoning` → `.msg.reasoning` repliable. Jamais d'HTML injecté.
+- Classes CSS : `.msg`, `.user`, `.assistant`, `.tool`, `.reasoning`, `.banner.error`, `.badge`, etc. dans `style.css`.
+
+## 9. Vérification exigée de chaque bloc
+
+- **backend-core** : `node --check` sur chaque fichier ; démarrer avec un token de test ; `curl` health → login (cookie) → meta → créer session (`workdir=/tmp`) → poster un message réel (`texte` bref, max-turns 1 via env) → lire le flux SSE → vérifier `vibeSessionId` retenu et `--resume` au 2ᵉ message. Reporter les commandes + résultats.
+- **features** : `node --check` ; test du parser MCP sur la config réelle (lecture seule) ; test CRUD agents avec un agent temporaire clairement nommé (`vcw-selftest`) puis suppression ; test bots via curl contre le serveur lancé par backend-core si dispo, sinon tests unitaires des modules avec un store temporaire. Ne jamais laisser de fichier de test dans `~/.vibe`.
+- **frontend** : `node --check public/app.js` ; `curl` la page servie (200 + headers CSP) ; cohérence ids HTML ↔ app.js (grep croisé).
+- **docs-deploy** : chemins absolus cohérents avec le projet ; `systemd-analyze verify` du unit si systemd présent ; relecture de DEPLOY.md (TLS obligatoire, firewall, tunnel SSH, pas de `0.0.0.0` sans proxy).
+
+## 10. Message final attendu de chaque bloc
+
+Liste des fichiers créés/modifiés, commandes de vérification + résultat, écarts éventuels au contrat, et fichiers qu'il aurait fallu toucher hors périmètre.
+
+## 11. Addendum v2 — retours utilisateur (style Hermes, automatisation, bug modèle)
+
+### 11.1 Modèle par défaut lu dans la config vibe (bug « Unknown model: mistral-large-latest »)
+- Résolution du modèle par défaut : `VIBECODEWEB_DEFAULT_MODEL` (env) > `active_model` lu dans le fichier de config vibe > `mistral-large-latest`.
+- Fichier de config vibe : `VIBECODEWEB_VIBE_CONFIG`, défaut `~/.vibe/config.toml`. Parsing TOML minimal (réutiliser le parseur existant `parseToml` de `src/features/mcp.js` ou un parseur core équivalent — les tables `[[models]]` deviennent un tableau d'objets avec champs `alias`/`name`).
+- `GET /api/meta` gagne **`models: string[]`** = tous les `alias` (plus `name` si différent) des `[[models]]`, avec `active_model` en premier. Sert à peupler le sélecteur de modèle côté UI.
+
+### 11.2 Home dédiée façon `~/.hermes` — le workdir n'est plus demandé à l'utilisateur
+- Nouvelle var d'env **`VIBECODEWEB_HOME_DIR`**, défaut `~/.vibecodeweb`. Le répertoire est créé au boot (mkdir -p) et son realpath est ajouté automatiquement en tête de `allowedDirs`.
+- `POST /api/sessions` : `workdir` devient **optionnel** — défaut = `homeDir`. Validation inchangée (realpath dans allowedDirs).
+- `POST /api/bots` et `PUT /api/bots/:id` : idem, `workdir` optionnel → défaut `homeDir`.
+- `GET /api/meta` gagne **`homeDir`**.
+
+### 11.3 Titre de session automatique
+- `POST /api/sessions` sans `title` → `title: null`.
+- Au premier `POST /api/sessions/:id/messages`, si `session.title == null` → `title = text.trim().slice(0, 60)` (persisté).
+
+### 11.4 Réglages globaux persistés (nouveau)
+- Persistance `data/settings.json` via le store : `{ defaultModel?, defaultAgent?, defaultApprovalPolicy? }`.
+- **`GET /api/settings`** → `{ defaultModel, defaultAgent, defaultApprovalPolicy }` effectifs (settings sinon défauts config, modèle résolu per 11.1).
+- **`PUT /api/settings`** body partiel ; validation : `defaultApprovalPolicy` ∈ `["ask","accept-edits","smart-approve","auto-approve"]` ; `defaultModel` ∈ `meta.models` si la liste est non vide (sinon chaîne non vide) ; `defaultAgent` chaîne (vide = aucun). Persisté + audit.
+- `GET /api/meta` : `defaultModel/defaultAgent/defaultApprovalPolicy` reflètent désormais les **settings effectifs** (11.4), pas seulement la config.
+- Les nouvelles sessions (`POST /api/sessions` sans champs explicites) et les bots sans champs explicites utilisent ces défauts effectifs.
+
+### 11.5 UI v2 style Hermes (périmètre `public/` uniquement)
+- **Sidebar gauche** : bouton « + Nouvelle session » (aucun champ), liste des sessions (titre auto, workdir en petit, bouton supprimer).
+- **Top bar** : logo « VibeCodeWeb », nav Chat / MCP / Agents / Bots / Réglages, badge du modèle actif (+ agent si renseigné), bouton Déconnexion.
+- **Chat** : bulles avec rôle (avatar/label), rendu **markdown sûr** côté client (échappement HTML d'abord, puis : blocs de code délimités par trois backticks avec label de langage + bouton « Copier », code inline, gras, italique, titres, listes, liens http(s) uniquement, blockquote, hr) ; tool calls en cartes repliables (nom d'outil + args/résultat en `<pre>`) ; reasoning repliable ; indicateur « en cours… » pendant le stream ; auto-scroll ; resync à la reconnexion SSE.
+- **Composer** : textarea auto-extensible, Entrée = envoyer, Maj+Entrée = saut de ligne, boutons Envoyer / Stop (Stop visible pendant un run).
+- **Plus de champ workdir** dans les formulaires session et bot — tout est automatique (homeDir). Les formulaires bot gardent nom/description/agent/modèle/approbation avec option « Par défaut ».
+- **Page Réglages** : selects modèle (options `meta.models`), agent (options `GET /api/agents`), approbation (`meta.approvalPolicies`) → `PUT /api/settings` ; affichage de `homeDir`, `vibeVersion`, et audit (`GET /api/audit`).
+- Conservé : hash routing (#/chat, #/mcp, #/agents, #/bots, #/settings), helper `api()` + `X-Requested-With: vibecodeweb` + 401 → login, SSE `hello/entry/status/error`, **CSP : aucun script inline, aucun `innerHTML` avec des données** (createElement + textContent, ou markdown préalablement échappé), classes cohérentes avec `style.css`.
+
+## 12. Addendum v3 — UI moderne façon Hermes, flux de pensée, agents managés Mistral, équipes multi-agents
+
+### 12.1 Entrées « effect » de vibe → flux de pensée (thought stream)
+Vibe émet des entrées `type:"effect"` pour chaque outil : champs observés — `title` (ex "file_system.bash"), `detail.toolName`, `detail.kind`, `detail.input` (ex {command}), `detail.display.{verb,settledVerb,message,settledMessage,summary,statusText}` (ex verb "Running", settledVerb "Ran", settledMessage "ls /tmp"), `state.status` ("running"/"completed"/…), `state.output` ({stdout,stderr,…}) ou `state.error`.
+Le front rend ça en **lignes compactes inline** dans le flux : icône + « {settledVerb|verb} {settledMessage|message|title} » + spinner tant que running + ✓/✗ selon `state.status` + `<details>` dépliant avec input JSON et output tronqué. `type:"reasoning"` → repliable « Raisonnement ». `type:"message"` → bulles user/assistant.
+
+### 12.2 Markdown riche (fix : les tableaux rendu brut en v2)
+Renderer markdown côté client, toujours sûr (échapper HTML d'abord) : blocs de code (trois backticks) avec label de langue + bouton Copier + **coloration syntaxique légère par regex** (innerHTML autorisé UNIQUEMENT sur le code préalablement échappé, tokens enveloppés dans des <span class="tok-*">) ; tableaux markdown `| a | b |` + ligne d'alignement `:--`/`--:`/`:-:` → <table> ; ~~barré~~ ; tâches `- [ ]` / `- [x]` ; `code` inline ; **gras** ; *italique* ; # titres ; listes ; > blockquote ; liens et images **http(s) uniquement** ; hr. Ordre : extraction des blocs de code d'abord, puis rendu bloc (titres/listes/tableaux/quote/hr), puis inline.
+
+### 12.3 MCP déplacé dans Réglages
+Nav finale : **Chat / Équipes / Agents / Réglages**. L'onglet MCP disparaît ; la gestion MCP (liste + ajout stdio/http + suppression, routes /api/mcp inchangées) devient une section « Outils & connecteurs MCP » de la page Réglages. L'onglet Bots disparaît (remplacé par Équipes, §12.5).
+
+### 12.4 Agents managés Mistral (Studio Agents API beta) — nouveau module `src/features/mistral.js`
+Config : `MISTRAL_API_KEY` (ou `VIBECODEWEB_MISTRAL_API_KEY`) + `VIBECODEWEB_MISTRAL_API_BASE` (défaut `https://api.mistral.ai`). Sans clé : GET → `{configured:false,...}`, mutations → 503 `{error:"no_mistral_key"}`. Jamais de log de la clé. Appels UNIQUEMENT vers `base` (env publique pour tests mock), header `Authorization: Bearer <clé>`, timeout 120 s, ids validés `^[A-Za-z0-9_-]{1,64}$`.
+Routes (toutes auditées) :
+- `GET /api/mistral/status` → `{configured, base}`
+- `GET /api/mistral/connectors` → proxy `GET {base}/v1/connectors` → `{connectors:[...]}`
+- `GET /api/mistral/agents` → proxy `GET {base}/v1/agents` → `{agents:[{id:"ag_…",name,description,model,…}]}`
+- `POST /api/mistral/agents` body `{name, description?, model, instructions?, connectorIds?: string[], builtinTools?: ("web_search"|"code_interpreter"|"image_generation")[]}` → `tools = [...builtinTools.map(t=>({type:t})), ...connectorIds.map(id=>({type:"connector",connectorId:id}))]` → `POST {base}/v1/agents` → 201 `{agent}`
+- `DELETE /api/mistral/agents/:id` → `DELETE {base}/v1/agents/{id}` → `{ok:true}`
+- Sessions de chat avec agent managé : `POST /api/sessions` accepte `kind:"mistral"` + `mistralAgentId` (workdir forcé à homeDir). `Session.kind` = `'vibe'` (défaut) | `'mistral'` ; la session stocke `mistralAgentId`. `POST /api/sessions/:id/messages` sur kind mistral → `POST {base}/v1/agents/completions` `{agent_id, messages:[transcript…], stream:true}` → parse le flux SSE type chat-completions → normalise en entrées (message/reasoning/effect) poussées dans `session.entries` + hub SSE ; fallback non-stream si besoin. Le transcript se reconstruit depuis `session.entries` (role user/assistant).
+
+### 12.5 Équipes multi-agents (remplace Bots — « trancher ») — nouveau module `src/features/teams.js`, suppression de bots.js
+- **Supprimer** `src/features/bots.js` et toutes les routes `/api/bots*` (plus de page Bots).
+- `Team = {id, name, task, members:[{kind:'vibe', agent, model?, approvalPolicy?, vibeSessionId?} | {kind:'mistral', agentId, name}], maxRounds, status:'idle'|'running'|'done'|'stopped'|'error', transcript:[{ts, memberIndex, label, text}], activeRunId, createdAt, updatedAt}` — persisté `data/teams.json` (étendre le store : listTeams/getTeam/saveTeam/deleteTeam).
+- Routes : `GET /api/teams` ; `POST /api/teams {name, task, members:[…], maxRounds?}` → 201 (validation : name `^[A-Za-z0-9_ .-]{1,80}$`, task non vide ≤ 4000 car., 1..8 membres, maxRounds 1..20 défaut 6, membres vibe → agent existe dans ~/.vibe/agents, membres mistral → agentId `^ag_[A-Za-z0-9_-]+$`) ; `GET /api/teams/:id` ; `DELETE /api/teams/:id` ; `POST /api/teams/:id/run` → 202 `{runId}` (409 si déjà running) ; `POST /api/teams/:id/stop` ; `GET /api/teams/:id/stream` (SSE : `hello`, `team-entry` {ts,memberIndex,label,text,partial?}, `status` {runId,state}) + heartbeat.
+- Orchestration (dans teams.js) : boucle `for round in 1..maxRounds` : pour chaque membre dans l'ordre, prompt = `Tâche commune : <task>
+
+Transcript :
+<transcript formaté « label: texte »>
+
+Tu es <label>, membre de l'équipe. Contribue à la tâche. Si la tâche est terminée, termine ta réponse par [TERMINÉ].` ; membre vibe → spawn `vibe --workdir homeDir --agent <agent> [-p prompt] [--resume <vibeSessionId>] --output streaming --max-turns 5 --approval-policy <p> [--model m]` (vibeSessionId du membre persisté dans la team) ; membre mistral → `POST {base}/v1/agents/completions` non-stream `{agent_id, messages:[{role:'system',content:prompt}]}`. La réponse texte est extraite (dernier message assistant), ajoutée au transcript, diffusée en SSE `team-entry`. Arrêt si `[TERMINÉ]` dans une réponse ou maxRounds atteint → status `done`. `stop` → abort (flag + SIGTERM du process courant). Persist à chaque étape. Audit.
+
+### 12.6 UI v3 (maquette Hermes fournie par l'utilisateur)
+- **Sidebar façon Hermes** : section « SESSIONS » (bouton « + New session », champ de recherche filtre, liste avec titre + date relative + ✕) et section « ÉQUIPES » (liste + ✕). Top bar : logo, onglets Chat/Équipes/Agents/Réglages, badge modèle actif, Déconnexion.
+- **Chat** : bulles avec avatar (Vibe) et nom, actions sous chaque message (copier, heure), markdown riche §12.2, **flux de pensée §12.1** (reasoning + effets en lignes « Ran … » avec état), bannière d'erreur stylisée, composer façon Hermes (placeholder « Message pour vibe… », Entrée/Maj+Entrée, boutons Envoyer/Stop).
+- **Page Agents** : deux cartes — « Agents locaux (vibe) » (liste + éditeur TOML + nouveau/supprimer ; note : contexte auto `~/.vibecodeweb/agents/<name>`) et « Agents managés Mistral » (status clé, liste depuis /api/mistral/agents, formulaire création name/description/model/instructions + multi-select connecteurs depuis /api/mistral/connectors + checkboxes outils builtin web_search/code_interpreter/image_generation, supprimer, bouton « Discuter » → `POST /api/sessions {kind:"mistral", mistralAgentId, title}` → chat).
+- **Page Équipes** : liste des teams (nom, tâche tronquée, statut badge, membres) + formulaire création (nom, tâche, cases à cocher membres = agents locaux + managés, maxRounds) + « Lancer » → vue détail équipe avec **transcript live façon chat de groupe** (SSE /api/teams/:id/stream, bulles par membre avec label coloré) + bouton Stop + relancer.
+- **Page Réglages** : réglages globaux (modèle/agent/approbation → PUT /api/settings, §11.4) + **section « Outils & connecteurs MCP »** (liste /api/mcp + formulaire ajout + delete) + méta (homeDir, vibeVersion, models) + audit.
+- Conservé : hash routing (#/chat, #/teams, #/agents, #/settings), api() + X-Requested-With + 401→login, CSP stricte (aucun script inline, innerHTML seulement sur contenu échappé pour le highlight de code), createElement/textContent partout ailleurs, thème sombre, FR.
+
+### 12.7 Périmètre v3 (disjoint)
+- **backend-v3** : `server.js`, `src/core/*` (dont store.js : teams), `src/features/mistral.js` (nouveau), `src/features/teams.js` (nouveau), **suppression** de `src/features/bots.js`, `.env.example` (ajout MISTRAL_API_KEY, VIBECODEWEB_MISTRAL_API_BASE), `package.json` si besoin.
+- **frontend-v3** : `public/*` uniquement.
+- **docs-v3** : `README.md`, `docs/DEPLOY.md`, `deploy/*` uniquement (documenter MISTRAL_API_KEY côté VPS, équipes, agents managés, sécurité).
+
+### 12.8 Vérification exigée v3
+- backend-v3 : node --check ; serveur lancé avec token test ; **mock de l'API Mistral** (petit serveur node local émulant GET /v1/connectors, GET/POST/DELETE /v1/agents, POST /v1/agents/completions en SSE) pointé via `VIBECODEWEB_MISTRAL_API_BASE=http://127.0.0.1:<port>` → tester status/connectors/agents CRUD + session kind mistral + message streamé en SSE ; sans clé → 503 clair ; teams : créer team avec 2 agents locaux (créer 2 TOML de test dans ~/.vibe/agents puis supprimer), run réel (petite tâche, maxRounds 2, max-turns 5) → transcript rempli, SSE team-entry, status done, [TERMINÉ] ou rounds ; 409 double run ; stop. Nettoyer.
+- frontend-v3 : node --check app.js ; grep croisé ids/classes ; négatifs (innerHTML non échappé, script inline, onclick) ; serveur réel : statiques 200 + CSP ; meta/settings/teams/mistral endpoints contre le backend.
+- docs-v3 : cohérence chemins/env, relecture.
+
+## 13. Addendum v4 — fix markdown (tableaux/gras+code), flux de pensée sobre, contexte par agent, outils personnalisés MCP
+
+### 13.1 Fix rendu markdown (bug : backticks littérales dans les cellules de tableau, gras+code cassé)
+- Le rendu inline (code span, gras, italique, barré, liens, images) doit s'appliquer **dans toutes les cellules de tableau**, pas seulement hors tableau.
+- Ordre inline : code spans `...` EN PREMIER (leur contenu est protégé), puis images, liens, **gras**, *italique*, ~~barré~~ — pour que `**gras + `code`**` fonctionne.
+- Ordre global : échapper HTML → extraire les blocs de code (fences, avec placeholders) → rendu bloc (titres, listes, tableaux, blockquote, hr) → rendu inline partout (y compris cellules) → réinjecter les blocs de code (avec highlight sur code échappé).
+- Fonction pure testable `renderMarkdownToHtml(text)` ; tests unitaires en node (tableau avec `code` en cellule, **gras+`code`**, etc.).
+
+### 13.2 Flux de pensée sobre (style Hermes images fournies)
+- Chaque entrée non-message (effect, reasoning, callback, type inconnu) → **UNE ligne compacte** : icône selon kind/type, label court (`settledVerb settledMessage` || `toolName` || `title` || type), état (spinner animé / ✓ / ✗), chevron, bouton × (dismiss persisté en localStorage `vcw-dismissed`).
+- Clic sur la ligne → déplie les détails inline (input en JSON pretty + output stdout/stderr tronqué). Mise à jour live par id conservée (running → completed).
+- Plus de grosses cartes séparées. CSS sobre (fond discret, petit texte). Les « Entrée : callback » deviennent des lignes sobres comme les autres.
+
+### 13.3 Contexte des agents (question utilisateur + behavior)
+- Rappel documented : profils d'agents = TOML dans `~/.vibe/agents/` (côté vibe) ; l'historique de conversation est stocké par **vibe dans `~/.vibe/`**, indexé par workdir ; notre home applicative = `~/.vibecodeweb`. Les agents managés Mistral ont leur contexte côté Studio (rien en local).
+- **Nouveau** : une session créée avec `agent: "<name>"` a pour workdir **`<homeDir>/agents/<name>`** (créé auto, realpath, sous homeDir donc autorisé) → contexte isolé par profil d'agent. Idem pour les membres vibe des équipes (teams.js). Sessions sans agent → homeDir inchangé. Note affichée dans l'UI (section agents locaux).
+
+### 13.4 Outils personnalisés (custom tools) + import/export + pont MCP vers vibe
+Contexte : vibe 3.x ne charge PLUS les tools Python de `~/.vibe/tools/` (déprécié, warning au démarrage) ; le point d'extension supporté est **MCP**. On expose donc les outils custom via un petit serveur MCP stdio que vibe lance.
+- `src/features/tools.js` : persistance `data/tools.json` (mode 0600). `Tool = {id, name ^[a-z][a-z0-9_]{1,63}$, description, type:'http'|'command', params (JSON schema objet), http?:{method,url,headers?,body?}, command?: string (template {{param}}), enabled, createdAt, updatedAt}`.
+  - Routes : `GET /api/tools`, `POST /api/tools`, `PUT /api/tools/:id`, `DELETE /api/tools/:id`, `POST /api/tools/:id/toggle {enabled}`, `GET /api/tools/export` → JSON téléchargeable (Content-Disposition), `POST /api/tools/import {tools:[...]}` → merge par name (remplace existant), `POST /api/tools/install` → enregistre le pont dans vibe : `vibe mcp add vibecodeweb-tools --transport stdio --command <node> <abs>/src/mcp-tools-server.js` (idempotent : si `vibecodeweb-tools` déjà dans GET /api/mcp → ok). Validations : url http(s) uniquement, method ∈ GET|POST|PUT|PATCH|DELETE, params = objet JSON schema valide, command non vide si type=command. Audit. Jamais de secret loggué (headers peut contenir des clés : masqué UI/logs).
+- `src/mcp-tools-server.js` (autonome, lancé par vibe) : lit `VIBECODEWEB_DATA_DIR`/tools.json (défaut `<racine>/data/tools.json`). Transport stdio MCP en **NDJSON JSON-RPC** (un message JSON par ligne) : `initialize` → `{protocolVersion, capabilities:{tools:{}}, serverInfo}` ; `notifications/*` et `ping` → ignorer/`{}` ; `tools/list` → tools enabled, nom `vcw_<name>`, `inputSchema` = params ; `tools/call {name, arguments}` → exécute avec substitution `{{param}}` : type http → requête node http(s) (timeout 30 s, url http(s) obligatoire, body template) ; type command → substitution shell-safe (valeur entre single quotes, `'` échappé en `'\''`) puis `spawn('sh',['-c',cmd])`, cwd = homeDir, timeout 30 s. Réponse `{result:{content:[{type:'text',text}], isError?}}`, texte tronqué à 20000 car. Erreurs → isError:true. Boucle readline stdin.
+- `server.js` : `POST /api/sessions` avec `agent` non vide → workdir = `<homeDir>/agents/<agent>` (mkdir + realpath + validation allowedDirs). `teams.js` : workdir des membres vibe idem.
+- Sécurité : type `command` exécute sur le serveur (comme le bash de vibe) → avertissement affiché à la création dans l'UI + doc.
+
+### 13.5 UI v4 (périmètre `public/`)
+- Fix markdown §13.1 dans app.js (+ tests unitaires node de renderMarkdownToHtml).
+- Flux de pensée sobre §13.2 (remplace les grosses cartes effect/reasoning par des lignes compactes dépliables + dismiss ×).
+- Réglages : nouvelle section « Outils personnalisés » — liste (nom `vcw_*`, type, toggle enabled, éditer, supprimer), boutons « Exporter JSON » / « Importer JSON » (file input) / « (Ré)installer dans vibe » (POST /api/tools/install), formulaire création/édition (nom, description, type, params JSON schema, bloc http method/url/headers/body, bloc command template `{{param}}`), avertissement sécurité type command.
+- Note « contexte auto : ~/.vibecodeweb/agents/<nom> » sous la section agents locaux.
+
+### 13.6 Périmètre v4 (disjoint)
+- **backend-v4** : `server.js`, `src/core/*`, `src/features/tools.js` (nouveau), `src/mcp-tools-server.js` (nouveau), `src/features/teams.js` (workdir membre), `.env.example` si besoin.
+- **frontend-v4** : `public/*` uniquement.
+- **docs-v4** : `README.md`, `docs/DEPLOY.md`, `deploy/*` (custom tools + pont MCP, contexte agents, note tools Python dépréciés, sécurité type command, export/import).
+
+### 13.7 Vérification exigée v4
+- backend-v4 : node --check ; **test du pont MCP à la main** : `node src/mcp-tools-server.js` avec VIBECODEWEB_DATA_DIR=/tmp/... , envoyer sur stdin `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{...}}`, `tools/list`, `tools/call` (tool http vers un mini serveur local, et tool command `echo {{x}}`) → lire stdout NDJSON ; tools CRUD/import/export/toggle via curl ; `install` testé avec HOME jetable (`HOME=/tmp/vcw-home vibe mcp add …` via le endpoint avec env? le endpoint utilise le vibe du process — pour ne pas polluer la vraie config, tester la commande `vibe mcp add` avec HOME=/tmp jetable séparément et vérifier l'install endpoint en mockant ou en acceptant l'ajout sur la vraie config puis `vibe mcp remove`) ; session avec agent → workdir `<homeDir>/agents/<agent>` vérifié ; teams membre workdir idem.
+- frontend-v4 : node --check ; tests node du renderer (cas bug) ; grep croisés ids/classes ; négatifs sécurité (innerHTML hors code échappé, etc.) ; serveur réel : statiques 200 + CSP ; routes /api/tools contre le backend.
+- docs-v4 : cohérence.

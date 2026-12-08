@@ -1,0 +1,93 @@
+// src/core/store.js — persistance atomique (tmp + rename) de data/sessions.json et data/teams.json, chargement au boot
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function createStore(dataDir) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const sessionsFile = path.join(dataDir, 'sessions.json');
+  const teamsFile = path.join(dataDir, 'teams.json');
+
+  function loadList(file, key) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(raw)) return raw;
+      if (raw && Array.isArray(raw[key])) return raw[key];
+      return [];
+    } catch {
+      return [];
+    }
+  }
+
+  // écriture atomique : fichier tmp + rename
+  function persist(file, data) {
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, file);
+  }
+
+  function loadObj(file) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function upsert(list, item) {
+    const i = list.findIndex((x) => x && x.id === item.id);
+    if (i >= 0) list[i] = item;
+    else list.push(item);
+  }
+
+  function removeById(list, id) {
+    const i = list.findIndex((x) => x && x.id === id);
+    if (i < 0) return false;
+    list.splice(i, 1);
+    return true;
+  }
+
+  const sessions = loadList(sessionsFile, 'sessions');
+  // addendum v3 §12.5 — équipes multi-agents persistées dans data/teams.json
+  const teams = loadList(teamsFile, 'teams');
+  // addendum v2 §11.4 — réglages globaux persistés (data/settings.json)
+  const settingsFile = path.join(dataDir, 'settings.json');
+  const settings = loadObj(settingsFile);
+
+  return {
+    // sessions
+    listSessions: () => sessions,
+    getSession: (id) => sessions.find((s) => s && s.id === id) || null,
+    insertSession(s) {
+      sessions.push(s);
+      persist(sessionsFile, sessions);
+    },
+    saveSession(s) {
+      upsert(sessions, s);
+      persist(sessionsFile, sessions);
+    },
+    deleteSession(id) {
+      const ok = removeById(sessions, id);
+      if (ok) persist(sessionsFile, sessions);
+      return ok;
+    },
+    // teams (addendum v3 §12.5)
+    listTeams: () => teams,
+    getTeam: (id) => teams.find((t) => t && t.id === id) || null,
+    saveTeam(t) {
+      upsert(teams, t);
+      persist(teamsFile, teams);
+    },
+    deleteTeam(id) {
+      const ok = removeById(teams, id);
+      if (ok) persist(teamsFile, teams);
+      return ok;
+    },
+    // settings (addendum §11.4)
+    getSettings: () => settings,
+    saveSettings(patch) {
+      Object.assign(settings, patch);
+      persist(settingsFile, settings);
+    },
+  };
+}

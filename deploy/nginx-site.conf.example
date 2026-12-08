@@ -1,0 +1,105 @@
+# ============================================================================
+# nginx-site.conf.example — VibeCodeWeb derrière nginx + TLS (Let's Encrypt)
+#
+# Pourquoi un reverse proxy TLS : l'interface pilote un agent qui exécute du
+# code sur le serveur. Le token, le cookie de session et le contenu des
+# conversations doivent transiter chiffrés (HTTPS), et le port applicatif
+# 8787 ne doit JAMAIS être ouvert directement (docs/DEPLOY.md §6).
+#
+# Installation (voir docs/DEPLOY.md §5) :
+#   sudo apt install nginx certbot python3-certbot-nginx
+#   sudo cp deploy/nginx-site.conf.example /etc/nginx/sites-available/vibecodeweb.conf
+#   # éditer : server_name + chemins des certificats
+#   sudo ln -s /etc/nginx/sites-available/vibecodeweb.conf /etc/nginx/sites-enabled/
+#   sudo certbot --nginx -d vibe.example.com     # émet/renseigne les certificats
+#   sudo nginx -t && sudo systemctl reload nginx
+#   curl -s https://vibe.example.com/api/health   # → {"ok":true}
+#
+# nginx écoute sur 443 (TLS) et proxifie vers 127.0.0.1:8787 uniquement.
+# ============================================================================
+
+# Rate-limit du login : 5 requêtes/minute/IP. Le backend applique aussi
+# 5 tentatives/60 s/IP → 429 (contrat §5.5) ; cette zone ajoute une protection
+# au niveau du proxy, utile contre les attaques distribuées.
+# (Contexte http : les fichiers de sites-enabled y sont inclus.)
+limit_req_zone $binary_remote_addr zone=vcw_login:10m rate=5r/m;
+
+upstream vibecodeweb_app {
+    server 127.0.0.1:8787;
+    keepalive 16;
+}
+
+# --- HTTP → HTTPS (laisser le bloc certbot gérer le défi ACME si besoin) ----
+server {
+    listen 80;
+    listen [::]:80;
+    server_name vibe.example.com;   # ← remplacer par votre domaine
+    return 301 https://$host$request_uri;
+}
+
+# --- HTTPS -------------------------------------------------------------------
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    # HTTP/2 : 'listen 443 ssl http2;' sur nginx < 1.25.1, 'http2 on;' sur >= 1.25.1
+    server_name vibe.example.com;   # ← remplacer par votre domaine
+
+    # Certificats Let's Encrypt (renseignés automatiquement par certbot --nginx)
+    ssl_certificate     /etc/letsencrypt/live/vibe.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/vibe.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:vcw_ssl:10m;
+    ssl_session_timeout 1d;
+    ssl_prefer_server_ciphers off;
+    # ssl_stapling on;               # optionnel (OCSP)
+    # ssl_stapling_verify on;
+
+    server_tokens off;
+
+    # Contrat §4 : corps JSON limité à 1 MiB (413 au-delà, aussi géré par l'app)
+    client_max_body_size 1m;
+
+    access_log /var/log/nginx/vibecodeweb.access.log;
+    error_log  /var/log/nginx/vibecodeweb.error.log warn;
+
+    # --- En-têtes transmis à l'app -----------------------------------------
+    # (définis au niveau server : hérités par toute location qui n'en définit
+    #  aucun — ne pas en ajouter dans les blocs location)
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    # X-Forwarded-Proto est INDISPENSABLE : avec VIBECODEWEB_TRUST_PROXY=true,
+    # l'app s'en sert pour poser le flag Secure sur le cookie vcw_session.
+    proxy_set_header X-Forwarded-Proto $scheme;
+    # SSE = HTTP/1.1 sans hop-by-hop 'Connection: keep-alive' vers l'upstream
+    proxy_set_header Connection        "";
+
+    # --- SSE : buffering OFF, timeouts longs --------------------------------
+    # Flux SSE v3 : GET /api/sessions/:id/stream (chat) ET
+    # GET /api/teams/:id/stream (transcript live des équipes multi-agents).
+    # proxy_buffering off est posé au niveau server : il couvre donc toutes
+    # les routes, y compris les deux flux SSE.
+    # Sans proxy_buffering off, nginx mettrait les événements en tampon et le
+    # navigateur n'afficherait rien pendant toute la durée du run.
+    # read/send timeouts longs : la connexion SSE reste ouverte longtemps
+    # (heartbeat de l'app toutes les 25 s → aucun risque de timeout réel).
+    proxy_buffering       off;
+    proxy_cache           off;
+    proxy_read_timeout    3600s;
+    proxy_send_timeout    3600s;
+    proxy_connect_timeout 30s;
+    add_header X-Accel-Buffering no always;
+
+    # --- Login : rate-limit 5 r/m, burst 5, statut 429 (contrat §5.5) -------
+    location = /api/login {
+        limit_req zone=vcw_login burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://vibecodeweb_app;
+    }
+
+    # --- Tout le reste : UI statique + /api/* + SSE --------------------------
+    location / {
+        proxy_pass http://vibecodeweb_app;
+    }
+}

@@ -1,0 +1,105 @@
+# ============================================================================
+# VibeCodeWeb — unité systemd (déploiement VPS défensif, voir docs/DEPLOY.md §4)
+#
+# Installation :
+#   sudo install -m 0644 deploy/vibecodeweb.service /etc/systemd/system/vibecodeweb.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now vibecodeweb
+#   sudo systemctl status vibecodeweb --no-pager
+#   sudo journalctl -u vibecodeweb -f
+#
+# ----------------------------------------------------------------------------
+# WorkingDirectory=/opt/vibecodeweb  (choix documenté, voir DEPLOY.md §2) :
+#   le projet est copié par root dans /opt/vibecodeweb, en root:root et en
+#   lecture seule pour le service (ProtectSystem=strict ci-dessous) : un
+#   process compromis ne peut PAS modifier le code pour se persister.
+#   Les seules écritures autorisées (ReadWritePaths) sont :
+#     /var/lib/vibecodeweb   → données applicatives (VIBECODEWEB_DATA_DIR :
+#                              sessions.json, teams.json, audit.log, runs/)
+#                              (v3 : bots.json est remplacé par teams.json ;
+#                               v4 : tools.json, écrit en mode 0600 — définitions des
+#                              outils personnalisés vcw_* dont les headers peuvent contenir
+#                              des clés API : fichier à traiter comme un secret, couvert par
+#                              data/ dans .gitignore, jamais loggué.
+#                              Le pont MCP « vibecodeweb-tools » (v4) lancé par vibe
+#                              (node /opt/vibecodeweb/src/mcp-tools-server.js) lit ce
+#                              fichier via VIBECODEWEB_DATA_DIR hérité : ReadWritePaths le
+#                              couvre déjà, et /opt en lecture seule suffit pour lire le
+#                              code du pont — aucun réglage supplémentaire nécessaire.)
+#     /home/vibecodeweb      → home de l'utilisateur de service, où le CLI vibe
+#                              écrit son état (~/.vibe : config.toml, agents,
+#                              sessions, logs)
+#
+# Variables d'environnement : /etc/vibecodeweb/env (root:root, mode 0600),
+#   ex. : VIBECODEWEB_TOKEN=... (obligatoire, >= 16 caractères),
+#         VIBECODEWEB_DATA_DIR=/var/lib/vibecodeweb,
+#         VIBECODEWEB_ALLOWED_DIRS=/srv/projects,
+#         VIBECODEWEB_TRUST_PROXY=true  (reverse proxy TLS de confiance devant),
+#         MISTRAL_API_KEY=... ou VIBECODEWEB_MISTRAL_API_KEY=...  (OPTIONNEL, v3 :
+#           agents managés Mistral pilotés depuis le serveur via l'API Studio.
+#           Sans cette clé l'app DÉMARRE quand même, mais GET /api/mistral/status
+#           → {"configured":false} et les mutations /api/mistral/* → 503
+#           {"error":"no_mistral_key"} (contrat §12.4). Clé DÉDIÉE à ce service,
+#           scopes agents/connecteurs minimaux, jamais logguée, jamais transmise
+#           au navigateur — voir docs/DEPLOY.md §3.1. Préférer
+#           VIBECODEWEB_MISTRAL_API_KEY si le CLI vibe doit garder sa propre clé
+#           de ~/.vibe/config.toml : un MISTRAL_API_KEY "nu" est hérité par les
+#           processus vibe spawnés.)
+#   VIBECODEWEB_DATA_DIR est hérité par les processus vibe spawnés (contrat §6) : c'est
+#   ainsi que le pont MCP stdio « vibecodeweb-tools » (v4, outils personnalisés vcw_*,
+#   lancé par vibe) retrouve $VIBECODEWEB_DATA_DIR/tools.json.
+#   Le tiret de "EnvironmentFile=-..." rend le fichier optionnel pour systemd,
+#   mais l'application REFUSE de démarrer sans VIBECODEWEB_TOKEN (exit 1,
+#   contrat §5.1) : en pratique le fichier est obligatoire.
+#
+# Le service écoute sur 127.0.0.1:8787 (défaut de l'app). NE JAMAIS ouvrir le
+# port 8787 dans le pare-feu (docs/DEPLOY.md §6) : l'exposition Internet passe
+# exclusivement par le reverse proxy TLS (deploy/Caddyfile.example ou
+# deploy/nginx-site.conf.example).
+#
+# ExecStart=/usr/bin/node : adaptez si `command -v node` renvoie un autre
+# chemin sur votre distribution (Node >= 20 requis).
+# ============================================================================
+
+[Unit]
+Description=VibeCodeWeb — interface web d'administration du CLI Vibe (Mistral)
+Documentation=file:/opt/vibecodeweb/docs/DEPLOY.md
+After=network.target
+
+[Service]
+Type=simple
+User=vibecodeweb
+Group=vibecodeweb
+WorkingDirectory=/opt/vibecodeweb
+EnvironmentFile=-/etc/vibecodeweb/env
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillMode=control-group
+SyslogIdentifier=vibecodeweb
+# Fichiers créés par l'app (data/) en 0640 max : jamais lisibles du monde
+UMask=0027
+
+# --- Sandboxing (défense en profondeur) -------------------------------------
+# Si l'interface est compromise (elle pilote un agent qui exécute du code sur
+# le serveur), ces options limitent le rayon d'action du process :
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/vibecodeweb /home/vibecodeweb
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+# AF_UNIX : pipes stdio du pont MCP « vibecodeweb-tools » (v4) lancé par vibe ;
+# AF_INET/AF_INET6 : appels http des outils personnalisés + API Mistral (v3)
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

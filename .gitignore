@@ -1,0 +1,15 @@
+# --- Données runtime : sessions, bots, audit.log, runs/ (exports vibe) ---
+# Toujours sensibles, jamais versionnées.
+data/
+
+# --- Secrets locaux : VIBECODEWEB_TOKEN, clés API, etc. ---
+# En prod, préférer /etc/vibecodeweb/env (voir docs/DEPLOY.md).
+.env
+
+# --- Dépendances ---
+# VibeCodeWeb n'utilise aucune dépendance npm externe (stdlib Node uniquement),
+# mais on ne committe jamais un node_modules par accident.
+node_modules/
+
+# --- Logs ---
+*.log

@@ -1,0 +1,621 @@
+/**
+ * src/features/mistral.js — Bloc « features » de VibeCodeWeb (addendum v3 §12.4).
+ *
+ * Agents managés Mistral (Studio Agents API beta), proxyés UNIQUEMENT vers config.mistral.base
+ * (VIBECODEWEB_MISTRAL_API_BASE, défaut https://api.mistral.ai — surchargeable pour un mock de test) :
+ *   - GET    /api/mistral/status            → { configured, base }
+ *   - GET    /api/mistral/connectors        → proxy GET  {base}/v1/connectors      → { configured, connectors:[...] }
+ *   - GET    /api/mistral/agents            → proxy GET  {base}/v1/agents          → { configured, agents:[{id:"ag_…",...}] }
+ *   - POST   /api/mistral/agents            → body {name, description?, model, instructions?, connectorIds?, builtinTools?}
+ *                                             tools = [...builtin→{type}, ...connectors→{type:"connector",connectorId}]
+ *                                             → POST {base}/v1/agents → 201 { agent }
+ *   - DELETE /api/mistral/agents/:id        → DELETE {base}/v1/agents/:id → { ok:true }
+ *
+ * Sans clé (MISTRAL_API_KEY / VIBECODEWEB_MISTRAL_API_KEY) : les GET renvoient configured:false,
+ * les mutations lèvent 503 { error:"no_mistral_key" }. La clé n'est JAMAIS loggée ni incluse
+ * dans une erreur. Appels en node:http/https uniquement (pas de fetch), timeout 120 s,
+ * header Authorization: Bearer <clé>. Erreurs amont → même status + {error, message}.
+ *
+ * Pont « run » pour les sessions kind=mistral (créé par server.js via createMistralBridge et
+ * exposé dans ctx.mistral) : POST /api/sessions/:id/messages → POST {base}/v1/agents/completions
+ * { agent_id, messages:[transcript], stream:true } → parse SSE chat-completions
+ * (data: {choices:[{delta:{content, role}, tool_calls?}]} puis [DONE]) → entrées normalisées
+ * {type:"message", role, content:[{type:"text",text}]} (+ reasoning si présent) poussées dans
+ * session.entries et broadcastées sur le hub SSE de la session (§4.1), puis status done.
+ * Un seul run actif par session (409), stop = destroy de la requête → status stopped.
+ *
+ * Réutilise le kit de mcp.js (wrap, auditCall, sendJson, HttpError, RE_ID).
+ * Zéro dépendance externe — Node >= 20, stdlib uniquement. Voir CONTRACT.md §12.4.
+ */
+
+import http from 'node:http';
+import https from 'node:https';
+import crypto from 'node:crypto';
+import {
+  HttpError,
+  RE_ID,
+  wrap,
+  auditCall,
+  sendJson,
+} from './mcp.js';
+
+/* ================= Constantes ================= */
+
+export const RE_AGENT_ID = /^ag_[A-Za-z0-9_-]+$/; // ids d'agents managés ^ag_…$ (§12.4)
+export const BUILTIN_TOOLS = ['web_search', 'code_interpreter', 'image_generation'];
+const API_TIMEOUT_MS = 120_000; // §12.4 — timeout 120 s
+const MAX_CAPTURE = 512 * 1024;
+
+/* ================= Config Mistral ================= */
+
+export function mistralCfg(ctx) {
+  const c = (ctx && ctx.config && ctx.config.mistral) || null;
+  if (c && typeof c.base === 'string') {
+    return { apiKey: typeof c.apiKey === 'string' ? c.apiKey : '', base: c.base };
+  }
+  // repli env (tests unitaires hors server.js)
+  return {
+    apiKey: process.env.MISTRAL_API_KEY || process.env.VIBECODEWEB_MISTRAL_API_KEY || '',
+    base: (process.env.VIBECODEWEB_MISTRAL_API_BASE || 'https://api.mistral.ai').replace(/\/+$/, ''),
+  };
+}
+
+const configured = (ctx) => Boolean(mistralCfg(ctx).apiKey);
+
+/* ================= Client HTTP minimal (node:http/https, AUCUN fetch) ================= */
+
+function safeJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function readAll(res, limit = MAX_CAPTURE) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    res.on('data', (c) => {
+      size += c.length;
+      if (size <= limit) chunks.push(c);
+    });
+    res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    res.on('error', reject);
+  });
+}
+
+/**
+ * Requête HTTP(S) vers la base Mistral. Ne loggue jamais les headers (la clé y est).
+ * Retourne { req, res } (flux), avec deadline absolue timeoutMs → req.destroy.
+ */
+function openRequest(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs = API_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try {
+      u = new URL(urlStr);
+    } catch {
+      reject(new HttpError(502, 'bad_base_url', `base API invalide: ${String(urlStr).slice(0, 120)}`));
+      return;
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      reject(new HttpError(502, 'bad_base_url', `protocole non supporté: ${u.protocol}`));
+      return;
+    }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method,
+        headers,
+      },
+      (res) => resolve({ req, res })
+    );
+    const timer = setTimeout(() => {
+      try {
+        req.destroy(new Error(`timeout API Mistral après ${Math.round(timeoutMs / 1000)} s`));
+      } catch { /* ignore */ }
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    if (body != null) req.write(body);
+    req.end();
+  });
+}
+
+/** Appel JSON simple (routes proxy). Lève HttpError(503) sans clé. */
+async function callApi(ctx, method, apiPath, payload) {
+  const { apiKey, base } = mistralCfg(ctx);
+  if (!apiKey) throw new HttpError(503, 'no_mistral_key', 'MISTRAL_API_KEY non configurée — agents managés Mistral indisponibles');
+  const body = payload != null ? JSON.stringify(payload) : null;
+  const headers = { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' };
+  if (body != null) {
+    headers['Content-Type'] = 'application/json';
+    headers['Content-Length'] = Buffer.byteLength(body);
+  }
+  let reqRes;
+  try {
+    reqRes = await openRequest(`${base}${apiPath}`, { method, headers, body, timeoutMs: API_TIMEOUT_MS });
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw new HttpError(502, 'upstream_unreachable', `API Mistral injoignable: ${String(err && err.message || err).slice(0, 160)}`);
+  }
+  const text = await readAll(reqRes.res);
+  return { status: reqRes.res.statusCode || 0, body: text };
+}
+
+/** Erreur amont → même status + {error, message}, sans jamais fuiter la clé. */
+function upstreamHttpError(status, bodyText) {
+  const parsed = safeJson(bodyText);
+  let code = 'upstream_error';
+  let message = '';
+  if (parsed && typeof parsed === 'object') {
+    if (typeof parsed.error === 'string') code = parsed.error;
+    else if (parsed.error && typeof parsed.error === 'object') {
+      if (typeof parsed.error.code === 'string') code = parsed.error.code;
+      else if (typeof parsed.error.type === 'string') code = parsed.error.type;
+      if (typeof parsed.error.message === 'string') message = parsed.error.message;
+    }
+    if (!message && typeof parsed.message === 'string') message = parsed.message;
+  }
+  if (!message) message = String(bodyText || '').slice(0, 200) || `HTTP ${status}`;
+  const st = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502;
+  return new HttpError(st, String(code).slice(0, 64), String(message).slice(0, 300));
+}
+
+/* ================= Pont run (sessions kind=mistral) ================= */
+
+/** Transcript {role, content} reconstruit depuis session.entries (role user/assistant). */
+export function buildTranscript(session) {
+  const out = [];
+  for (const e of (session && session.entries) || []) {
+    if (!e || e.type !== 'message' || !e.role) continue;
+    let text = '';
+    if (typeof e.text === 'string') text = e.text;
+    else if (typeof e.content === 'string') text = e.content;
+    else if (Array.isArray(e.content)) {
+      text = e.content
+        .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+        .map((c) => c.text)
+        .join('');
+    }
+    if (!text) continue;
+    const last = out[out.length - 1];
+    if (last && last.role === e.role) last.content += text; // fusion des deltas même rôle
+    else out.push({ role: String(e.role), content: text });
+  }
+  return out;
+}
+
+export function createMistralBridge({ config, store, logger, sse, audit }) {
+  const runs = new Map(); // runId -> { runId, sessionId, stopRequested, req, ip }
+
+  const isConfigured = () => Boolean(config.mistral && config.mistral.apiKey);
+  const hasActiveRun = (session) => Boolean(session && session.activeRunId && runs.has(session.activeRunId));
+
+  function pushEntry(session, runId, entry) {
+    entry.id = entry.id || crypto.randomUUID();
+    entry.sessionId = session.id;
+    entry.turnId = runId;
+    session.entries.push(entry);
+    if (sse) sse.broadcast(session.id, 'entry', entry);
+  }
+
+  function finish(run, state, errMsg) {
+    runs.delete(run.runId);
+    const session = store.getSession(run.sessionId);
+    if (session) {
+      session.activeRunId = null;
+      session.updatedAt = new Date().toISOString();
+      store.saveSession(session);
+    }
+    if (sse) {
+      sse.broadcast(run.sessionId, 'status', { runId: run.runId, state, ...(errMsg ? { message: errMsg } : {}) });
+      if (state === 'error' && errMsg) sse.broadcast(run.sessionId, 'error', { runId: run.runId, message: errMsg });
+    }
+    if (audit) audit(run.ip, 'run.finish', `${run.sessionId}/${run.runId}`, state);
+    if (logger) {
+      if (state === 'error') logger.warn('run mistral terminé en erreur', run.runId, String(errMsg || '').slice(0, 200));
+      else logger.info('run mistral terminé', run.runId, 'state=', state);
+    }
+  }
+
+  /** Parse le flux SSE chat-completions → entrées normalisées poussées + broadcastées. */
+  function parseSseStream(res, session, runId) {
+    return new Promise((resolve, reject) => {
+      let buf = '';
+      let dataLines = [];
+      let settled = false;
+      const fail = (e) => {
+        if (!settled) {
+          settled = true;
+          reject(e);
+        }
+      };
+      // Accumulation des deltas dans UNE entrée par run (id stable) → broadcast de l'entrée
+      // mise à jour ; le front fusionne par id (state.msgEls). Évite N bulles par réponse.
+      let assistantEntry = null;
+      let reasoningEntry = null;
+      const appendAssistant = (text) => {
+        if (!assistantEntry) {
+          assistantEntry = {
+            id: `msg-${runId}`,
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'text', text: '' }],
+            sessionId: session.id,
+            turnId: runId,
+          };
+          session.entries.push(assistantEntry);
+        }
+        assistantEntry.content[0].text += text;
+        if (sse) sse.broadcast(session.id, 'entry', assistantEntry);
+      };
+      const appendReasoning = (text) => {
+        if (!reasoningEntry) {
+          reasoningEntry = { id: `reasoning-${runId}`, type: 'reasoning', role: 'assistant', text: '', sessionId: session.id, turnId: runId };
+          session.entries.push(reasoningEntry);
+        }
+        reasoningEntry.text += text;
+        if (sse) sse.broadcast(session.id, 'entry', reasoningEntry);
+      };
+      const dispatch = () => {
+        if (!dataLines.length) return;
+        const data = dataLines.join('\n');
+        dataLines = [];
+        if (data === '[DONE]') {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+          return;
+        }
+        const obj = safeJson(data);
+        if (!obj || !Array.isArray(obj.choices)) return;
+        for (const ch of obj.choices) {
+          const delta = ch && ch.delta ? ch.delta : null;
+          if (!delta) continue;
+          if (typeof delta.content === 'string' && delta.content) {
+            appendAssistant(delta.content);
+          } else if (Array.isArray(delta.content) && delta.content.length) {
+            const text = delta.content
+              .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+              .map((c) => c.text)
+              .join('');
+            if (text) appendAssistant(text);
+          }
+          if (typeof delta.reasoning === 'string' && delta.reasoning) {
+            appendReasoning(delta.reasoning);
+          }
+        }
+      };
+      res.on('data', (chunk) => {
+        if (settled) return;
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const raw = buf.slice(0, idx);
+          buf = buf.slice(idx + 1);
+          const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+          if (line === '') {
+            dispatch();
+            continue;
+          }
+          if (line.startsWith(':')) continue; // commentaire / heartbeat
+          const c = line.indexOf(':');
+          const field = c === -1 ? line : line.slice(0, c);
+          let value = c === -1 ? '' : line.slice(c + 1);
+          if (value.startsWith(' ')) value = value.slice(1);
+          if (field === 'data') dataLines.push(value);
+        }
+      });
+      res.on('end', () => {
+        if (buf.trim()) {
+          // dernière ligne sans \n final
+          const line = buf.trim();
+          if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        dispatch();
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      });
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('flux SSE interrompu')));
+    });
+  }
+
+  /**
+   * Démarre un run mistral sur une session kind=mistral (sync, retourne runId).
+   * Lève HttpError 503 no_mistral_key sans clé ; err.code='conflict' si run actif.
+   */
+  function startRun(session, text, opts = {}) {
+    if (!isConfigured()) {
+      throw new HttpError(503, 'no_mistral_key', 'MISTRAL_API_KEY non configurée — les sessions kind=mistral sont indisponibles');
+    }
+    if (hasActiveRun(session)) {
+      const e = new Error('un run est déjà actif sur cette session');
+      e.code = 'conflict';
+      throw e;
+    }
+    const runId = crypto.randomUUID();
+    const run = { runId, sessionId: session.id, stopRequested: false, req: null, ip: opts.ip || '-' };
+    runs.set(runId, run);
+    session.activeRunId = runId;
+    session.updatedAt = new Date().toISOString();
+    store.saveSession(session);
+
+    // transcript depuis les entrées existantes + nouveau message user
+    const messages = buildTranscript(session);
+    messages.push({ role: 'user', content: text });
+
+    // entrée user normalisée, poussée + broadcastée
+    pushEntry(session, runId, { type: 'message', role: 'user', content: [{ type: 'text', text }] });
+
+    const { apiKey, base } = config.mistral;
+    const payload = JSON.stringify({ agent_id: session.mistralAgentId, messages, stream: true });
+
+    void (async () => {
+      let state = 'done';
+      let errMsg = null;
+      try {
+        const { req, res } = await openRequest(`${base}/v1/agents/completions`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+          },
+          body: payload,
+          timeoutMs: API_TIMEOUT_MS,
+        });
+        run.req = req;
+        if (run.stopRequested) {
+          state = 'stopped';
+          try { req.destroy(); } catch { /* ignore */ }
+          return; // finish() émet status stopped
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const errBody = await readAll(res);
+          const ue = upstreamHttpError(res.statusCode, errBody);
+          const e = new Error(ue.message);
+          e.upstream = { status: ue.status, code: ue.code, message: ue.message };
+          throw e;
+        }
+        const ct = String(res.headers['content-type'] || '');
+        if (ct.includes('text/event-stream')) {
+          await parseSseStream(res, session, runId);
+        } else {
+          // repli non-stream : réponse JSON chat-completion classique
+          const bodyText = await readAll(res);
+          const parsed = safeJson(bodyText);
+          const msg = parsed && Array.isArray(parsed.choices) && parsed.choices[0] ? parsed.choices[0].message : null;
+          if (msg) {
+            if (typeof msg.content === 'string' && msg.content) {
+              pushEntry(session, runId, { type: 'message', role: msg.role || 'assistant', content: [{ type: 'text', text: msg.content }] });
+            } else if (Array.isArray(msg.content)) {
+              pushEntry(session, runId, { type: 'message', role: msg.role || 'assistant', content: msg.content.map((c) => ({ ...c })) });
+            }
+            if (typeof msg.reasoning === 'string' && msg.reasoning) {
+              pushEntry(session, runId, { type: 'reasoning', role: 'assistant', text: msg.reasoning });
+            }
+          }
+        }
+      } catch (err) {
+        if (run.stopRequested) state = 'stopped';
+        else {
+          state = 'error';
+          errMsg = err && err.upstream ? err.upstream.message : String((err && err.message) || err).slice(0, 300);
+        }
+      } finally {
+        finish(run, state, errMsg);
+      }
+    })();
+
+    return runId;
+  }
+
+  /** stop : flag + destroy de la requête en cours → status stopped. */
+  function stopSession(session) {
+    if (!hasActiveRun(session)) return false;
+    const run = runs.get(session.activeRunId);
+    run.stopRequested = true;
+    try {
+      if (run.req) run.req.destroy();
+    } catch { /* ignore */ }
+    return true;
+  }
+
+  /** Completion non-stream (membres d'équipe kind=mistral) → { text, raw }. */
+  async function complete(agentId, messages) {
+    if (!isConfigured()) {
+      throw new HttpError(503, 'no_mistral_key', 'MISTRAL_API_KEY non configurée — membres d\'équipe mistral indisponibles');
+    }
+    if (typeof agentId !== 'string' || !RE_AGENT_ID.test(agentId)) {
+      throw new HttpError(400, 'bad_request', 'agentId invalide (attendu ^ag_[A-Za-z0-9_-]+$)');
+    }
+    const { apiKey, base } = config.mistral;
+    const body = JSON.stringify({ agent_id: agentId, messages, stream: false });
+    let reqRes;
+    try {
+      reqRes = await openRequest(`${base}/v1/agents/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body,
+        timeoutMs: API_TIMEOUT_MS,
+      });
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(502, 'upstream_unreachable', `API Mistral injoignable: ${String(err && err.message || err).slice(0, 160)}`);
+    }
+    const text = await readAll(reqRes.res);
+    if (reqRes.res.statusCode < 200 || reqRes.res.statusCode >= 300) throw upstreamHttpError(reqRes.res.statusCode, text);
+    const parsed = safeJson(text);
+    const msg = parsed && Array.isArray(parsed.choices) && parsed.choices[0] ? parsed.choices[0].message : null;
+    let out = '';
+    if (msg) {
+      if (typeof msg.content === 'string') out = msg.content;
+      else if (Array.isArray(msg.content)) {
+        out = msg.content.filter((c) => c && c.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('');
+      }
+    }
+    return { text: out, raw: parsed };
+  }
+
+  return { configured: isConfigured, hasActiveRun, startRun, stopSession, complete };
+}
+
+/* ================= Validation POST /api/mistral/agents ================= */
+
+export function validateAgentPayload(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
+  }
+  const out = {};
+  if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 200) {
+    throw new HttpError(400, 'bad_request', 'name requis (chaîne non vide, <= 200 car.)');
+  }
+  out.name = body.name.trim();
+  if (typeof body.model !== 'string' || !body.model.trim() || body.model.trim().length > 200) {
+    throw new HttpError(400, 'bad_request', 'model requis (chaîne non vide, ex "mistral-large-latest")');
+  }
+  out.model = body.model.trim();
+  for (const k of ['description', 'instructions']) {
+    if (body[k] !== undefined && body[k] !== null) {
+      if (typeof body[k] !== 'string' || body[k].length > 20000) {
+        throw new HttpError(400, 'bad_request', `${k} doit être une chaîne (<= 20000 car.)`);
+      }
+      out[k] = body[k];
+    }
+  }
+  let connectorIds = [];
+  if (body.connectorIds !== undefined && body.connectorIds !== null) {
+    if (!Array.isArray(body.connectorIds) || body.connectorIds.some((x) => typeof x !== 'string' || !RE_ID.test(x))) {
+      throw new HttpError(400, 'bad_request', `connectorIds doit être un tableau d'id valides (^[A-Za-z0-9_-]{1,64}$)`);
+    }
+    connectorIds = [...new Set(body.connectorIds)];
+  }
+  let builtinTools = [];
+  if (body.builtinTools !== undefined && body.builtinTools !== null) {
+    if (!Array.isArray(body.builtinTools) || body.builtinTools.some((t) => !BUILTIN_TOOLS.includes(t))) {
+      throw new HttpError(400, 'bad_request', `builtinTools invalide (attendu parmi ${BUILTIN_TOOLS.join(' | ')})`);
+    }
+    builtinTools = [...new Set(body.builtinTools)];
+  }
+  out.tools = [
+    ...builtinTools.map((t) => ({ type: t })),
+    ...connectorIds.map((id) => ({ type: 'connector', connectorId: id })),
+  ];
+  return out;
+}
+
+/* ================= Routes ================= */
+
+export function register(ctx) {
+  const { app } = ctx;
+
+  // GET /api/mistral/status → { configured, base } (toujours 200, jamais la clé)
+  app.get('/api/mistral/status', wrap(ctx, 'GET', '/api/mistral/status', async (c) => {
+    const { res, ip } = c;
+    const { apiKey, base } = mistralCfg(ctx);
+    auditCall(ctx, ip, 'mistral.status', '-', 'ok');
+    sendJson(res, 200, { configured: Boolean(apiKey), base });
+  }));
+
+  // GET /api/mistral/connectors → proxy GET {base}/v1/connectors
+  app.get('/api/mistral/connectors', wrap(ctx, 'GET', '/api/mistral/connectors', async (c) => {
+    const { res, ip } = c;
+    const { apiKey } = mistralCfg(ctx);
+    if (!apiKey) {
+      auditCall(ctx, ip, 'mistral.connectors', '-', 'no_key');
+      sendJson(res, 200, { configured: false, connectors: [] });
+      return;
+    }
+    const r = await callApi(ctx, 'GET', '/v1/connectors');
+    if (r.status < 200 || r.status >= 300) {
+      auditCall(ctx, ip, 'mistral.connectors', '-', `error:${r.status}`);
+      throw upstreamHttpError(r.status, r.body);
+    }
+    const parsed = safeJson(r.body) || {};
+    const connectors = Array.isArray(parsed.connectors) ? parsed.connectors : Array.isArray(parsed.data) ? parsed.data : [];
+    auditCall(ctx, ip, 'mistral.connectors', `${connectors.length}`, 'ok');
+    sendJson(res, 200, { configured: true, connectors });
+  }));
+
+  // GET /api/mistral/agents → proxy GET {base}/v1/agents → { agents:[...] }
+  app.get('/api/mistral/agents', wrap(ctx, 'GET', '/api/mistral/agents', async (c) => {
+    const { res, ip } = c;
+    const { apiKey } = mistralCfg(ctx);
+    if (!apiKey) {
+      auditCall(ctx, ip, 'mistral.agents.list', '-', 'no_key');
+      sendJson(res, 200, { configured: false, agents: [] });
+      return;
+    }
+    const r = await callApi(ctx, 'GET', '/v1/agents');
+    if (r.status < 200 || r.status >= 300) {
+      auditCall(ctx, ip, 'mistral.agents.list', '-', `error:${r.status}`);
+      throw upstreamHttpError(r.status, r.body);
+    }
+    const parsed = safeJson(r.body) || {};
+    const agents = Array.isArray(parsed.agents) ? parsed.agents : Array.isArray(parsed.data) ? parsed.data : [];
+    auditCall(ctx, ip, 'mistral.agents.list', `${agents.length}`, 'ok');
+    sendJson(res, 200, { configured: true, agents });
+  }));
+
+  // POST /api/mistral/agents → 201 { agent }
+  app.post('/api/mistral/agents', wrap(ctx, 'POST', '/api/mistral/agents', async (c) => {
+    const { res, body, ip } = c;
+    const { apiKey } = mistralCfg(ctx);
+    if (!apiKey) {
+      auditCall(ctx, ip, 'mistral.agents.create', '-', 'no_key');
+      throw new HttpError(503, 'no_mistral_key', 'MISTRAL_API_KEY non configurée — création d\'agent managé indisponible');
+    }
+    const payload = validateAgentPayload(body); // 400 si invalide
+    const r = await callApi(ctx, 'POST', '/v1/agents', payload);
+    if (r.status < 200 || r.status >= 300) {
+      auditCall(ctx, ip, 'mistral.agents.create', payload.name, `error:${r.status}`);
+      throw upstreamHttpError(r.status, r.body);
+    }
+    const agent = safeJson(r.body) || {};
+    auditCall(ctx, ip, 'mistral.agents.create', String(agent.id || payload.name), 'ok');
+    sendJson(res, r.status, { configured: true, agent });
+  }));
+
+  // DELETE /api/mistral/agents/:id → { ok:true }
+  app.delete('/api/mistral/agents/:id', wrap(ctx, 'DELETE', '/api/mistral/agents/:id', async (c) => {
+    const { res, params, ip } = c;
+    const id = params.id;
+    if (typeof id !== 'string' || !RE_ID.test(id)) {
+      throw new HttpError(400, 'bad_request', 'id invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    }
+    const { apiKey } = mistralCfg(ctx);
+    if (!apiKey) {
+      auditCall(ctx, ip, 'mistral.agents.delete', id, 'no_key');
+      throw new HttpError(503, 'no_mistral_key', 'MISTRAL_API_KEY non configurée — suppression d\'agent managé indisponible');
+    }
+    const r = await callApi(ctx, 'DELETE', `/v1/agents/${encodeURIComponent(id)}`);
+    if (r.status < 200 || r.status >= 300) {
+      auditCall(ctx, ip, 'mistral.agents.delete', id, `error:${r.status}`);
+      throw upstreamHttpError(r.status, r.body);
+    }
+    auditCall(ctx, ip, 'mistral.agents.delete', id, 'ok');
+    sendJson(res, 200, { ok: true });
+  }));
+}
+
+export const __test = {
+  mistralCfg,
+  buildTranscript,
+  validateAgentPayload,
+  upstreamHttpError,
+  RE_AGENT_ID,
+  BUILTIN_TOOLS,
+};

@@ -1,0 +1,2311 @@
+/*
+ * VibeCodeWeb — frontend v4 (style Hermes), vanilla JS ES2022, zéro dépendance, zéro script inline.
+ * Addendum v4 §13 (prime sur §12) :
+ *   - §13.1 markdown : fonction PURE renderMarkdownToHtml(text) — escapeHtml d'abord, extraction
+ *     des fences ``` (placeholders), rendu bloc (titres/listes/tableaux/quote/hr), rendu inline
+ *     PARTOUT (cellules de tableau comprises), ordre inline : code spans d'abord, puis images,
+ *     liens http(s) seuls, **gras**, *italique*, ~~barré~~ ; réinjection des blocs de code avec
+ *     highlight sur code échappé tokenisé. Testée unitairement en node (marqueurs VCW-MD-*).
+ *   - §13.2 flux de pensée sobre : chaque entrée non-message = UNE ligne compacte (icône, label,
+ *     état ⟳/✓/✗, chevron, × dismiss persisté localStorage vcw-dismissed), clic = déplie les
+ *     détails inline (input JSON pretty, output tronqué), mise à jour live par id conservée.
+ *   - §13.4/§13.5 section « Outils personnalisés » dans Réglages : CRUD vcw_*, toggle, exporter
+ *     JSON, importer JSON, « (Ré)installer dans vibe » (POST /api/tools/install).
+ *   - §13.3 note « contexte auto : <homeDir>/agents/<nom> » sous les agents locaux.
+ * Conservé de v3 : équipes multi-agents, agents managés Mistral, MCP dans Réglages, hash routing.
+ *
+ * Règles de sécurité appliquées ici :
+ *  - UN SEUL innerHTML dans tout le fichier : renderMarkdown(), qui n'assigne QUE la sortie de
+ *    renderMarkdownToHtml — chaîne où chaque caractère du texte source a d'abord été échappé
+ *    (escapeHtml) et où les blocs de code passent par highlightCode (code échappé tokenisé).
+ *    Partout ailleurs : createElement + textContent.
+ *  - Aucun gestionnaire d'événements inline : addEventListener uniquement (délégation comprise).
+ *  - Toute requête mutante part avec le header X-Requested-With: vibecodeweb ; un 401 bascule
+ *    sur l'écran de login (le jeton n'est jamais stocké côté client : cookie HttpOnly).
+ *  - Liens/images : URL accepté uniquement si la RegExp garantit ^https?:// (rel="noopener").
+ */
+'use strict';
+
+/* ---------- utilitaires DOM ---------- */
+const byId = (id) => document.getElementById(id);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+function el(tag, className, text) {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  return n;
+}
+
+function safeJson(v) {
+  try { return JSON.stringify(v, null, 2); } catch { return String(v); }
+}
+
+function truncate(s, max) {
+  const str = String(s);
+  if (str.length <= max) return str;
+  return str.slice(0, max) + '\n… (tronqué, ' + str.length + ' caractères au total)';
+}
+
+function fmtTs(ts) {
+  const d = new Date(ts);
+  return isNaN(d.getTime()) ? String(ts) : d.toLocaleString('fr-FR');
+}
+function fmtTime(ts) {
+  const d = new Date(ts);
+  return isNaN(d.getTime()) ? '' : d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+}
+function fmtRel(ts) {
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return '';
+  const s = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (s < 10) return 'à l’instant';
+  if (s < 60) return 'il y a ' + s + ' s';
+  const m = Math.floor(s / 60);
+  if (m < 60) return 'il y a ' + m + ' min';
+  const h = Math.floor(m / 60);
+  if (h < 24) return 'il y a ' + h + ' h';
+  const j = Math.floor(h / 24);
+  if (j < 30) return 'il y a ' + j + ' j';
+  return d.toLocaleDateString('fr-FR');
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = el('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch { return false; }
+  }
+}
+
+/* ---------- état global ---------- */
+const state = {
+  meta: null,            // GET /api/meta
+  settings: null,        // GET /api/settings
+  agents: [],            // GET /api/agents (locaux)
+  mcp: [],
+  tools: [],             // GET /api/tools (outils personnalisés, addendum v4 §13.4)
+  teams: [],             // GET /api/teams
+  mistralStatus: null,   // GET /api/mistral/status
+  mistralAgents: [],     // GET /api/mistral/agents
+  connectors: [],        // GET /api/mistral/connectors
+  sessions: [],
+  sessionFilter: '',
+  currentSessionId: null,
+  streamFor: null,
+  es: null,              // EventSource session courante
+  rendered: new Set(),   // clés d'entrées déjà rendues (anti-doublon SSE/reconnexion)
+  thoughtEls: new Map(), // clé d’entrée -> ligne de pensée (mise à jour live par id)
+  msgEls: new Map(),     // id de message (user/assistant) -> nœud bulle (mise à jour live des deltas)
+  busy: false,
+  typingEl: null,
+  currentAgent: null,
+  currentTeamId: null,
+  teamEs: null,
+  teamKeys: new Set(),   // dédup des team-entry SSE
+};
+let selectToken = 0;
+
+/* ---------- helper API (contrat §4 + addendum §11/§12) ---------- */
+async function api(path, { method = 'GET', body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET' && method !== 'HEAD') headers['X-Requested-With'] = 'vibecodeweb';
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    const err = new Error('Serveur inaccessible');
+    err.status = 0;
+    throw err;
+  }
+  if (res.status === 401) {
+    showLogin();
+    const err = new Error('Non authentifié');
+    err.status = 401;
+    throw err;
+  }
+  const raw = await res.text();
+  let data = null;
+  if (raw) {
+    try { data = JSON.parse(raw); } catch { data = null; }
+  }
+  if (!res.ok) {
+    const msg = (data && (data.message || data.error)) || ('HTTP ' + res.status);
+    const err = new Error(String(msg));
+    err.status = res.status;
+    err.code = data && data.error;
+    throw err;
+  }
+  return data;
+}
+
+/* ---------- bannière ---------- */
+let bannerTimer = 0;
+function banner(text, isError) {
+  const b = byId('banner');
+  b.textContent = text;
+  b.className = 'banner ' + (isError ? 'error' : 'info');
+  b.hidden = false;
+  if (bannerTimer) clearTimeout(bannerTimer);
+  if (!isError) bannerTimer = setTimeout(() => { b.hidden = true; }, 8000);
+}
+
+/* ---------- login / logout ---------- */
+function showLogin(msg) {
+  closeStream();
+  closeTeamStream();
+  byId('app').hidden = true;
+  byId('login-view').hidden = false;
+  const err = byId('login-error');
+  if (msg) { err.textContent = msg; err.hidden = false; }
+}
+function showApp() {
+  byId('login-view').hidden = true;
+  byId('app').hidden = false;
+}
+
+async function onLogin(ev) {
+  ev.preventDefault();
+  const input = byId('login-token');
+  const err = byId('login-error');
+  const token = input.value;
+  if (!token) return;
+  byId('login-submit').disabled = true;
+  err.hidden = true;
+  try {
+    await api('/api/login', { method: 'POST', body: { token } });
+    input.value = '';
+    showApp();
+    await bootData();
+    route();
+  } catch (e) {
+    err.textContent =
+      e.status === 401 ? 'Jeton invalide.' :
+      e.status === 429 ? 'Trop de tentatives, réessayez dans une minute.' :
+      e.message;
+    err.hidden = false;
+  } finally {
+    byId('login-submit').disabled = false;
+  }
+}
+
+async function onLogout() {
+  try { await api('/api/logout', { method: 'POST', body: {} }); } catch { /* ignore */ }
+  state.currentSessionId = null;
+  state.streamFor = null;
+  state.sessions = [];
+  state.teams = [];
+  closeStream();
+  closeTeamStream();
+  showLogin();
+  byId('login-token').focus();
+}
+
+/* ---------- chargement meta + settings + agents + teams + mistral ---------- */
+function effSettings() {
+  const m = state.meta || {};
+  const s = state.settings || {};
+  return {
+    model: s.defaultModel || m.defaultModel || '',
+    agent: s.defaultAgent !== undefined && s.defaultAgent !== null ? s.defaultAgent : (m.defaultAgent || ''),
+    approval: s.defaultApprovalPolicy || m.defaultApprovalPolicy || '',
+  };
+}
+
+function modelList() {
+  const m = state.meta || {};
+  if (Array.isArray(m.models) && m.models.length) return m.models;
+  return m.defaultModel ? [m.defaultModel] : [];
+}
+
+function updateModelBadge() {
+  const eff = effSettings();
+  const m = state.meta || {};
+  const b = byId('model-badge');
+  b.textContent = eff.agent ? eff.model + ' · @' + eff.agent : (eff.model || '—');
+  let tip = 'Modèle actif : ' + (eff.model || '—');
+  if (eff.agent) tip += '\nAgent : @' + eff.agent;
+  if (eff.approval) tip += '\nApprobation : ' + eff.approval;
+  if (m.homeDir) tip += '\nDossier : ' + m.homeDir;
+  b.title = tip;
+}
+
+function fillSelect(sel, options, selectedValue) {
+  sel.replaceChildren();
+  for (const o of options) {
+    const opt = document.createElement('option');
+    opt.value = o.value;
+    opt.textContent = o.label;
+    if (o.value === selectedValue) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+function fillModelSelect(sel, withDefault) {
+  const eff = effSettings();
+  const opts = [];
+  if (withDefault) opts.push({ value: '', label: 'Par défaut (' + (eff.model || '—') + ')' });
+  for (const mod of modelList()) opts.push({ value: mod, label: mod });
+  fillSelect(sel, opts, withDefault ? '' : (eff.model || modelList()[0] || ''));
+}
+
+function fillAgentSelect(sel, withDefault) {
+  const eff = effSettings();
+  const opts = [];
+  opts.push(withDefault
+    ? { value: '', label: 'Par défaut (' + (eff.agent || 'aucun') + ')' }
+    : { value: '', label: 'Aucun agent' });
+  for (const a of state.agents) {
+    opts.push({ value: a.name, label: a.displayName ? a.displayName + ' (' + a.name + ')' : a.name });
+  }
+  fillSelect(sel, opts, withDefault ? '' : (eff.agent || ''));
+}
+
+function fillApprovalSelect(sel) {
+  const m = state.meta || {};
+  const eff = effSettings();
+  const policies = Array.isArray(m.approvalPolicies) && m.approvalPolicies.length
+    ? m.approvalPolicies
+    : ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+  const opts = policies.map((p) => ({ value: p, label: p }));
+  fillSelect(sel, opts, eff.approval || policies[0] || '');
+}
+
+function fillAllSelects() {
+  fillModelSelect(byId('set-model'), false);
+  fillAgentSelect(byId('set-agent'), false);
+  fillApprovalSelect(byId('set-approval'));
+  fillModelSelect(byId('ma-model'), false); // formulaire agent managé Mistral
+}
+
+async function loadAgents() {
+  const data = await api('/api/agents');
+  state.agents = (data && data.agents) || [];
+}
+
+async function refreshSettings() {
+  try {
+    state.settings = await api('/api/settings');
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.settings = null;
+  }
+  updateModelBadge();
+  fillAllSelects();
+}
+
+async function loadTeams() {
+  try {
+    const data = await api('/api/teams');
+    state.teams = (data && data.teams) || [];
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.teams = []; // backend sans route /api/teams (v3 non déployé) : liste vide
+  }
+}
+
+async function loadMistralStatus() {
+  try {
+    state.mistralStatus = await api('/api/mistral/status');
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.mistralStatus = null;
+  }
+}
+
+// Charge agents managés + connecteurs si la clé est configurée (utile au boot pour le
+// sélecteur de membres d'équipe, sans attendre d'ouvrir la vue Agents).
+async function loadMistralAgentsQuiet() {
+  if (!state.mistralStatus || !state.mistralStatus.configured) return;
+  try {
+    const d = await api('/api/mistral/agents');
+    state.mistralAgents = (d && d.agents) || [];
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.mistralAgents = [];
+  }
+  try {
+    const c = await api('/api/mistral/connectors');
+    state.connectors = (c && c.connectors) || [];
+  } catch { state.connectors = []; }
+}
+
+async function bootData() {
+  state.meta = await api('/api/meta');
+  try { await loadAgents(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+  try { await refreshSettings(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+  try { await loadTeams(); } catch { /* 401 géré par api() */ }
+  try { await loadMistralStatus(); } catch { /* idem */ }
+  try { await loadMistralAgentsQuiet(); } catch { /* 401 géré par api() */ }
+  fillAllSelects();
+  updateModelBadge();
+  renderTeamSidebar();
+  renderAgentContextNote();
+}
+
+/* ---------- routeur de hachage ---------- */
+const ROUTES = ['#/chat', '#/teams', '#/agents', '#/settings'];
+const VIEW_IDS = {
+  '#/chat': 'chat-view',
+  '#/teams': 'view-teams',
+  '#/agents': 'view-agents',
+  '#/settings': 'view-settings',
+};
+function route() {
+  let h = location.hash;
+  if (!ROUTES.includes(h)) {
+    h = '#/chat';
+    history.replaceState(null, '', h);
+  }
+  for (const a of $$('#nav a[data-route]')) {
+    a.classList.toggle('active', a.dataset.route === h);
+  }
+  for (const r of ROUTES) byId(VIEW_IDS[r]).hidden = r !== h;
+  const loaders = {
+    '#/chat': loadChatView,
+    '#/teams': loadTeamsView,
+    '#/agents': loadAgentsView,
+    '#/settings': loadSettingsView,
+  };
+  loaders[h]();
+}
+
+/* ---------- sessions : liste latérale (recherche + date relative + ✕) ---------- */
+async function loadSessions(selectId) {
+  const data = await api('/api/sessions');
+  state.sessions = (data && data.sessions) || [];
+  let want = selectId || state.currentSessionId;
+  if (!want && state.sessions.length) {
+    want = [...state.sessions].sort((a, b) =>
+      String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0].id;
+  }
+  renderSessionList();
+  if (want && state.streamFor !== want) await selectSession(want);
+}
+
+function renderSessionList() {
+  const ul = byId('session-list');
+  ul.replaceChildren();
+  const q = state.sessionFilter.trim().toLowerCase();
+  const sorted = [...state.sessions].sort((a, b) =>
+    String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  const visible = sorted.filter((s) =>
+    !q || String(s.title || '').toLowerCase().includes(q) || String(s.id).includes(q));
+  if (!visible.length) {
+    ul.appendChild(el('li', 'empty', state.sessions.length ? 'Aucun résultat.' : 'Aucune session.'));
+    return;
+  }
+  for (const s of visible) {
+    const li = el('li');
+    const btn = el('button', 'session-item' + (s.id === state.currentSessionId ? ' active' : ''));
+    btn.type = 'button';
+    btn.dataset.id = s.id;
+    btn.appendChild(el('span', 's-title', s.title || 'Session sans titre'));
+    const meta = el('span', 's-meta');
+    meta.appendChild(el('span', 's-date', fmtRel(s.updatedAt || s.createdAt)));
+    if (s.kind === 'mistral') meta.appendChild(el('span', 'badge mistral', 'mistral · ' + (s.mistralAgentId || '')));
+    if (s.activeRunId) meta.appendChild(el('span', 'badge run', '● run en cours'));
+    btn.appendChild(meta);
+    li.appendChild(btn);
+    const del = el('button', 'del', '✕');
+    del.type = 'button';
+    del.dataset.id = s.id;
+    del.title = 'Supprimer la session';
+    li.appendChild(del);
+    ul.appendChild(li);
+  }
+}
+
+function onSessionSearch() {
+  state.sessionFilter = byId('session-search').value;
+  renderSessionList();
+}
+
+async function onNewSession() {
+  const btn = byId('new-session-btn');
+  btn.disabled = true;
+  try {
+    // Un clic, aucun champ : workdir = homeDir (~/.vibecodeweb) côté serveur, titre auto au 1er message.
+    const data = await api('/api/sessions', { method: 'POST', body: {} });
+    const id = data && data.session && data.session.id;
+    await loadSessions(id || undefined);
+    if (location.hash !== '#/chat') location.hash = '#/chat';
+    else route();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteSession(id) {
+  if (!confirm('Supprimer cette session et tout son historique ?')) return;
+  try {
+    await api('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' });
+    if (state.currentSessionId === id) {
+      state.currentSessionId = null;
+      closeStream();
+      state.streamFor = null;
+      state.typingEl = null;
+      state.rendered = new Set();
+      state.thoughtEls = new Map();
+      state.msgEls = new Map();
+      byId('chat-log').replaceChildren(el('p', 'empty', 'Créez une session ou sélectionnez-en une.'));
+      byId('session-title').textContent = 'Aucune session sélectionnée';
+      setBusy(false);
+    }
+    await loadSessions();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function selectSession(id) {
+  const t = ++selectToken;
+  state.currentSessionId = id;
+  closeStream();
+  state.streamFor = null;
+  let data;
+  try {
+    data = await api('/api/sessions/' + encodeURIComponent(id));
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+    return;
+  }
+  if (t !== selectToken) return;
+  const s = (data && data.session) || {};
+  state.streamFor = id;
+  byId('session-title').textContent = s.title || (s.kind === 'mistral' ? 'Agent managé ' + (s.mistralAgentId || '') : 'Session sans titre');
+  const log = byId('chat-log');
+  log.replaceChildren();
+  state.rendered = new Set();
+  state.thoughtEls = new Map();
+  state.msgEls = new Map();
+  state.typingEl = null;
+  const entries = Array.isArray(s.entries) ? s.entries : [];
+  if (!entries.length) {
+    log.appendChild(el('p', 'empty', 'Aucun message pour l’instant — envoyez un message ci-dessous.'));
+  }
+  for (const entry of entries) renderEntry(entry);
+  setBusy(!!s.activeRunId);
+  renderSessionList();
+  openStream(id);
+}
+
+async function refreshSessionQuiet() {
+  const id = state.currentSessionId;
+  if (!id) return;
+  const t = selectToken;
+  try {
+    const data = await api('/api/sessions/' + encodeURIComponent(id));
+    if (t !== selectToken || state.currentSessionId !== id) return;
+    const s = (data && data.session) || {};
+    byId('session-title').textContent = s.title || 'Session sans titre';
+    for (const entry of s.entries || []) renderEntry(entry);
+    setBusy(!!s.activeRunId);
+  } catch { /* 401 → écran de login via api() */ }
+}
+
+/* ---------- flux SSE session (§4.1) ---------- */
+function closeStream() {
+  if (state.es) {
+    try { state.es.close(); } catch { /* ignore */ }
+    state.es = null;
+  }
+}
+
+function openStream(id) {
+  closeStream();
+  const es = new EventSource('/api/sessions/' + encodeURIComponent(id) + '/stream');
+  state.es = es;
+
+  es.addEventListener('hello', () => { /* accusé de réception : {sessionId} */ });
+
+  es.onopen = () => { refreshSessionQuiet(); };
+
+  es.addEventListener('entry', (ev) => {
+    let entry = null;
+    try { entry = JSON.parse(ev.data); } catch { return; }
+    renderEntry(entry);
+  });
+
+  es.addEventListener('status', (ev) => {
+    let st = null;
+    try { st = JSON.parse(ev.data); } catch { return; }
+    if (!st || !st.state) return;
+    if (st.state === 'running') { setBusy(true); return; }
+    if (st.state === 'done' || st.state === 'error' || st.state === 'stopped') {
+      setBusy(false);
+      if (st.state === 'error') {
+        banner('Run terminé en erreur' + (st.exitCode != null ? ' (code ' + st.exitCode + ')' : '') + '.', true);
+      } else if (st.state === 'stopped') {
+        banner('Run interrompu.', false);
+      }
+      refreshSessionQuiet();
+      loadSessions().catch(() => { /* 401 géré */ });
+    }
+  });
+
+  es.addEventListener('error', (ev) => {
+    if (ev && ev.data) {
+      let d = null;
+      try { d = JSON.parse(ev.data); } catch { d = null; }
+      banner((d && d.message) || 'Erreur de flux.', true);
+    } else {
+      banner('Connexion au flux perdue, reconnexion…', false);
+      api('/api/meta').catch(() => { /* un 401 affichera l'écran de login via api() */ });
+    }
+  });
+}
+
+/* ---------- markdown riche SÛR — fonction pure renderMarkdownToHtml (§13.1) ----------
+ * ORDRE (contrat §13.1) :
+ *   1. escapeHtml sur TOUT le texte source ;
+ *   2. extraction des blocs de code (fences trois backticks) → placeholders \u0000CB<n>\u0000 ;
+ *   3. rendu bloc : titres #, listes (+ tâches - [ ]), tableaux |…| (cellules rendues EN
+ *      INLINE à l'étape 4), blockquote >, hr ;
+ *   4. rendu inline PARTOUT, y compris dans les cellules de tableau — ordre inline :
+ *      code spans `...` EN PREMIER (contenu protégé), puis images, liens (http(s) seuls),
+ *      **gras** / __gras__, *italique* / _italique_, ~~barré~~ ;
+ *   5. réinjection des blocs de code avec highlight : highlightCode tokenise du code DÉJÀ
+ *      échappé et entoure chaque token d'un <span class="tok-*"> (jamais de ré-échappement).
+ * La chaîne retournée ne contient de balises brutes que celles produites ici : chaque
+ * caractère du texte source est passé par escapeHtml AVANT tout traitement.
+ * Les tests unitaires node extraient cette section entre les marqueurs VCW-MD-START/END.
+ */
+/* ==== VCW-MD-START ==== */
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/* Highlight syntaxique léger par regex — ENTRÉE DÉJÀ ÉCHAPPÉE (escapeHtml en amont, car
+ * l'extraction des fences a lieu APRÈS l'échappement) : on ne rééchappe JAMAIS ici, on ne
+ * fait qu'entourer les tokens de <span class="tok-*">. C'est le seul endroit où du HTML
+ * est fabriqué à partir de contenu de code : innerHTML UNIQUEMENT sur code échappé tokenisé. */
+const CODE_TOKEN_RE = /(\/\/[^\n]*|#[^\n]*|<!--[\s\S]*?-->|&lt;!--[\s\S]*?--&gt;|\/\*[\s\S]*?\*\/)|(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b(const|let|var|function|return|if|else|for|while|do|switch|case|default|break|continue|class|extends|new|delete|typeof|instanceof|in|of|import|from|export|await|async|try|catch|finally|throw|yield|static|def|print|echo|with|as|pass|lambda|global|nonlocal)\b|([A-Za-z_$][\w$]*)(?=\s*\()/g;
+
+function highlightCode(escapedCode) {
+  // escapedCode : code DÉJÀ échappé par escapeHtml — on ne rééchappe pas, on tokenise.
+  let out = '';
+  let last = 0;
+  let m;
+  const re = new RegExp(CODE_TOKEN_RE.source, 'g');
+  while ((m = re.exec(escapedCode)) !== null) {
+    if (m.index > last) out += escapedCode.slice(last, m.index);
+    const t = m[0];
+    let cls = null;
+    if (m[1] !== undefined) cls = 'tok-c';
+    else if (m[2] !== undefined) cls = 'tok-s';
+    else if (m[3] !== undefined) cls = 'tok-n';
+    else if (m[4] !== undefined) cls = 'tok-k';
+    else if (m[5] !== undefined) cls = 'tok-f';
+    out += cls ? '<span class="' + cls + '">' + t + '</span>' : t;
+    last = m.index + t.length;
+    if (m[0].length === 0) re.lastIndex++; // anti-boucle nulle
+  }
+  if (last < escapedCode.length) out += escapedCode.slice(last);
+  return out;
+}
+
+/* Rendu inline sur texte DÉJÀ échappé. Ordre des alternatives = priorité §13.1 :
+ * code spans d'abord, puis images, liens (la RegExp exige ^https?://), **gras**, __gras__,
+ * *italique*, _italique_ (hors mot), ~~barré~~. Les contenus gras/italique/barré sont
+ * rendus en inline RÉCURSIVEMENT (jamais rééchappés) : `**gras + `code`**` fonctionne. */
+const INLINE_RE = /(`[^`\n]+`)|(!\[[^\]\n]*\]\((https?:\/\/[^\s)]+)\))|(\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\))|(\*\*([^\n]+?)\*\*)|(__([^\n]+?)__)|(\*([^*\n]+?)\*)|((?<![A-Za-z0-9_])_([^_\n]+?)_(?![A-Za-z0-9_]))|(~~([^\n]+?)~~)/g;
+
+function renderInlineHtml(s) {
+  let out = '';
+  let last = 0;
+  let m;
+  // regex LOCALE par appel : la récursion (gras/italique/barré) ne doit pas partagé lastIndex
+  const re = new RegExp(INLINE_RE.source, 'g');
+  while ((m = re.exec(s)) !== null) {
+    out += s.slice(last, m.index);
+    if (m[1] !== undefined) {
+      out += '<code class="inline-code">' + m[1].slice(1, -1) + '</code>';
+    } else if (m[2] !== undefined) {
+      out += '<img class="md-img" src="' + m[3] + '" alt="' + m[2].slice(2, m[2].indexOf(']')) + '">';
+    } else if (m[4] !== undefined) {
+      out += '<a class="md-link" href="' + m[6] + '" target="_blank" rel="noopener noreferrer">' + m[5] + '</a>';
+    } else if (m[7] !== undefined) {
+      out += '<strong>' + renderInlineHtml(m[8]) + '</strong>';
+    } else if (m[9] !== undefined) {
+      out += '<strong>' + renderInlineHtml(m[10]) + '</strong>';
+    } else if (m[11] !== undefined) {
+      out += '<em>' + renderInlineHtml(m[12]) + '</em>';
+    } else if (m[13] !== undefined) {
+      out += '<em>' + renderInlineHtml(m[14]) + '</em>';
+    } else if (m[15] !== undefined) {
+      out += '<del>' + renderInlineHtml(m[16]) + '</del>';
+    }
+    last = m.index + m[0].length;
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  out += s.slice(last);
+  return out;
+}
+
+/* ----- parsing des tableaux | a | b | ----- */
+function isTableLine(l) {
+  const t = l.trim();
+  return t.startsWith('|') && t.indexOf('|', 1) !== -1;
+}
+function parseRow(l) {
+  return l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+}
+function isTableSeparator(l) {
+  if (!isTableLine(l)) return false;
+  const cells = parseRow(l);
+  return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c));
+}
+function alignOf(cell) {
+  const left = cell.startsWith(':');
+  const right = cell.endsWith(':');
+  if (left && right) return 'center';
+  if (right) return 'right';
+  return 'left';
+}
+
+function renderListItemHtml(content) {
+  const task = /^\[([ xX])\]\s+(.*)$/.exec(content);
+  if (task) {
+    const done = task[1].toLowerCase() === 'x';
+    return '<li class="task' + (done ? ' done' : '') + '"><input type="checkbox" disabled' +
+      (done ? ' checked' : '') + '><span>' + renderInlineHtml(task[2]) + '</span></li>';
+  }
+  return '<li>' + renderInlineHtml(content) + '</li>';
+}
+
+/* Rendu bloc sur texte DÉJÀ échappé, ligne par ligne. Les placeholders \u0000CB<n>\u0000
+ * (blocs de code extraits) sont émis tels quels comme blocs bruts et réinjectés à la fin. */
+function renderBlocksHtml(escaped) {
+  const lines = escaped.split('\n');
+  let out = '';
+  let i = 0;
+  let para = [];
+  const flushPara = () => {
+    if (!para.length) return;
+    out += '<p class="md-p">' + renderInlineHtml(para.join('\n')) + '</p>';
+    para = [];
+  };
+  while (i < lines.length) {
+    const line = lines[i];
+    let m;
+    if ((m = /^\s*\u0000CB(\d+)\u0000\s*$/.exec(line)) !== null) {
+      flushPara();
+      out += '\u0000CB' + m[1] + '\u0000';
+      i++;
+      continue;
+    }
+    if ((m = /^(#{1,6})\s+(.+?)\s*$/.exec(line)) !== null) {
+      flushPara();
+      const lvl = m[1].length;
+      out += '<h' + lvl + ' class="md-h">' + renderInlineHtml(m[2]) + '</h' + lvl + '>';
+      i++;
+      continue;
+    }
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      flushPara();
+      out += '<hr class="md-hr">';
+      i++;
+      continue;
+    }
+    if (i + 1 < lines.length && isTableLine(line) && isTableSeparator(lines[i + 1])) {
+      flushPara();
+      const aligns = parseRow(lines[i + 1]).map(alignOf);
+      const attr = (ci) => (aligns[ci] && aligns[ci] !== 'left' ? ' style="text-align:' + aligns[ci] + '"' : '');
+      out += '<table class="md-table"><thead><tr>';
+      parseRow(line).forEach((c, ci) => { out += '<th' + attr(ci) + '>' + renderInlineHtml(c) + '</th>'; });
+      out += '</tr></thead><tbody>';
+      i += 2;
+      while (i < lines.length && isTableLine(lines[i]) && !isTableSeparator(lines[i])) {
+        out += '<tr>';
+        parseRow(lines[i]).forEach((c, ci) => { out += '<td' + attr(ci) + '>' + renderInlineHtml(c) + '</td>'; });
+        out += '</tr>';
+        i++;
+      }
+      out += '</tbody></table>';
+      continue;
+    }
+    // NB : le texte est DÉJÀ échappé ici, donc « > » de la quote apparaît comme « &gt; »
+    if (/^\s*&gt;\s?/.test(line)) {
+      flushPara();
+      const q = [];
+      while (i < lines.length && /^\s*&gt;\s?/.test(lines[i])) {
+        q.push(lines[i].replace(/^\s*&gt;\s?/, ''));
+        i++;
+      }
+      out += '<blockquote class="md-quote">' + renderBlocksHtml(q.join('\n')) + '</blockquote>';
+      continue;
+    }
+    if (/^\s*[-*+]\s+/.test(line)) {
+      flushPara();
+      out += '<ul class="md-list">';
+      while (i < lines.length) {
+        const lm = /^\s*[-*+]\s+(.*)$/.exec(lines[i]);
+        if (!lm) break;
+        out += renderListItemHtml(lm[1]);
+        i++;
+      }
+      out += '</ul>';
+      continue;
+    }
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      flushPara();
+      out += '<ol class="md-list">';
+      while (i < lines.length) {
+        const lm = /^\s*\d+[.)]\s+(.*)$/.exec(lines[i]);
+        if (!lm) break;
+        out += renderListItemHtml(lm[1]);
+        i++;
+      }
+      out += '</ol>';
+      continue;
+    }
+    if (!line.trim()) { flushPara(); i++; continue; }
+    para.push(line);
+    i++;
+  }
+  flushPara();
+  return out;
+}
+
+/* Extraction des blocs de code ``` sur le texte DÉJÀ échappé → placeholders. */
+function extractCodeBlocks(escapedText) {
+  const lines = escapedText.split('\n');
+  const blocks = [];
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (/^\s*```/.test(lines[i])) {
+      const lang = lines[i].replace(/^\s*```/, '').trim(); // déjà échappé
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i++; }
+      if (i < lines.length) i++; // fence fermante
+      blocks.push({ code: codeLines.join('\n'), lang });
+      out.push('\u0000CB' + (blocks.length - 1) + '\u0000');
+    } else {
+      out.push(lines[i]);
+      i++;
+    }
+  }
+  return { text: out.join('\n'), blocks };
+}
+
+/* Bloc de code complet (en-tête langue + bouton Copier + <pre> highlighté).
+ * lang et code sont DÉJÀ échappés (extraction post-escapeHtml) — on ne rééchappe pas. */
+function codeBlockHtml(block) {
+  return '<div class="code-block"><div class="code-head"><span class="code-lang">' + (block.lang || 'texte') + '</span>' +
+    '<button type="button" class="copy-btn">Copier</button></div>' +
+    '<pre class="code-pre"><code>' + highlightCode(block.code.replace(/\n$/, '')) + '</code></pre></div>';
+}
+
+/* FONCTION PURE TESTABLE EN NODE (contrat §13.1) : texte brut → HTML sûr.
+ * Ordre : escapeHtml → extraction fences (placeholders) → blocs → inline partout
+ * (cellules de tableau comprises) → réinjection des blocs de code (highlight sur code
+ * échappé tokenisé). */
+function renderMarkdownToHtml(raw) {
+  const text = escapeHtml(String(raw == null ? '' : raw)); // 1) échappement AVANT TOUT
+  const ex = extractCodeBlocks(text);                       // 2) fences → placeholders
+  let html = renderBlocksHtml(ex.text);                     // 3) blocs + 4) inline partout
+  for (let k = 0; k < ex.blocks.length; k++) {              // 5) réinjection des blocs de code
+    html = html.split('\u0000CB' + k + '\u0000').join(codeBlockHtml(ex.blocks[k]));
+  }
+  if (!html) html = '<p class="md-p dim">(vide)</p>';
+  return html;
+}
+/* ==== VCW-MD-END ==== */
+
+/* Rendu markdown dans un conteneur DOM — UNIQUE innerHTML du fichier : la chaîne assignée
+ * est produite par renderMarkdownToHtml, où chaque caractère du texte source a d'abord été
+ * échappé (escapeHtml) et où les blocs de code ne passent que par highlightCode (code échappé
+ * tokenisé). Aucune donnée utilisateur non échappée n'atteint jamais innerHTML (§12.2/§13.1).
+ * Le bouton « Copier » des blocs de code est géré par délégation (onLogClick). */
+function renderMarkdown(container, raw) {
+  container.innerHTML = renderMarkdownToHtml(raw);
+}
+
+/* ---------- rendu des entrées vibe (§12.1) ---------- */
+function classifyEntry(e) {
+  if (!e || typeof e !== 'object') return 'other';
+  const type = String(e.type || '').toLowerCase();
+  const role = String(e.role || '').toLowerCase();
+  if (type === 'effect') return 'effect';
+  if (role === 'user' || type === 'user' || type === 'user_message' || type === 'prompt') return 'user';
+  if (type.includes('reason') || type.includes('think')) return 'reasoning';
+  if (type.includes('tool')) return 'tool';
+  if (role === 'assistant' || type === 'message' || type.includes('assistant') ||
+      type.includes('text') || type.includes('delta')) return 'assistant';
+  return 'other';
+}
+
+function extractText(e) {
+  const c = e.text ?? e.content ?? e.message ?? e.delta ?? e.reasoning ?? '';
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    return c.map((b) => {
+      if (typeof b === 'string') return b;
+      if (b && typeof b === 'object') {
+        if (typeof b.text === 'string') return b.text;            // {type:'text', text}
+        if (typeof b.content === 'string') return b.content;
+        if (typeof b.reasoning === 'string') return b.reasoning;
+        return safeJson(b);
+      }
+      return String(b);
+    }).filter(Boolean).join('\n');
+  }
+  if (c && typeof c === 'object') {
+    if (typeof c.text === 'string') return c.text;
+    return safeJson(c);
+  }
+  return String(c);
+}
+
+function entryTs(e) {
+  return e.ts || e.timestamp || e.time || e.createdAt || null;
+}
+
+function msgActions(text, ts) {
+  const row = el('div', 'msg-actions');
+  const cp = el('button', 'msg-act', 'Copier');
+  cp.type = 'button';
+  cp.addEventListener('click', async () => {
+    const ok = await copyText(text);
+    cp.textContent = ok ? 'Copié ✓' : 'Échec';
+    setTimeout(() => { cp.textContent = 'Copier'; }, 1500);
+  });
+  row.appendChild(cp);
+  if (ts) {
+    const tm = el('span', 'msg-act time', fmtTime(ts));
+    tm.title = fmtTs(ts);
+    row.appendChild(tm);
+  }
+  return row;
+}
+
+function buildMessage(entry, kind) {
+  const text = extractText(entry);
+  const wrap = el('div', 'msg ' + kind);
+  const head = el('div', 'msg-head');
+  head.appendChild(el('span', 'avatar ' + kind, kind === 'user' ? 'V' : '◆'));
+  head.appendChild(el('span', 'role', kind === 'user' ? 'Vous' : 'Vibe'));
+  const ts = entryTs(entry);
+  if (ts) head.appendChild(el('span', 'msg-time', fmtTime(ts)));
+  wrap.appendChild(head);
+  const body = el('div', 'msg-body');
+  renderMarkdown(body, text);
+  wrap.appendChild(body);
+  wrap.appendChild(msgActions(text, ts));
+  return wrap;
+}
+
+/* ---------- flux de pensée sobre (§13.2) ----------
+ * Chaque entrée NON-message (effect, reasoning, tool, callback ou type inconnu) = UNE ligne
+ * compacte : icône + label court + état (⟳ animé / ✓ / ✗) + chevron + bouton × (dismiss
+ * persisté en localStorage "vcw-dismissed"). Clic sur la ligne → déplie les détails inline
+ * (input en JSON pretty, output stdout/stderr tronqué). Mise à jour live par id conservée
+ * (running → completed). Plus de grosses cartes séparées. */
+const DISMISS_KEY = 'vcw-dismissed';
+function getDismissed() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(DISMISS_KEY) || '[]');
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch { return new Set(); }
+}
+function addDismissed(key) {
+  const s = getDismissed();
+  s.add(key);
+  try { localStorage.setItem(DISMISS_KEY, JSON.stringify(Array.from(s))); } catch { /* quota */ }
+}
+
+function thoughtIcon(e, kind) {
+  if (kind === 'reasoning') return '💭';
+  if (kind === 'tool') return '🔧';
+  if (kind === 'other') return '📄';
+  const k = String(((e.detail && (e.detail.kind || e.detail.toolName)) || e.title || '')).toLowerCase();
+  if (/bash|shell|cmd|exec|terminal|run/.test(k)) return '❯';
+  if (/file|read|write|edit|fs|path|glob/.test(k)) return '🗎';
+  if (/web|http|fetch|url|browse|scrap/.test(k)) return '🌐';
+  if (/search|grep|find|lookup/.test(k)) return '🔍';
+  if (/mcp|connector|plugin|tool/.test(k)) return '🔌';
+  if (/git/.test(k)) return '⑂';
+  if (/image|img|vision/.test(k)) return '🖼';
+  return '⚙';
+}
+
+function thoughtLabel(e, kind) {
+  if (kind === 'reasoning') return 'Raisonnement';
+  if (kind === 'tool') {
+    const name = e.name || e.toolName ||
+      (e.tool && typeof e.tool === 'object' && e.tool.name) ||
+      (e.function && typeof e.function === 'object' && e.function.name) || '';
+    return 'Outil' + (name ? ' : ' + name : '');
+  }
+  const d = e.detail || {};
+  const disp = d.display || {};
+  const verb = disp.settledVerb || disp.verb || '';
+  const msg = disp.settledMessage || disp.message || disp.summary || e.title || d.toolName || e.type || 'effet';
+  return String(verb ? verb + ' ' + msg : msg).trim() || 'effet';
+}
+
+function thoughtStatusOf(e, kind) {
+  if (kind === 'effect') return (e.state || {}).status;
+  if (kind === 'tool') return (e.error !== undefined || e.isError === true) ? 'error' : 'completed';
+  return '';
+}
+
+function setThoughtState(stEl, status) {
+  const s = String(status || '').toLowerCase();
+  stEl.className = 'thought-state';
+  if (s === 'running' || s === 'pending' || s === 'in_progress') {
+    stEl.classList.add('run');
+    stEl.textContent = '⟳';
+    stEl.title = 'en cours…';
+  } else if (s === 'completed' || s === 'done' || s === 'success' || s === 'ok') {
+    stEl.classList.add('ok');
+    stEl.textContent = '✓';
+    stEl.title = 'terminé';
+  } else if (s === 'error' || s === 'failed' || s === 'cancelled' || s === 'canceled') {
+    stEl.classList.add('ko');
+    stEl.textContent = '✗';
+    stEl.title = 'erreur';
+  } else {
+    stEl.textContent = '•';
+    stEl.title = s || 'état inconnu';
+  }
+}
+
+function fillThoughtBody(body, e, kind) {
+  body.replaceChildren();
+  if (kind === 'reasoning') {
+    const md = el('div', 'thought-md');
+    renderMarkdown(md, extractText(e));
+    body.appendChild(md);
+    return;
+  }
+  const addPre = (label, content, cls) => {
+    body.appendChild(el('div', 'thought-label', label));
+    const pre = el('pre', 'thought-io ' + (cls || ''));
+    pre.appendChild(el('code', null, content));
+    body.appendChild(pre);
+  };
+  if (kind === 'effect') {
+    const d = e.detail || {};
+    const st = e.state || {};
+    if (d.input !== undefined) addPre('Entrée', truncate(safeJson(d.input), 4000));
+    const out = st.output !== undefined ? st.output : e.output;
+    if (out !== undefined) {
+      let txt;
+      if (out && typeof out === 'object') {
+        const parts = [];
+        if (out.stdout !== undefined) parts.push('--- stdout ---\n' + truncate(String(out.stdout), 2000));
+        if (out.stderr !== undefined) parts.push('--- stderr ---\n' + truncate(String(out.stderr), 2000));
+        if (out.result !== undefined) parts.push('--- result ---\n' + truncate(safeJson(out.result), 2000));
+        txt = parts.length ? parts.join('\n') : truncate(safeJson(out), 4000);
+      } else {
+        txt = truncate(String(out), 4000);
+      }
+      addPre('Sortie', txt);
+    }
+    const err = st.error !== undefined ? st.error : e.error;
+    if (err !== undefined && err !== null) addPre('Erreur', truncate(typeof err === 'string' ? err : safeJson(err), 2000), 'err');
+    if (!body.firstChild) addPre('Détail', truncate(safeJson(e), 6000));
+    return;
+  }
+  // tool / other (« Entrée : callback »…) : JSON pretty des champs pertinents
+  const payload = {};
+  for (const k of ['name', 'toolName', 'input', 'args', 'arguments', 'result', 'output', 'response', 'content', 'error']) {
+    if (e[k] !== undefined) payload[k] = e[k];
+  }
+  addPre('Détail', truncate(Object.keys(payload).length ? safeJson(payload) : safeJson(e), 6000));
+}
+
+function buildThoughtLine(e, kind, key) {
+  const root = el('div', 'thought kind-' + kind);
+  root.dataset.key = key;
+  root.appendChild(el('span', 'thought-icon', thoughtIcon(e, kind)));
+  const label = el('button', 'thought-text', thoughtLabel(e, kind));
+  label.type = 'button';
+  label.title = 'Cliquer pour déplier/replier les détails';
+  root.appendChild(label);
+  const chevron = el('span', 'thought-chevron', '▸');
+  root.appendChild(chevron);
+  const stateEl = el('span', 'thought-state');
+  setThoughtState(stateEl, thoughtStatusOf(e, kind));
+  root.appendChild(stateEl);
+  const x = el('button', 'thought-x', '×');
+  x.type = 'button';
+  x.title = 'Masquer cette ligne (mémo localStorage)';
+  root.appendChild(x);
+  const body = el('div', 'thought-body');
+  body.hidden = true;
+  fillThoughtBody(body, e, kind);
+  root.appendChild(body);
+  return { root, label, chevron, stateEl, body };
+}
+
+function updateThoughtLine(parts, e, kind) {
+  parts.label.textContent = thoughtLabel(e, kind);
+  setThoughtState(parts.stateEl, thoughtStatusOf(e, kind));
+  if (!parts.body.hidden) fillThoughtBody(parts.body, e, kind); // détail mis à jour live s'il est déplié
+}
+
+/* Clic délégué sur le journal de chat : bouton Copier des blocs de code, × dismiss des
+ * lignes de pensée, dépliage/repliage des lignes de pensée. */
+function onChatLogClick(ev) {
+  const cb = ev.target.closest('.copy-btn');
+  if (cb) {
+    const block = cb.closest('.code-block');
+    const codeEl = block && block.querySelector('pre code');
+    copyText(codeEl ? codeEl.textContent : '').then((ok) => {
+      cb.textContent = ok ? 'Copié ✓' : 'Échec';
+      cb.classList.toggle('ok', ok);
+      setTimeout(() => { cb.textContent = 'Copier'; cb.classList.remove('ok'); }, 1600);
+    });
+    return;
+  }
+  const x = ev.target.closest('.thought-x');
+  if (x) {
+    const root = x.closest('.thought');
+    if (root && root.dataset.key) {
+      addDismissed(root.dataset.key);
+      state.thoughtEls.delete(root.dataset.key);
+      state.rendered.delete(root.dataset.key);
+      root.remove();
+    }
+    return;
+  }
+  const th = ev.target.closest('.thought');
+  if (th) {
+    const body = th.querySelector('.thought-body');
+    const chev = th.querySelector('.thought-chevron');
+    if (body) {
+      body.hidden = !body.hidden;
+      if (chev) chev.textContent = body.hidden ? '▸' : '▾';
+      th.classList.toggle('open', !body.hidden);
+    }
+  }
+}
+
+function scrollChat() {
+  const log = byId('chat-log');
+  if (log) log.scrollTop = log.scrollHeight;
+}
+
+function renderEntry(entry) {
+  if (!entry || typeof entry !== 'object') return;
+  const log = byId('chat-log');
+  if (!log) return;
+  const kind = classifyEntry(entry);
+  const key = entry.id != null ? 'id:' + entry.id : 'json:' + safeJson(entry);
+  if (getDismissed().has(key)) return; // ligne masquée via × (persisté localStorage vcw-dismissed)
+  // ligne de pensée déjà rendue → mise à jour live par id (running → completed, output…)
+  if (kind !== 'user' && kind !== 'assistant' && state.thoughtEls.has(key)) {
+    updateThoughtLine(state.thoughtEls.get(key), entry, kind);
+    return;
+  }
+  // message déjà rendu avec le même id → mise à jour live du contenu (deltas)
+  if ((kind === 'user' || kind === 'assistant') && entry.id != null && state.msgEls.has(key)) {
+    const old = state.msgEls.get(key);
+    const node = buildMessage(entry, kind);
+    old.replaceWith(node);
+    state.msgEls.set(key, node);
+    scrollChat();
+    return;
+  }
+  if (state.rendered.has(key)) return;
+  state.rendered.add(key);
+  let node;
+  if (kind === 'user') { node = buildMessage(entry, 'user'); if (entry.id != null) state.msgEls.set(key, node); }
+  else if (kind === 'assistant') { node = buildMessage(entry, 'assistant'); if (entry.id != null) state.msgEls.set(key, node); }
+  else {
+    // effect / reasoning / tool / autre → UNE ligne compacte de flux de pensée (§13.2)
+    const parts = buildThoughtLine(entry, kind, key);
+    node = parts.root;
+    state.thoughtEls.set(key, parts);
+  }
+  log.appendChild(node);
+  scrollChat();
+}
+
+/* ---------- composer ---------- */
+function autoResize() {
+  const ta = byId('composer-input');
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  byId('composer-send').disabled = busy;
+  byId('composer-stop').hidden = !busy;
+  const log = byId('chat-log');
+  if (busy) {
+    if (!state.typingEl && log) {
+      state.typingEl = el('div', 'msg assistant typing');
+      state.typingEl.appendChild(el('span', 'role', 'Vibe'));
+      state.typingEl.appendChild(el('span', 'typing-dots', '● ● ●'));
+      log.appendChild(state.typingEl);
+      scrollChat();
+    }
+  } else if (state.typingEl) {
+    state.typingEl.remove();
+    state.typingEl = null;
+  }
+}
+
+async function onSend(ev) {
+  ev.preventDefault();
+  const id = state.currentSessionId;
+  if (!id) { banner('Créez d’abord une session (« + New session »).', true); return; }
+  const input = byId('composer-input');
+  const text = input.value.trim();
+  if (!text) return;
+  if (state.busy) { banner('Un run est déjà en cours sur cette session (bouton Stop).', true); return; }
+  try {
+    await api('/api/sessions/' + encodeURIComponent(id) + '/messages', {
+      method: 'POST',
+      body: { text },
+    });
+    input.value = '';
+    autoResize();
+    setBusy(true);
+    refreshSessionQuiet();
+    loadSessions().catch(() => { /* 401 géré */ });
+  } catch (e) {
+    if (e.status === 409) banner('Un run est déjà actif sur cette session.', true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onStop() {
+  const id = state.currentSessionId;
+  if (!id) return;
+  try {
+    await api('/api/sessions/' + encodeURIComponent(id) + '/stop', { method: 'POST', body: {} });
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+function onComposerKeydown(ev) {
+  if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+    ev.preventDefault();
+    byId('composer').requestSubmit();
+  }
+}
+
+function onSessionListClick(ev) {
+  const del = ev.target.closest('button.del');
+  if (del) { ev.preventDefault(); deleteSession(del.dataset.id); return; }
+  const item = ev.target.closest('button.session-item');
+  if (item && item.dataset.id !== state.currentSessionId) selectSession(item.dataset.id);
+}
+
+async function loadChatView() {
+  try { await loadSessions(state.currentSessionId || undefined); }
+  catch (e) { if (e.status !== 401) banner(e.message, true); }
+}
+
+/* ---------- équipes multi-agents (§12.5) ---------- */
+const TEAM_STATUS_LABEL = {
+  idle: 'prête', running: 'en cours', done: 'terminée',
+  stopped: 'interrompue', error: 'erreur',
+};
+
+function setTeamStatusBadge(st) {
+  const b = byId('team-status');
+  if (!b) return;
+  const s = String(st || 'idle');
+  b.className = 'badge st-' + s;
+  b.textContent = TEAM_STATUS_LABEL[s] || s;
+}
+
+function memberLabel(m, idx) {
+  return m.label || m.name || m.agent || m.agentId || ('Membre ' + (idx + 1));
+}
+
+function renderTeamSidebar() {
+  const ul = byId('team-list');
+  ul.replaceChildren();
+  if (!state.teams.length) {
+    ul.appendChild(el('li', 'empty', 'Aucune équipe.'));
+    return;
+  }
+  for (const t of [...state.teams].sort((a, b) =>
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))) {
+    const li = el('li');
+    const btn = el('button', 'session-item team-item' + (t.id === state.currentTeamId ? ' active' : ''));
+    btn.type = 'button';
+    btn.dataset.id = t.id;
+    btn.appendChild(el('span', 's-title', t.name));
+    const meta = el('span', 's-meta');
+    meta.appendChild(el('span', 'badge st-' + (t.status || 'idle'), TEAM_STATUS_LABEL[t.status] || t.status || 'idle'));
+    meta.appendChild(el('span', 's-date', (t.members || []).length + ' membre(s)'));
+    btn.appendChild(meta);
+    li.appendChild(btn);
+    const del = el('button', 'del', '✕');
+    del.type = 'button';
+    del.dataset.id = t.id;
+    del.title = 'Supprimer l’équipe';
+    li.appendChild(del);
+    ul.appendChild(li);
+  }
+}
+
+function renderTeamCards() {
+  const box = byId('team-cards');
+  box.replaceChildren();
+  if (!state.teams.length) {
+    box.appendChild(el('p', 'empty', 'Aucune équipe pour l’instant — créez-en une ci-dessous.'));
+    return;
+  }
+  for (const t of [...state.teams].sort((a, b) =>
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))) {
+    const card = el('div', 'card team-card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, t.name));
+    head.appendChild(el('span', 'badge st-' + (t.status || 'idle'), TEAM_STATUS_LABEL[t.status] || t.status || 'idle'));
+    head.appendChild(el('span', 'dim', (t.members || []).map((m, i) => memberLabel(m, i)).join(' · ')));
+    const btns = el('div', 'btn-row');
+    const open = el('button', 'primary', 'Ouvrir');
+    open.type = 'button';
+    open.addEventListener('click', () => openTeam(t.id));
+    const del = el('button', 'danger', 'Supprimer');
+    del.type = 'button';
+    del.addEventListener('click', () => deleteTeam(t.id));
+    btns.appendChild(open);
+    btns.appendChild(del);
+    head.appendChild(btns);
+    card.appendChild(head);
+    card.appendChild(el('p', 'team-task', truncate(t.task || '', 160)));
+    card.appendChild(el('div', 'dim small', (t.transcript || []).length + ' entrée(s) · max ' + (t.maxRounds || 6) + ' tours · ' + fmtRel(t.updatedAt || t.createdAt)));
+    box.appendChild(card);
+  }
+}
+
+function fillTeamMembers() {
+  const box = byId('team-members');
+  box.replaceChildren();
+  const items = [];
+  for (const a of state.agents) items.push({ kind: 'vibe', agent: a.name, label: a.displayName ? a.displayName + ' (' + a.name + ')' : a.name });
+  for (const a of state.mistralAgents) items.push({ kind: 'mistral', agentId: a.id, label: a.name || a.id });
+  if (!items.length) {
+    box.appendChild(el('p', 'empty', 'Aucun agent disponible (créez un agent local ou managé d’abord).'));
+    return;
+  }
+  for (const it of items) {
+    const lab = el('label', 'check');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.dataset.kind = it.kind;
+    if (it.kind === 'vibe') cb.dataset.agent = it.agent;
+    else { cb.dataset.agentId = it.agentId; cb.dataset.label = it.label; }
+    lab.appendChild(cb);
+    lab.appendChild(document.createTextNode(it.label + ' '));
+    lab.appendChild(el('span', 'badge ' + (it.kind === 'mistral' ? 'mistral' : 'vibe'), it.kind === 'mistral' ? 'mistral' : 'vibe'));
+    box.appendChild(lab);
+  }
+}
+
+async function onTeamSubmit(ev) {
+  ev.preventDefault();
+  const name = byId('team-name').value.trim();
+  const task = byId('team-task').value.trim();
+  const maxRounds = Math.max(1, Math.min(20, parseInt(byId('team-maxrounds').value || '6', 10) || 6));
+  const members = Array.from(byId('team-members').querySelectorAll('input[type="checkbox"]:checked')).map((cb) =>
+    cb.dataset.kind === 'mistral'
+      ? { kind: 'mistral', agentId: cb.dataset.agentId, name: cb.dataset.label }
+      : { kind: 'vibe', agent: cb.dataset.agent });
+  if (!name) { banner('Le nom de l’équipe est requis.', true); return; }
+  if (!task) { banner('La tâche commune est requise.', true); return; }
+  if (!members.length) { banner('Cochez au moins un membre.', true); return; }
+  try {
+    const data = await api('/api/teams', { method: 'POST', body: { name, task, members, maxRounds } });
+    ev.target.reset();
+    byId('team-maxrounds').value = '6';
+    await loadTeams();
+    renderTeamSidebar();
+    renderTeamCards();
+    fillTeamMembers();
+    banner('Équipe créée.', false);
+    if (data && data.team && data.team.id) openTeam(data.team.id);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function deleteTeam(id) {
+  if (!confirm('Supprimer cette équipe et son transcript ?')) return;
+  try {
+    await api('/api/teams/' + encodeURIComponent(id), { method: 'DELETE' });
+    if (state.currentTeamId === id) {
+      state.currentTeamId = null;
+      closeTeamStream();
+      showTeamListView();
+    }
+    await loadTeams();
+    renderTeamSidebar();
+    renderTeamCards();
+    banner('Équipe supprimée.', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+function onTeamListClick(ev) {
+  const del = ev.target.closest('button.del');
+  if (del) { ev.preventDefault(); deleteTeam(del.dataset.id); return; }
+  const item = ev.target.closest('button.team-item');
+  if (item) {
+    if (location.hash !== '#/teams') location.hash = '#/teams';
+    openTeam(item.dataset.id);
+  }
+}
+
+function showTeamListView() {
+  byId('team-view').hidden = true;
+  byId('team-list-view').hidden = false;
+}
+function showTeamDetailView() {
+  byId('team-list-view').hidden = true;
+  byId('team-view').hidden = false;
+}
+
+async function openTeam(id) {
+  let data;
+  try {
+    data = await api('/api/teams/' + encodeURIComponent(id));
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+    return;
+  }
+  const t = (data && data.team) || {};
+  state.currentTeamId = id;
+  showTeamDetailView();
+  byId('team-view-title').textContent = t.name || 'Équipe';
+  byId('team-view-task').textContent = t.task || '';
+  setTeamStatusBadge(t.status || 'idle');
+  const mv = byId('team-members-view');
+  mv.replaceChildren();
+  (t.members || []).forEach((m, i) => {
+    mv.appendChild(el('span', 'badge member-' + (i % 8), memberLabel(m, i)));
+  });
+  const tr = byId('team-transcript');
+  tr.replaceChildren();
+  state.teamKeys = new Set();
+  for (const te of t.transcript || []) renderTeamEntry(te);
+  updateTeamRunButtons(t.status);
+  renderTeamSidebar();
+  openTeamStream(id);
+}
+
+function updateTeamRunButtons(status) {
+  const running = status === 'running';
+  byId('team-run-btn').hidden = running;
+  byId('team-stop-btn').hidden = !running;
+}
+
+async function refreshTeamQuiet() {
+  const id = state.currentTeamId;
+  if (!id) return;
+  try {
+    const data = await api('/api/teams/' + encodeURIComponent(id));
+    const t = (data && data.team) || {};
+    setTeamStatusBadge(t.status || 'idle');
+    updateTeamRunButtons(t.status);
+    for (const te of t.transcript || []) renderTeamEntry(te);
+    renderTeamSidebar();
+    renderTeamCards();
+  } catch { /* 401 géré */ }
+}
+
+function renderTeamEntry(te) {
+  const tr = byId('team-transcript');
+  if (!tr || !te) return;
+  const key = [te.ts, te.memberIndex, te.label, String(te.text || '').length].join('|');
+  if (state.teamKeys.has(key)) return;
+  state.teamKeys.add(key);
+  const idx = (te.memberIndex | 0) % 8;
+  const wrap = el('div', 'team-msg m' + idx);
+  const head = el('div', 'msg-head');
+  head.appendChild(el('span', 'avatar member-' + idx, String(te.label || '?').slice(0, 1).toUpperCase()));
+  head.appendChild(el('span', 'role', te.label || ('Membre ' + (te.memberIndex + 1))));
+  if (te.ts) head.appendChild(el('span', 'msg-time', fmtTime(te.ts)));
+  wrap.appendChild(head);
+  const body = el('div', 'msg-body');
+  renderMarkdown(body, te.text || '');
+  wrap.appendChild(body);
+  tr.appendChild(wrap);
+  tr.scrollTop = tr.scrollHeight;
+}
+
+function closeTeamStream() {
+  if (state.teamEs) {
+    try { state.teamEs.close(); } catch { /* ignore */ }
+    state.teamEs = null;
+  }
+}
+
+function openTeamStream(id) {
+  closeTeamStream();
+  const es = new EventSource('/api/teams/' + encodeURIComponent(id) + '/stream');
+  state.teamEs = es;
+  es.addEventListener('hello', () => { refreshTeamQuiet(); });
+  es.addEventListener('team-entry', (ev) => {
+    let te = null;
+    try { te = JSON.parse(ev.data); } catch { return; }
+    renderTeamEntry(te);
+  });
+  es.addEventListener('status', (ev) => {
+    let st = null;
+    try { st = JSON.parse(ev.data); } catch { return; }
+    if (!st || !st.state) return;
+    setTeamStatusBadge(st.state);
+    updateTeamRunButtons(st.state);
+    if (st.state !== 'running') {
+      refreshTeamQuiet();
+      loadTeams().then(() => { renderTeamSidebar(); renderTeamCards(); }).catch(() => {});
+      if (st.state === 'error') banner('Exécution de l’équipe terminée en erreur.', true);
+      else if (st.state === 'stopped') banner('Exécution de l’équipe interrompue.', false);
+    }
+  });
+  es.addEventListener('error', (ev) => {
+    if (ev && ev.data) {
+      let d = null;
+      try { d = JSON.parse(ev.data); } catch { d = null; }
+      banner((d && d.message) || 'Erreur de flux équipe.', true);
+    }
+  });
+}
+
+async function onTeamRun() {
+  const id = state.currentTeamId;
+  if (!id) return;
+  try {
+    await api('/api/teams/' + encodeURIComponent(id) + '/run', { method: 'POST', body: {} });
+    setTeamStatusBadge('running');
+    updateTeamRunButtons('running');
+    banner('Équipe lancée.', false);
+  } catch (e) {
+    if (e.status === 409) banner('Un run est déjà actif sur cette équipe.', true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onTeamStop() {
+  const id = state.currentTeamId;
+  if (!id) return;
+  try {
+    await api('/api/teams/' + encodeURIComponent(id) + '/stop', { method: 'POST', body: {} });
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function loadTeamsView() {
+  try {
+    await loadTeams();
+    try { await loadMistralAgentsQuiet(); } catch { /* 401 géré par api() */ }
+    renderTeamSidebar();
+    renderTeamCards();
+    fillTeamMembers();
+    if (state.currentTeamId) {
+      const stillThere = state.teams.some((t) => t.id === state.currentTeamId);
+      if (stillThere) { await openTeam(state.currentTeamId); return; }
+      state.currentTeamId = null;
+    }
+    showTeamListView();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- vue agents : locaux + managés Mistral ---------- */
+/* §13.3 — note « contexte automatique par agent » sous la section agents locaux :
+ * une session lancée avec agent=<nom> a pour workdir <homeDir>/agents/<nom> (créé auto),
+ * donc un contexte/historique isolé par profil d'agent. */
+function renderAgentContextNote() {
+  const p = byId('agent-context-note');
+  if (!p) return;
+  const home = (state.meta && state.meta.homeDir) || '~/.vibecodeweb';
+  p.replaceChildren();
+  p.appendChild(document.createTextNode('Profils TOML : '));
+  p.appendChild(el('code', null, '~/.vibe/agents/<nom>.toml'));
+  p.appendChild(document.createTextNode('. Contexte automatique par agent : '));
+  p.appendChild(el('code', null, home + '/agents/<nom>'));
+  p.appendChild(document.createTextNode(' — créé à la première session lancée avec cet agent, l’historique vibe y est isolé par profil (les agents managés Mistral ont leur contexte côté Studio).'));
+}
+
+async function loadAgentsView() {
+  try {
+    await loadAgents();
+    fillAllSelects();
+    renderAgentList();
+    renderAgentContextNote();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+  await loadMistralSection();
+}
+
+function renderAgentList() {
+  const list = byId('agent-list');
+  list.replaceChildren();
+  if (!state.agents.length) {
+    list.appendChild(el('li', 'empty', 'Aucun agent local.'));
+    return;
+  }
+  for (const a of state.agents) {
+    const li = el('li');
+    const btn = el('button', 'session-item agent-item' + (state.currentAgent === a.name ? ' active' : ''));
+    btn.type = 'button';
+    btn.dataset.name = a.name;
+    btn.textContent = a.displayName ? a.displayName + ' (' + a.name + ')' : a.name;
+    if (a.description) btn.title = a.description;
+    li.appendChild(btn);
+    list.appendChild(li);
+  }
+}
+
+async function onAgentListClick(ev) {
+  const btn = ev.target.closest('button.agent-item');
+  if (!btn) return;
+  try {
+    const data = await api('/api/agents/' + encodeURIComponent(btn.dataset.name));
+    state.currentAgent = data.name;
+    byId('agent-name').value = data.name;
+    byId('agent-editor').value = data.toml || '';
+    renderAgentList();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+function onAgentNew() {
+  state.currentAgent = null;
+  byId('agent-name').value = '';
+  byId('agent-editor').value = '# nouvel agent\n\n';
+  byId('agent-name').focus();
+  renderAgentList();
+}
+
+async function onAgentSave() {
+  const name = byId('agent-name').value.trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+    banner('Nom invalide (1 à 64 caractères : lettres, chiffres, _ , -).', true);
+    return;
+  }
+  const toml = byId('agent-editor').value;
+  try {
+    await api('/api/agents/' + encodeURIComponent(name), { method: 'PUT', body: { toml } });
+    state.currentAgent = name;
+    banner('Agent « ' + name + ' » enregistré.', false);
+    await loadAgents();
+    fillAllSelects();
+    renderAgentList();
+    fillTeamMembers();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onAgentDelete() {
+  const name = byId('agent-name').value.trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+    banner('Sélectionnez d’abord un agent à supprimer.', true);
+    return;
+  }
+  if (!confirm('Supprimer l’agent « ' + name + ' » ?')) return;
+  try {
+    await api('/api/agents/' + encodeURIComponent(name), { method: 'DELETE' });
+    state.currentAgent = null;
+    byId('agent-name').value = '';
+    byId('agent-editor').value = '';
+    await loadAgents();
+    fillAllSelects();
+    renderAgentList();
+    fillTeamMembers();
+    banner('Agent supprimé.', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ----- agents managés Mistral (§12.4) ----- */
+async function loadMistralSection() {
+  const statusEl = byId('mistral-status');
+  try {
+    state.mistralStatus = await api('/api/mistral/status');
+  } catch (e) {
+    if (e.status === 401) { renderMistralStatus(); return; }
+    state.mistralStatus = null;
+  }
+  renderMistralStatus();
+  if (state.mistralStatus && state.mistralStatus.configured) {
+    try {
+      const d = await api('/api/mistral/agents');
+      state.mistralAgents = (d && d.agents) || [];
+    } catch (e) {
+      if (e.status !== 401) banner('Agents Mistral : ' + e.message, true);
+      state.mistralAgents = [];
+    }
+    try {
+      const c = await api('/api/mistral/connectors');
+      state.connectors = (c && c.connectors) || [];
+    } catch { state.connectors = []; }
+    renderMistralAgents();
+    fillConnectors();
+    fillTeamMembers();
+  }
+}
+
+function renderMistralStatus() {
+  const s = byId('mistral-status');
+  s.replaceChildren();
+  const st = state.mistralStatus;
+  if (!st) {
+    s.appendChild(el('span', 'badge ko', 'indisponible'));
+    s.appendChild(document.createTextNode(' API Mistral injoignable (backend v3 requis).'));
+    return;
+  }
+  if (st.configured) {
+    s.appendChild(el('span', 'badge ok', 'configuré'));
+    s.appendChild(document.createTextNode(' API Mistral prête (base : ' + (st.base || '—') + ').'));
+  } else {
+    s.appendChild(el('span', 'badge ko', 'non configuré'));
+    s.appendChild(document.createTextNode(' Définissez MISTRAL_API_KEY (ou VIBECODEWEB_MISTRAL_API_KEY) côté serveur pour activer les agents managés.'));
+  }
+}
+
+function renderMistralAgents() {
+  const box = byId('mistral-agent-list');
+  box.replaceChildren();
+  if (!state.mistralAgents.length) {
+    box.appendChild(el('p', 'empty', 'Aucun agent managé.'));
+    return;
+  }
+  for (const a of state.mistralAgents) {
+    const card = el('div', 'card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, a.name || a.id));
+    head.appendChild(el('span', 'badge mistral', a.id || ''));
+    if (a.model) head.appendChild(el('span', 'badge model', a.model));
+    const btns = el('div', 'btn-row');
+    const chat = el('button', 'primary', 'Discuter');
+    chat.type = 'button';
+    chat.addEventListener('click', () => chatWithMistralAgent(a));
+    const del = el('button', 'danger', 'Supprimer');
+    del.type = 'button';
+    del.addEventListener('click', async () => {
+      if (!confirm('Supprimer l’agent managé « ' + (a.name || a.id) + ' » côté Mistral ?')) return;
+      try {
+        await api('/api/mistral/agents/' + encodeURIComponent(a.id), { method: 'DELETE' });
+        banner('Agent managé supprimé.', false);
+        await loadMistralSection();
+      } catch (e) {
+        if (e.status !== 401) banner(e.message, true);
+      }
+    });
+    btns.appendChild(chat);
+    btns.appendChild(del);
+    head.appendChild(btns);
+    card.appendChild(head);
+    if (a.description) card.appendChild(el('p', 'dim', a.description));
+    box.appendChild(card);
+  }
+}
+
+function fillConnectors() {
+  const sel = byId('ma-connectors');
+  sel.replaceChildren();
+  for (const c of state.connectors) {
+    const opt = document.createElement('option');
+    opt.value = c.id || c.name;
+    opt.textContent = (c.name || c.id) + (c.id && c.name ? ' (' + c.id + ')' : '');
+    sel.appendChild(opt);
+  }
+}
+
+async function chatWithMistralAgent(a) {
+  try {
+    // §12.4 : session kind "mistral" → chat avec l'agent managé, puis sélection dans le chat
+    const data = await api('/api/sessions', {
+      method: 'POST',
+      body: { kind: 'mistral', mistralAgentId: a.id, title: a.name || a.id },
+    });
+    const id = data && data.session && data.session.id;
+    await loadSessions(id || undefined);
+    if (location.hash !== '#/chat') location.hash = '#/chat';
+    else route();
+    banner('Session ouverte avec l’agent managé « ' + (a.name || a.id) + ' ».', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onMistralSubmit(ev) {
+  ev.preventDefault();
+  const body = {
+    name: byId('ma-name').value.trim(),
+    model: byId('ma-model').value,
+  };
+  if (!body.name) { banner('Le nom est requis.', true); return; }
+  if (!body.model) { banner('Choisissez un modèle.', true); return; }
+  const desc = byId('ma-description').value.trim();
+  if (desc) body.description = desc;
+  const instr = byId('ma-instructions').value.trim();
+  if (instr) body.instructions = instr;
+  const connectorIds = Array.from(byId('ma-connectors').selectedOptions).map((o) => o.value);
+  if (connectorIds.length) body.connectorIds = connectorIds;
+  const builtinTools = Array.from(byId('ma-tools').querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value);
+  if (builtinTools.length) body.builtinTools = builtinTools;
+  try {
+    await api('/api/mistral/agents', { method: 'POST', body });
+    ev.target.reset();
+    banner('Agent managé créé.', false);
+    await loadMistralSection();
+  } catch (e) {
+    if (e.status === 503 || e.code === 'no_mistral_key') banner('Clé Mistral absente côté serveur (503 no_mistral_key).', true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- vue réglages : settings + MCP + méta + audit ---------- */
+async function onSettingsSubmit(ev) {
+  ev.preventDefault();
+  const body = {
+    defaultAgent: byId('set-agent').value,
+    defaultApprovalPolicy: byId('set-approval').value,
+  };
+  const model = byId('set-model').value;
+  if (model) body.defaultModel = model;
+  try {
+    await api('/api/settings', { method: 'PUT', body });
+    await refreshSettings();
+    try { state.meta = await api('/api/meta'); } catch (e) { if (e.status === 401) throw e; }
+    updateModelBadge();
+    renderMeta();
+    banner('Réglages enregistrés.', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function loadMcpList() {
+  try {
+    const data = await api('/api/mcp');
+    state.mcp = (data && data.servers) || [];
+    renderMcpList();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+function maskEnv(env) {
+  return Object.keys(env || {}).map((k) => k + '=•••').join(', ');
+}
+function maskHeaders(arr) {
+  return (arr || []).map((l) => {
+    const s = String(l);
+    const i = s.indexOf('=');
+    return i > 0 ? s.slice(0, i + 1) + '•••' : s + '=•••';
+  }).join(', ');
+}
+
+function renderMcpList() {
+  const list = byId('mcp-list');
+  list.replaceChildren();
+  if (!state.mcp.length) {
+    list.appendChild(el('p', 'empty', 'Aucun serveur MCP configuré.'));
+    return;
+  }
+  for (const s of state.mcp) {
+    const card = el('div', 'card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, s.name));
+    head.appendChild(el('span', 'badge', s.transport || 'stdio'));
+    if (s.enabled === false) head.appendChild(el('span', 'badge off', 'désactivé'));
+    const del = el('button', 'danger', 'Supprimer');
+    del.type = 'button';
+    del.addEventListener('click', async () => {
+      if (!confirm('Supprimer le serveur MCP « ' + s.name + ' » ?')) return;
+      try {
+        await api('/api/mcp/' + encodeURIComponent(s.name), { method: 'DELETE' });
+        await loadMcpList();
+        banner('Serveur MCP supprimé.', false);
+      } catch (e) {
+        if (e.status !== 401) banner(e.message, true);
+      }
+    });
+    head.appendChild(del);
+    card.appendChild(head);
+    const lines = [];
+    if (s.url) lines.push('url : ' + s.url);
+    if (s.command) lines.push('commande : ' + s.command + (Array.isArray(s.args) && s.args.length ? ' ' + s.args.join(' ') : ''));
+    if (s.env && Object.keys(s.env).length) lines.push('env : ' + maskEnv(s.env));
+    const hdrs = Array.isArray(s.headers) ? s.headers
+      : (s.headers && typeof s.headers === 'object' ? Object.entries(s.headers).map(([k, v]) => k + '=' + v) : []);
+    if (hdrs.length) lines.push('headers : ' + maskHeaders(hdrs));
+    if (s.apiKeyEnv) lines.push('apiKeyEnv : ' + s.apiKeyEnv);
+    card.appendChild(el('pre', 'kv', lines.join('\n') || '(aucun détail)'));
+    list.appendChild(card);
+  }
+}
+
+function parseKvLines(raw) {
+  const out = {};
+  for (const line of String(raw).split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const i = t.indexOf('=');
+    if (i <= 0) continue;
+    out[t.slice(0, i).trim()] = t.slice(i + 1).trim();
+  }
+  return out;
+}
+function parseLines(raw) {
+  return String(raw).split('\n').map((s) => s.trim()).filter((s) => s && !s.startsWith('#'));
+}
+
+async function onMcpSubmit(ev) {
+  ev.preventDefault();
+  const body = {
+    name: byId('mcp-name').value.trim(),
+    transport: byId('mcp-transport').value,
+  };
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(body.name)) {
+    banner('Nom invalide (1 à 64 caractères : lettres, chiffres, _ , -).', true);
+    return;
+  }
+  if (!['stdio', 'http', 'streamable-http'].includes(body.transport)) {
+    banner('Transport invalide.', true);
+    return;
+  }
+  const url = byId('mcp-url').value.trim();
+  if (url) body.url = url;
+  const command = byId('mcp-command').value.trim();
+  if (command) body.command = command;
+  const argsRaw = byId('mcp-args').value.trim();
+  if (argsRaw) body.args = argsRaw.split(/\s+/).filter(Boolean);
+  const env = parseKvLines(byId('mcp-env').value);
+  if (Object.keys(env).length) body.env = env;
+  const headers = parseLines(byId('mcp-headers').value);
+  if (headers.length) body.header = headers;
+  const apiKeyEnv = byId('mcp-apikeyenv').value.trim();
+  if (apiKeyEnv) body.apiKeyEnv = apiKeyEnv;
+  try {
+    await api('/api/mcp', { method: 'POST', body });
+    ev.target.reset();
+    await loadMcpList();
+    banner('Serveur MCP ajouté.', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+function renderMeta() {
+  const m = state.meta || {};
+  const eff = effSettings();
+  const box = byId('meta-view');
+  box.replaceChildren();
+  const dl = el('dl', 'kv-list');
+  const add = (k, v) => {
+    dl.appendChild(el('dt', null, k));
+    dl.appendChild(el('dd', null, v == null || v === '' ? '—' : String(v)));
+  };
+  add('Version VibeCodeWeb', m.version);
+  add('Version de vibe', m.vibeVersion);
+  add('Dossier home (workdir auto)', m.homeDir);
+  add('Modèle effectif', eff.model);
+  add('Agent effectif', eff.agent || 'aucun');
+  add('Approbation effective', eff.approval);
+  add('Tours max par run', m.maxTurns);
+  add('Timeout d’un run (s)', m.runTimeoutSec);
+  box.appendChild(dl);
+  const pol = el('div', 'badge-row');
+  pol.appendChild(el('span', 'dim', 'Politiques d’approbation : '));
+  for (const p of m.approvalPolicies || []) pol.appendChild(el('span', 'badge', p));
+  box.appendChild(pol);
+  const dirs = el('div', 'badge-row');
+  dirs.appendChild(el('span', 'dim', 'Répertoires autorisés : '));
+  for (const d of m.allowedDirs || []) dirs.appendChild(el('span', 'badge dir', d));
+  box.appendChild(dirs);
+  const models = el('div', 'badge-row');
+  models.appendChild(el('span', 'dim', 'Modèles disponibles : '));
+  for (const md of modelList()) models.appendChild(el('span', 'badge model', md));
+  box.appendChild(models);
+}
+
+function renderAudit(entries) {
+  const box = byId('audit-list');
+  box.replaceChildren();
+  if (!entries.length) {
+    box.appendChild(el('p', 'empty', 'Aucune entrée d’audit.'));
+    return;
+  }
+  const table = el('table', 'audit');
+  const thead = el('thead');
+  const hr = el('tr');
+  for (const h of ['Date', 'IP', 'Action', 'Cible', 'Statut']) hr.appendChild(el('th', null, h));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tb = el('tbody');
+  for (const e of entries) {
+    const tr = el('tr');
+    tr.appendChild(el('td', null, fmtTs(e.ts)));
+    tr.appendChild(el('td', null, e.ip || '—'));
+    tr.appendChild(el('td', null, e.action || '—'));
+    tr.appendChild(el('td', null, e.target || '—'));
+    const s = String(e.status || '');
+    const ko = /error|fail|denied|unauthorized|forbidden|conflict|rate|too_large|^4\d\d|^5\d\d|^ko/i.test(s);
+    const td = el('td');
+    td.appendChild(el('span', 'badge ' + (ko ? 'ko' : 'ok'), s));
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  }
+  table.appendChild(tb);
+  box.appendChild(table);
+}
+
+async function loadSettingsView() {
+  try {
+    state.meta = await api('/api/meta');
+    await refreshSettings();
+    renderMeta();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+  await loadMcpList();
+  try { await loadTools(); } catch { /* 401 → écran de login via api() */ }
+  try {
+    const data = await api('/api/audit?limit=200');
+    renderAudit((data && data.entries) || []);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- outils personnalisés vcw_* (addendum v4 §13.4/§13.5) ----------
+ * Persistés côté serveur dans data/tools.json, exposés à vibe via le pont MCP stdio
+ * « vibecodeweb-tools » (POST /api/tools/install). Backend v4 requis : si la route
+ * /api/tools n'existe pas encore (404), la section affiche une note sobre. */
+async function loadTools() {
+  const box = byId('tool-list');
+  try {
+    const data = await api('/api/tools');
+    state.tools = (data && data.tools) || [];
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.tools = [];
+    if (box) {
+      box.replaceChildren();
+      box.appendChild(el('p', 'empty',
+        'Route /api/tools indisponible pour l’instant (backend v4 requis) — ' + e.message + '.'));
+    }
+    return;
+  }
+  renderToolList();
+}
+
+function headersToLines(h) {
+  if (!h) return [];
+  if (Array.isArray(h)) return h.map(String);
+  if (typeof h === 'object') return Object.entries(h).map(([k, v]) => k + '=' + v);
+  return [String(h)];
+}
+
+function renderToolList() {
+  const box = byId('tool-list');
+  if (!box) return;
+  box.replaceChildren();
+  if (!state.tools.length) {
+    box.appendChild(el('p', 'empty', 'Aucun outil personnalisé — créez-en un ou importez un JSON.'));
+    return;
+  }
+  for (const t of state.tools) {
+    const card = el('div', 'card tool-card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, 'vcw_' + t.name));
+    head.appendChild(el('span', 'badge', t.type || ''));
+    head.appendChild(el('span', 'badge ' + (t.enabled === false ? 'off' : 'ok'), t.enabled === false ? 'désactivé' : 'activé'));
+    const btns = el('div', 'btn-row');
+    const tg = el('button', null, t.enabled === false ? 'Activer' : 'Désactiver');
+    tg.type = 'button';
+    tg.addEventListener('click', () => toggleTool(t));
+    const edit = el('button', null, 'Éditer');
+    edit.type = 'button';
+    edit.addEventListener('click', () => editTool(t));
+    const del = el('button', 'danger', 'Supprimer');
+    del.type = 'button';
+    del.addEventListener('click', () => deleteTool(t));
+    btns.appendChild(tg);
+    btns.appendChild(edit);
+    btns.appendChild(del);
+    head.appendChild(btns);
+    card.appendChild(head);
+    if (t.description) card.appendChild(el('p', 'dim', t.description));
+    const lines = [];
+    if (t.type === 'http' && t.http) {
+      lines.push((t.http.method || 'GET') + ' ' + (t.http.url || ''));
+      const hl = headersToLines(t.http.headers);
+      if (hl.length) lines.push('headers : ' + maskHeaders(hl)); // valeurs masquées (peuvent contenir des clés)
+      if (t.http.body) lines.push('body : ' + truncate(String(t.http.body), 300));
+    }
+    if (t.type === 'command' && t.command) lines.push('commande : ' + truncate(String(t.command), 300));
+    lines.push('params : ' + truncate(safeJson(t.params || {}), 300));
+    if (t.id) lines.push('id : ' + t.id);
+    card.appendChild(el('pre', 'kv', lines.join('\n') || '(aucun détail)'));
+    box.appendChild(card);
+  }
+}
+
+function syncToolTypeBlocks() {
+  const type = byId('tool-type').value;
+  byId('tool-http-block').hidden = type !== 'http';
+  byId('tool-command-block').hidden = type !== 'command';
+  byId('tool-cmd-warning').hidden = type !== 'command'; // avertissement sécurité §13.4
+}
+
+function toolFormReset() {
+  const f = byId('tool-form');
+  f.reset();
+  byId('tool-id').value = '';
+  byId('tool-form-title').textContent = 'Nouvel outil personnalisé';
+  byId('tool-params').value = '{\n  "type": "object",\n  "properties": {}\n}';
+  f.hidden = true;
+  syncToolTypeBlocks();
+}
+
+function onToolNew() {
+  toolFormReset();
+  byId('tool-form').hidden = false;
+  byId('tool-name').focus();
+}
+
+function editTool(t) {
+  byId('tool-id').value = t.id || '';
+  byId('tool-form-title').textContent = 'Éditer vcw_' + t.name;
+  byId('tool-name').value = t.name || '';
+  byId('tool-description').value = t.description || '';
+  byId('tool-type').value = t.type === 'command' ? 'command' : 'http';
+  byId('tool-params').value = safeJson(t.params || { type: 'object', properties: {} });
+  const h = t.http || {};
+  byId('tool-method').value = h.method || 'POST';
+  byId('tool-url').value = h.url || '';
+  byId('tool-headers').value = headersToLines(h.headers).join('\n');
+  byId('tool-body').value = h.body || '';
+  byId('tool-command').value = t.command || '';
+  syncToolTypeBlocks();
+  byId('tool-form').hidden = false;
+  byId('tool-name').focus();
+}
+
+function collectToolBody() {
+  const name = byId('tool-name').value.trim();
+  if (!/^[a-z][a-z0-9_]{1,63}$/.test(name)) {
+    throw new Error('Nom invalide : attendu ^[a-z][a-z0-9_]{1,63}$ (ex. ma_tache). L’outil sera exposé sous vcw_<nom>.');
+  }
+  const type = byId('tool-type').value;
+  if (type !== 'http' && type !== 'command') throw new Error('Type invalide (http | command).');
+  let params;
+  try { params = JSON.parse(byId('tool-params').value || '{}'); }
+  catch { throw new Error('Params : JSON invalide.'); }
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    throw new Error('Params : un objet JSON schema est requis.');
+  }
+  const desc = byId('tool-description').value.trim();
+  if (!desc) throw new Error('Description requise (obligatoire côté serveur, <= 2000 car.).');
+  const body = { name, description: desc, type, params };
+  if (type === 'http') {
+    const method = byId('tool-method').value;
+    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) throw new Error('Méthode HTTP invalide.');
+    const url = byId('tool-url').value.trim();
+    if (!/^https?:\/\/.+/i.test(url)) throw new Error('URL requise, http(s) uniquement.');
+    const headers = parseKvLines(byId('tool-headers').value);
+    body.http = { method, url };
+    if (Object.keys(headers).length) body.http.headers = headers;
+    const b = byId('tool-body').value;
+    if (b.trim()) body.http.body = b;
+  } else {
+    const command = byId('tool-command').value.trim();
+    if (!command) throw new Error('Commande requise pour un outil de type command (template {{param}}).');
+    body.command = command;
+  }
+  return body;
+}
+
+async function onToolSubmit(ev) {
+  ev.preventDefault();
+  let body;
+  try { body = collectToolBody(); } catch (e) { banner(e.message, true); return; }
+  const id = byId('tool-id').value;
+  try {
+    if (id) await api('/api/tools/' + encodeURIComponent(id), { method: 'PUT', body });
+    else await api('/api/tools', { method: 'POST', body });
+    banner(id ? 'Outil vcw_' + body.name + ' mis à jour.' : 'Outil vcw_' + body.name + ' créé.', false);
+    toolFormReset();
+    await loadTools();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function toggleTool(t) {
+  try {
+    await api('/api/tools/' + encodeURIComponent(t.id) + '/toggle', {
+      method: 'POST',
+      body: { enabled: t.enabled === false },
+    });
+    await loadTools();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function deleteTool(t) {
+  if (!confirm('Supprimer l’outil vcw_' + t.name + ' ?')) return;
+  try {
+    await api('/api/tools/' + encodeURIComponent(t.id), { method: 'DELETE' });
+    banner('Outil vcw_' + t.name + ' supprimé.', false);
+    await loadTools();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onToolExport() {
+  // GET /api/tools/export → JSON téléchargeable (Content-Disposition côté serveur)
+  try {
+    const res = await fetch('/api/tools/export', { credentials: 'same-origin' });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) {
+      let msg = 'HTTP ' + res.status;
+      try { const d = await res.json(); msg = d.message || d.error || msg; } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'vibecodeweb-tools.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    banner('Export JSON téléchargé (' + blob.size + ' octets).', false);
+  } catch (e) {
+    if (e.status !== 401) banner('Export : ' + e.message, true);
+  }
+}
+
+async function onToolImportFile(ev) {
+  const input = ev.target;
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  let parsed;
+  try { parsed = JSON.parse(await file.text()); }
+  catch { banner('Fichier JSON invalide.', true); return; }
+  const tools = Array.isArray(parsed) ? parsed
+    : (parsed && typeof parsed === 'object' && Array.isArray(parsed.tools) ? parsed.tools : null);
+  if (!tools) { banner('Format attendu : { "tools": [ … ] } (ou directement un tableau).', true); return; }
+  try {
+    const data = await api('/api/tools/import', { method: 'POST', body: { tools } });
+    const n = data && data.imported != null ? ' — ' + data.imported + ' importé(s)' : '';
+    banner('Import envoyé (' + tools.length + ' outil(s)' + n + ').', false);
+    await loadTools();
+  } catch (e) {
+    if (e.status !== 401) banner('Import : ' + e.message, true);
+  }
+}
+
+async function onToolInstall() {
+  // POST /api/tools/install → enregistre le pont MCP stdio « vibecodeweb-tools » dans vibe
+  const st = byId('tool-install-status');
+  st.textContent = 'installation en cours…';
+  try {
+    const data = await api('/api/tools/install', { method: 'POST', body: {} });
+    st.textContent = data && (data.message || data.status) ? String(data.message || data.status) : safeJson(data);
+    banner('Pont MCP « vibecodeweb-tools » installé dans vibe.', false);
+  } catch (e) {
+    st.textContent = '';
+    if (e.status !== 401) banner('Install : ' + e.message, true);
+  }
+}
+
+/* ---------- wiring ---------- */
+function wireEvents() {
+  window.addEventListener('hashchange', route);
+  byId('login-form').addEventListener('submit', onLogin);
+  byId('logout-btn').addEventListener('click', onLogout);
+  byId('new-session-btn').addEventListener('click', onNewSession);
+  byId('session-search').addEventListener('input', onSessionSearch);
+  byId('session-list').addEventListener('click', onSessionListClick);
+  byId('team-list').addEventListener('click', onTeamListClick);
+  byId('composer').addEventListener('submit', onSend);
+  byId('composer-stop').addEventListener('click', onStop);
+  byId('composer-input').addEventListener('keydown', onComposerKeydown);
+  byId('composer-input').addEventListener('input', autoResize);
+  // délégation : Copier des blocs de code + lignes de pensée (déplier / × dismiss) §13.1/§13.2
+  byId('chat-log').addEventListener('click', onChatLogClick);
+  byId('team-transcript').addEventListener('click', onChatLogClick);
+  byId('team-form').addEventListener('submit', onTeamSubmit);
+  byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderTeamSidebar(); });
+  byId('team-run-btn').addEventListener('click', onTeamRun);
+  byId('team-stop-btn').addEventListener('click', onTeamStop);
+  byId('team-delete-btn').addEventListener('click', () => { if (state.currentTeamId) deleteTeam(state.currentTeamId); });
+  byId('agent-list').addEventListener('click', onAgentListClick);
+  byId('agent-new').addEventListener('click', onAgentNew);
+  byId('agent-save').addEventListener('click', onAgentSave);
+  byId('agent-delete').addEventListener('click', onAgentDelete);
+  byId('mistral-form').addEventListener('submit', onMistralSubmit);
+  byId('settings-form').addEventListener('submit', onSettingsSubmit);
+  byId('mcp-form').addEventListener('submit', onMcpSubmit);
+  // §13.4/§13.5 — outils personnalisés
+  byId('tool-new').addEventListener('click', onToolNew);
+  byId('tool-export').addEventListener('click', onToolExport);
+  byId('tool-import-file').addEventListener('change', onToolImportFile);
+  byId('tool-install').addEventListener('click', onToolInstall);
+  byId('tool-form').addEventListener('submit', onToolSubmit);
+  byId('tool-cancel').addEventListener('click', toolFormReset);
+  byId('tool-type').addEventListener('change', syncToolTypeBlocks);
+}
+
+/* ---------- démarrage ---------- */
+async function boot() {
+  try {
+    state.meta = await api('/api/meta'); // 401 → showLogin() dans api()
+  } catch (e) {
+    showLogin(e.status === 0 ? 'Impossible de joindre le serveur VibeCodeWeb.' : '');
+    return;
+  }
+  showApp();
+  await bootData();
+  route();
+}
+
+wireEvents();
+boot();
