@@ -389,12 +389,13 @@ async function bootData() {
 }
 
 /* ---------- routeur de hachage ---------- */
-const ROUTES = ['#/chat', '#/teams', '#/agents', '#/settings'];
+const ROUTES = ['#/chat', '#/teams', '#/agents', '#/settings', '#/audit'];
 const VIEW_IDS = {
   '#/chat': 'chat-view',
   '#/teams': 'view-teams',
   '#/agents': 'view-agents',
   '#/settings': 'view-settings',
+  '#/audit': 'view-audit',
 };
 function route() {
   let h = location.hash;
@@ -411,8 +412,81 @@ function route() {
     '#/teams': loadTeamsView,
     '#/agents': loadAgentsView,
     '#/settings': loadSettingsView,
+    '#/audit': loadAuditView,
   };
   loaders[h]();
+}
+
+/* ---------- bascule Chat / Bots (sidebar) ----------
+ * Remplace les anciens onglets Projets/Agents/Réglages du bandeau : Chat et Bots sont un
+ * bouton à deux états en tête de la sidebar. Le mode est COLLANT (indépendant du hash) une
+ * fois l'app démarrée : seuls les deux boutons le changent. Ça permet p. ex. d'ouvrir un chat
+ * 1:1 avec un agent depuis la sidebar Bots (navigation vers #/chat pour afficher le fil) SANS
+ * faire replier la sidebar sur son contenu Chat — on reste visuellement dans « Bots ».
+ * Projets reste atteignable depuis l'intérieur de la sidebar Chat (dossiers de projet,
+ * déjà existants) ; Agents et Réglages sont reliés entre eux (lien dans Réglages, bouton
+ * retour dans Agents) plutôt que présents dans le bandeau. */
+function syncSidebarMode(mode) {
+  const sb = byId('sidebar');
+  if (sb) sb.classList.toggle('mode-bots', mode === 'bots');
+  for (const b of $$('.mode-opt')) {
+    const on = b.dataset.mode === mode;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+}
+
+function setSidebarMode(mode) {
+  syncSidebarMode(mode);
+  if (mode === 'bots') {
+    if (location.hash !== '#/teams') location.hash = '#/teams';
+    else loadTeamsView();
+  } else {
+    if (location.hash !== '#/chat') location.hash = '#/chat';
+    else route();
+  }
+}
+
+// Ouvre directement une salle (équipe) depuis la sidebar Bots : même garde anti-course
+// que goToProjectSettings (pendingTeamId consommé par loadTeamsView), pour ne pas se faire
+// écraser par le showProjectListView() de fin de loadTeamsView si le hash n'était pas déjà #/teams.
+let pendingTeamId = null;
+function goToTeamRoom(id) {
+  if (!id) return;
+  pendingTeamId = id;
+  if (location.hash !== '#/teams') location.hash = '#/teams';
+  else loadTeamsView();
+}
+
+function renderBotsSidebar() {
+  const ul = byId('rooms-list');
+  if (!ul) return;
+  ul.replaceChildren();
+  const sorted = [...state.teams].sort((a, b) =>
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+  if (!sorted.length) {
+    ul.appendChild(el('li', 'empty', 'Aucune équipe pour l’instant — créez-en une depuis un projet.'));
+    return;
+  }
+  for (const t of sorted) {
+    const li = el('li');
+    const btn = el('button', 'session-item room-item' + (t.id === state.currentTeamId ? ' active' : ''));
+    btn.type = 'button';
+    btn.dataset.id = t.id;
+    btn.appendChild(el('span', 's-title', t.name || 'Équipe'));
+    const meta = el('span', 's-meta');
+    const status = t.status || 'idle';
+    meta.appendChild(el('span', 'badge st-' + status, TEAM_STATUS_LABEL[status] || status));
+    meta.appendChild(el('span', 's-date', fmtRel(t.updatedAt || t.createdAt)));
+    btn.appendChild(meta);
+    li.appendChild(btn);
+    ul.appendChild(li);
+  }
+}
+
+function onRoomsListClick(ev) {
+  const item = ev.target.closest('button.room-item');
+  if (item) goToTeamRoom(item.dataset.id);
 }
 
 /* ---------- sessions : liste latérale (recherche + date relative + ✕) ---------- */
@@ -484,10 +558,7 @@ function onSessionSearch() {
 }
 
 /* ---------- rail Agents (sidebar) : clic = ouvrir un chat avec cet agent ---------- */
-function renderAgentRail() {
-  const ul = byId('agent-rail');
-  if (!ul) return;
-  ul.replaceChildren();
+function agentRailItems() {
   const items = [];
   // Profils d'abord (home dédiée + personnalité), puis agents vibe restants, puis managés Mistral
   for (const p of state.profiles || []) {
@@ -506,30 +577,44 @@ function renderAgentRail() {
     if ((state.profiles || []).some((p) => p.mistralAgentId === a.id)) continue;
     items.push({ kind: 'mistral', agentId: a.id, label: a.name || a.id });
   }
-  if (!items.length) {
-    ul.appendChild(el('li', 'empty', 'Aucun agent — créez-en un dans la vue Agents.'));
-    return;
-  }
-  for (const it of items) {
-    const li = el('li');
-    const btn = el('button', 'session-item agent-item kind-' + it.kind);
-    btn.type = 'button';
-    btn.title = 'Reprendre le dernier chat avec ' + it.label;
-    if (it.profile) btn.dataset.profile = it.profile;
-    if (it.kind === 'vibe') btn.dataset.agent = it.agent;
-    else btn.dataset.agentId = it.agentId;
-    btn.appendChild(el('span', 'a-dot'));
-    btn.appendChild(el('span', 'a-name', it.label));
-    btn.appendChild(el('span', 'badge ' + it.kind, it.kind === 'mistral' ? 'mistral' : 'vibe'));
-    li.appendChild(btn);
-    const nw = el('button', 'agent-new', '+');
-    nw.type = 'button';
-    nw.title = 'Nouveau chat avec ' + it.label;
-    if (it.profile) nw.dataset.profile = it.profile;
-    if (it.kind === 'vibe') nw.dataset.agent = it.agent;
-    else nw.dataset.agentId = it.agentId;
-    li.appendChild(nw);
-    ul.appendChild(li);
+  return items;
+}
+
+function buildAgentRailLi(it) {
+  const li = el('li');
+  const btn = el('button', 'session-item agent-item kind-' + it.kind);
+  btn.type = 'button';
+  btn.title = 'Reprendre le dernier chat avec ' + it.label;
+  if (it.profile) btn.dataset.profile = it.profile;
+  if (it.kind === 'vibe') btn.dataset.agent = it.agent;
+  else btn.dataset.agentId = it.agentId;
+  btn.appendChild(el('span', 'a-dot'));
+  btn.appendChild(el('span', 'a-name', it.label));
+  btn.appendChild(el('span', 'badge ' + it.kind, it.kind === 'mistral' ? 'mistral' : 'vibe'));
+  li.appendChild(btn);
+  const nw = el('button', 'agent-new', '+');
+  nw.type = 'button';
+  nw.title = 'Nouveau chat avec ' + it.label;
+  if (it.profile) nw.dataset.profile = it.profile;
+  if (it.kind === 'vibe') nw.dataset.agent = it.agent;
+  else nw.dataset.agentId = it.agentId;
+  li.appendChild(nw);
+  return li;
+}
+
+// Rendu dans la liste « Chat » (#agent-rail) ET sa jumelle « Bots » (#agent-rail-bots, chat
+// 1:1 rapide depuis la sidebar Bots) — mêmes items, mêmes classes, deux conteneurs distincts.
+function renderAgentRail() {
+  const items = agentRailItems();
+  for (const id of ['agent-rail', 'agent-rail-bots']) {
+    const ul = byId(id);
+    if (!ul) continue;
+    ul.replaceChildren();
+    if (!items.length) {
+      ul.appendChild(el('li', 'empty', 'Aucun agent — créez-en un dans la vue Agents.'));
+      continue;
+    }
+    for (const it of items) ul.appendChild(buildAgentRailLi(it));
   }
 }
 
@@ -739,24 +824,21 @@ async function deleteSession(id) {
   }
 }
 
-/* badges de la conversation courante (kind, agent, modèle, approbation, workdir)
- * + en scoping projet : badge « 📁 <projet> » (→ réglages du projet) et bouton « × » (quitter) */
+// Barre de scoping projet : visible seulement en projectMode, séparée des badges de session
+// (boutons statiques, câblés une fois dans wireEvents — ne la recrée pas à chaque rendu).
+function renderProjectBar() {
+  const bar = byId('project-bar');
+  if (!bar) return;
+  bar.hidden = !state.projectMode;
+  if (state.projectMode) byId('project-bar-name').textContent = '📁 ' + projectNameOf(state.projectMode);
+}
+
+/* badges de la conversation courante (kind, agent, modèle, approbation, workdir) */
 function renderChatBadges() {
+  renderProjectBar();
   const box = byId('chat-badges');
   if (!box) return;
   box.replaceChildren();
-  if (state.projectMode) {
-    const pb = el('button', 'badge project', '📁 ' + projectNameOf(state.projectMode));
-    pb.type = 'button';
-    pb.title = 'Réglages du projet (contexte, membres, conversations…)';
-    pb.addEventListener('click', () => goToProjectSettings(state.projectMode));
-    box.appendChild(pb);
-    const xb = el('button', 'badge project-exit', '×');
-    xb.type = 'button';
-    xb.title = 'Quitter le projet (retour à toutes les conversations)';
-    xb.addEventListener('click', exitProjectMode);
-    box.appendChild(xb);
-  }
   const s = state.currentSession;
   if (!s) return;
   if (s.kind === 'mistral') {
@@ -1895,6 +1977,7 @@ function memberLabel(m, idx) {
 // les conversations du projet (tag « chat ») et ses équipes (tag « équipe »), triées par
 // updatedAt desc. Par défaut tous les dossiers sont repliés, sauf celui du projectMode courant.
 function renderProjectSidebar() {
+  renderBotsSidebar(); // sidebar Bots : dépend aussi de state.teams, tenue à jour en même temps
   const ul = byId('project-list');
   if (!ul) return;
   ul.replaceChildren();
@@ -2104,10 +2187,12 @@ function renderTeamEntry(te) {
   const key = [te.ts, te.memberIndex, te.label, String(te.text || '').length].join('|');
   if (state.teamKeys.has(key)) return;
   state.teamKeys.add(key);
-  const idx = (te.memberIndex | 0) % 8;
-  const wrap = el('div', 'team-msg m' + idx);
+  // memberIndex === -1 : message humain (POST /api/teams/:id/messages), pas un membre coloré
+  const isYou = te.memberIndex === -1;
+  const idx = isYou ? 0 : (te.memberIndex | 0) % 8;
+  const wrap = el('div', isYou ? 'team-msg you' : 'team-msg m' + idx);
   const head = el('div', 'msg-head');
-  head.appendChild(el('span', 'avatar member-' + idx, String(te.label || '?').slice(0, 1).toUpperCase()));
+  if (!isYou) head.appendChild(el('span', 'avatar member-' + idx, String(te.label || '?').slice(0, 1).toUpperCase()));
   head.appendChild(el('span', 'role', te.label || ('Membre ' + (te.memberIndex + 1))));
   if (te.ts) head.appendChild(el('span', 'msg-time', fmtTime(te.ts)));
   wrap.appendChild(head);
@@ -2181,6 +2266,32 @@ async function onTeamStop() {
   }
 }
 
+// Envoyer un message dans la conversation d'équipe (§14.2) : ajoute une entrée « Vous » au
+// transcript côté serveur et relance l'équipe si elle était à l'arrêt — l'entrée et la suite
+// arrivent par le flux SSE déjà ouvert (openTeamStream), pas de rendu optimiste nécessaire.
+async function onTeamSend(ev) {
+  ev.preventDefault();
+  const id = state.currentTeamId;
+  if (!id) return;
+  const input = byId('team-composer-input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  try {
+    await api('/api/teams/' + encodeURIComponent(id) + '/messages', { method: 'POST', body: { text } });
+  } catch (e) {
+    input.value = text; // échec : on ne perd pas le message tapé
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+function onTeamComposerKeydown(ev) {
+  if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+    ev.preventDefault();
+    byId('team-composer').requestSubmit();
+  }
+}
+
 async function loadTeamsView() {
   try {
     await loadTeams();
@@ -2190,6 +2301,12 @@ async function loadTeamsView() {
     renderProjectCards();
     fillProjectMembers('project-members', []);
     fillProfileSelects(['project-default-profile', 'set-profile'], (state.settings && state.settings.defaultProfile) || '');
+    // Accès direct à une salle depuis la sidebar Bots (priorité sur pendingProjectDetailId)
+    if (pendingTeamId) {
+      const tid = pendingTeamId;
+      pendingTeamId = null;
+      if (state.teams.some((t) => t.id === tid)) { await openTeam(tid); return; }
+    }
     // Demande explicite d'ouvrir les réglages d'un projet (badge 📁 du chat) :
     if (pendingProjectDetailId) {
       const pid = pendingProjectDetailId;
@@ -3110,8 +3227,9 @@ function renderMeta() {
   box.appendChild(models);
 }
 
-function renderAudit(entries) {
-  const box = byId('audit-list');
+function renderAudit(entries, containerId) {
+  const box = byId(containerId || 'audit-list');
+  if (!box) return;
   box.replaceChildren();
   if (!entries.length) {
     box.appendChild(el('p', 'empty', 'Aucune entrée d’audit.'));
@@ -3151,9 +3269,19 @@ async function loadSettingsView() {
   }
   await loadMcpList();
   try { await loadTools(); } catch { /* 401 → écran de login via api() */ }
+  // aperçu seulement : page dédiée #/audit pour la liste complète (sinon « le bordel »)
   try {
-    const data = await api('/api/audit?limit=200');
-    renderAudit((data && data.entries) || []);
+    const data = await api('/api/audit?limit=20');
+    renderAudit((data && data.entries) || [], 'audit-list');
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function loadAuditView() {
+  try {
+    const data = await api('/api/audit?limit=1000');
+    renderAudit((data && data.entries) || [], 'audit-list-full');
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -3417,6 +3545,40 @@ function wireEvents() {
   const projectSidebarList = byId('project-list');
   if (projectSidebarList) projectSidebarList.addEventListener('click', onProjectSidebarClick);
   byId('agent-rail').addEventListener('click', onAgentRailClick);
+  byId('agent-rail-bots').addEventListener('click', onAgentRailClick); // jumelle Bots (chat 1:1 rapide)
+  // bascule Chat / Bots (sidebar) + salles d'équipes + roue Réglages + lien Agents ↔ Réglages
+  byId('mode-chat-btn').addEventListener('click', () => setSidebarMode('chat'));
+  byId('mode-bots-btn').addEventListener('click', () => setSidebarMode('bots'));
+  byId('rooms-list').addEventListener('click', onRoomsListClick);
+  byId('settings-btn').addEventListener('click', () => {
+    if (location.hash !== '#/settings') location.hash = '#/settings';
+    else route();
+  });
+  const gotoAgents = byId('settings-goto-agents');
+  if (gotoAgents) gotoAgents.addEventListener('click', () => {
+    if (location.hash !== '#/agents') location.hash = '#/agents';
+    else route();
+  });
+  const agentsBack = byId('agents-back');
+  if (agentsBack) agentsBack.addEventListener('click', () => {
+    if (location.hash !== '#/settings') location.hash = '#/settings';
+    else route();
+  });
+  const gotoAudit = byId('settings-goto-audit');
+  if (gotoAudit) gotoAudit.addEventListener('click', () => {
+    if (location.hash !== '#/audit') location.hash = '#/audit';
+    else route();
+  });
+  const auditBack = byId('audit-back');
+  if (auditBack) auditBack.addEventListener('click', () => {
+    if (location.hash !== '#/settings') location.hash = '#/settings';
+    else route();
+  });
+  // barre de scoping projet (chat) : lien contexte + quitter le projet
+  const pbCtx = byId('project-bar-context');
+  if (pbCtx) pbCtx.addEventListener('click', () => { if (state.projectMode) goToProjectSettings(state.projectMode); });
+  const pbExit = byId('project-bar-exit');
+  if (pbExit) pbExit.addEventListener('click', exitProjectMode);
   byId('subagent-toggle').addEventListener('click', onSubagentToggle);
   byId('subagent-modal-close').addEventListener('click', closeSubagentModal);
   byId('subagent-modal-backdrop').addEventListener('click', closeSubagentModal);
@@ -3438,6 +3600,8 @@ function wireEvents() {
   byId('team-run-btn').addEventListener('click', onTeamRun);
   byId('team-stop-btn').addEventListener('click', onTeamStop);
   byId('team-delete-btn').addEventListener('click', () => { if (state.currentTeamId) deleteTeam(state.currentTeamId); });
+  byId('team-composer').addEventListener('submit', onTeamSend);
+  byId('team-composer-input').addEventListener('keydown', onTeamComposerKeydown);
   // projets (liste + réglages + conversations)
   const projectForm = byId('project-form');
   if (projectForm) projectForm.addEventListener('submit', onProjectSubmit);
@@ -3500,6 +3664,9 @@ async function boot() {
   showApp();
   await bootData();
   route();
+  // mode sticky (§ bascule Chat/Bots) : un seul alignement initial sur le hash de démarrage
+  // (lien profond / rechargement sur #/teams) — ensuite seuls les boutons le changent.
+  syncSidebarMode(location.hash === '#/teams' ? 'bots' : 'chat');
 }
 
 wireEvents();
