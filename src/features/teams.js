@@ -57,6 +57,7 @@ import { sanitizedChildEnv } from '../core/config.js';
 const RE_TEAM_NAME = /^[\p{L}\p{N}_ .-]{1,80}$/u; // lettres accentuées acceptées (noms en français)
 const MAX_TASK_LEN = 4000;
 const MAX_DELIVERABLE_LEN = 2000;
+const MAX_MESSAGE_LEN = 20000; // §12.5bis — message humain ajouté au transcript (POST /messages)
 const MAX_MEMBERS = 8;
 const MIN_ROUNDS = 1;
 const MAX_ROUNDS = 20;
@@ -533,6 +534,32 @@ export function register(ctx) {
     stopRun(team);
     auditCall(ctx, ip, 'team.stop', team.id, 'requested');
     sendJson(res, 200, { ok: true });
+  }));
+
+  // POST /api/teams/:id/messages → body { text } : ajoute une entrée « Vous » au transcript
+  // (diffusée en SSE comme les autres) puis relance l'équipe si aucun run n'est actif — permet
+  // de piloter/réorienter une conversation d'équipe comme un chat, pas seulement « Lancer/Stop ».
+  // Si un run est déjà actif, l'entrée est simplement lue par les membres à leur prochain tour
+  // (buildPrompt relit team.transcript à chaque appel, pas de redémarrage nécessaire).
+  app.post('/api/teams/:id/messages', wrap(ctx, 'POST', '/api/teams/:id/messages', async (c) => {
+    const { res, params, body, ip } = c;
+    const team = getTeamOrError(params, res);
+    const text = body && body.text;
+    if (typeof text !== 'string' || !text.trim()) {
+      throw new HttpError(400, 'bad_request', 'text requis (chaîne non vide)');
+    }
+    if (text.length > MAX_MESSAGE_LEN) {
+      throw new HttpError(400, 'bad_request', `text trop long (> ${MAX_MESSAGE_LEN} car.)`);
+    }
+    const entry = { ts: new Date().toISOString(), memberIndex: -1, label: 'Vous', text: text.trim() };
+    team.transcript.push(entry);
+    team.updatedAt = new Date().toISOString();
+    store.saveTeam(team);
+    hub.broadcast(team.id, 'team-entry', entry);
+    auditCall(ctx, ip, 'team.message', team.id, `len:${entry.text.length}`);
+    let runId = null;
+    if (!hasActiveRun(team)) runId = startTeamRun(team, ip);
+    sendJson(res, 202, { ok: true, started: Boolean(runId), runId });
   }));
 
   // GET /api/teams/:id/stream → SSE hello/team-entry/status + heartbeat

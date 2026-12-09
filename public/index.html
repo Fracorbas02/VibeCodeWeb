@@ -27,43 +27,65 @@
 <!-- Application -->
 <div id="app" hidden>
   <header id="topbar">
-    <span class="brand"><span class="brand-mark" aria-hidden="true"></span>VibeCodeWeb</span>
-    <nav id="nav">
-      <a data-route="#/chat" href="#/chat">Chat</a>
-      <a data-route="#/teams" href="#/teams">Projets</a>
-      <a data-route="#/agents" href="#/agents">Agents</a>
-      <a data-route="#/settings" href="#/settings">Réglages</a>
-    </nav>
+    <span class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">VibeCodeWeb</span></span>
     <span class="topbar-right">
       <span id="model-badge" class="badge model" title="Modèle actif">—</span>
+      <button type="button" id="settings-btn" class="icon-btn" title="Réglages" aria-label="Réglages">⚙</button>
       <button type="button" id="logout-btn">Déconnexion</button>
     </span>
   </header>
   <div id="banner" class="banner" hidden></div>
 
   <div id="layout">
-    <!-- Barre latérale façon espace de discussion : nouveau chat, agents, conversations, équipes -->
+    <!-- Barre latérale façon espace de discussion : bascule Chat/Bots en tête, puis le
+         contenu correspondant (agents/projets/conversations, ou salles d'équipes) -->
     <aside id="sidebar">
+      <div class="mode-slider" role="tablist" aria-label="Mode">
+        <span class="mode-thumb" aria-hidden="true"></span>
+        <button type="button" class="mode-opt active" id="mode-chat-btn" data-mode="chat" role="tab" aria-selected="true">Chat</button>
+        <button type="button" class="mode-opt" id="mode-bots-btn" data-mode="bots" role="tab" aria-selected="false">Bots</button>
+      </div>
       <button type="button" id="new-session-btn" class="primary">+ Nouveau chat</button>
       <input type="search" id="session-search" placeholder="Rechercher une conversation…" aria-label="Rechercher une conversation">
-      <section class="side-section">
-        <div class="side-head"><span class="side-title">Agents</span></div>
-        <ul id="agent-rail" class="side-list"></ul>
-      </section>
-      <section class="side-section projects">
-        <div class="side-head"><span class="side-title">Projets</span></div>
-        <ul id="project-list" class="side-list"></ul>
-      </section>
-      <section class="side-section grow">
-        <div class="side-head"><span class="side-title">Conversations</span></div>
-        <ul id="session-list" class="side-list"></ul>
-      </section>
+
+      <div class="sidebar-chat">
+        <section class="side-section">
+          <div class="side-head"><span class="side-title">Agents</span></div>
+          <ul id="agent-rail" class="side-list"></ul>
+        </section>
+        <section class="side-section projects">
+          <div class="side-head"><span class="side-title">Projets</span></div>
+          <ul id="project-list" class="side-list"></ul>
+        </section>
+        <section class="side-section grow">
+          <div class="side-head"><span class="side-title">Conversations</span></div>
+          <ul id="session-list" class="side-list"></ul>
+        </section>
+      </div>
+
+      <div class="sidebar-bots">
+        <section class="side-section">
+          <div class="side-head"><span class="side-title">Agents</span></div>
+          <ul id="agent-rail-bots" class="side-list"></ul>
+        </section>
+        <section class="side-section grow">
+          <div class="side-head"><span class="side-title">Salles (équipes)</span></div>
+          <ul id="rooms-list" class="side-list"></ul>
+        </section>
+      </div>
     </aside>
 
     <main id="content">
       <!-- Vue chat -->
       <section id="chat-view">
         <div class="chat-header">
+          <!-- barre de scoping projet : visible seulement en projectMode, bien distincte
+               des badges de session (nom du projet, contexte, quitter) -->
+          <div id="project-bar" class="project-bar" hidden>
+            <span id="project-bar-name" class="project-bar-name"></span>
+            <button type="button" id="project-bar-context" class="project-bar-link">Contexte du projet →</button>
+            <button type="button" id="project-bar-exit" class="project-bar-exit">Quitter le projet</button>
+          </div>
           <div class="chat-head-row">
             <h2 id="session-title">Aucune conversation sélectionnée</h2>
             <div id="chat-badges"></div>
@@ -209,11 +231,18 @@
           </div>
           <div id="team-members-view" class="badge-row"></div>
           <div id="team-transcript" aria-live="polite"></div>
+          <form id="team-composer">
+            <div class="composer-pill">
+              <textarea id="team-composer-input" rows="1" placeholder="Intervenir dans la conversation de l'équipe… (Entrée : envoyer)" aria-label="Message à l'équipe"></textarea>
+              <button type="submit" class="send-btn" title="Envoyer à l'équipe" aria-label="Envoyer">↑</button>
+            </div>
+          </form>
         </div>
       </section>
 
       <!-- Vue agents : locaux (vibe, profils auto-sync) + managés (Mistral) -->
       <section id="view-agents" class="view" hidden>
+        <button type="button" id="agents-back" class="back-link">← Réglages</button>
         <h2>Agents</h2>
 
         <div class="panel">
@@ -304,6 +333,7 @@
       <!-- Vue réglages : réglages globaux + MCP + méta + audit -->
       <section id="view-settings" class="view" hidden>
         <h2>Réglages</h2>
+        <button type="button" id="settings-goto-agents" class="btn-like settings-shortcut">🤖 Gérer les agents →</button>
         <form id="settings-form" class="panel">
           <h3>Choix appliqués automatiquement aux nouvelles sessions</h3>
           <div class="form-grid">
@@ -414,8 +444,19 @@
         <h2>Serveur</h2>
         <div id="meta-view" class="panel"></div>
 
-        <h2>Journal d’audit</h2>
+        <div class="audit-head-row">
+          <h2>Journal d’audit</h2>
+          <button type="button" id="settings-goto-audit" class="btn-like">Voir tous les logs →</button>
+        </div>
+        <p class="dim small">Dernières entrées seulement — page complète via le lien ci-dessus.</p>
         <div id="audit-list"></div>
+      </section>
+
+      <!-- Journal d'audit complet (jusqu'à 1000 entrées), séparé de Réglages -->
+      <section id="view-audit" class="view" hidden>
+        <button type="button" id="audit-back" class="back-link">← Réglages</button>
+        <h2>Journal d’audit</h2>
+        <div id="audit-list-full"></div>
       </section>
     </main>
   </div>

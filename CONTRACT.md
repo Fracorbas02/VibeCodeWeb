@@ -294,3 +294,45 @@ Contexte : vibe 3.x ne charge PLUS les tools Python de `~/.vibe/tools/` (dépré
 - backend-v4 : node --check ; **test du pont MCP à la main** : `node src/mcp-tools-server.js` avec VIBECODEWEB_DATA_DIR=/tmp/... , envoyer sur stdin `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{...}}`, `tools/list`, `tools/call` (tool http vers un mini serveur local, et tool command `echo {{x}}`) → lire stdout NDJSON ; tools CRUD/import/export/toggle via curl ; `install` testé avec HOME jetable (`HOME=/tmp/vcw-home vibe mcp add …` via le endpoint avec env? le endpoint utilise le vibe du process — pour ne pas polluer la vraie config, tester la commande `vibe mcp add` avec HOME=/tmp jetable séparément et vérifier l'install endpoint en mockant ou en acceptant l'ajout sur la vraie config puis `vibe mcp remove`) ; session avec agent → workdir `<homeDir>/agents/<agent>` vérifié ; teams membre workdir idem.
 - frontend-v4 : node --check ; tests node du renderer (cas bug) ; grep croisés ids/classes ; négatifs sécurité (innerHTML hors code échappé, etc.) ; serveur réel : statiques 200 + CSP ; routes /api/tools contre le backend.
 - docs-v4 : cohérence.
+
+## 14. Addendum v5 — refonte UI « le vent », navigation resserrée, chat d'équipe
+
+### 14.1 Navigation (périmètre `public/` uniquement)
+- Le bandeau n'a plus d'onglets : marque + badge modèle + roue ⚙ (→ `#/settings`) + déconnexion.
+- La sidebar porte un bouton à deux états **Chat / Bots** en tête (remplace les anciens onglets
+  Projets/Agents du bandeau) : « Chat » affiche agents/projets/conversations (inchangé) ;
+  « Bots » affiche une liste d'agents (chat 1:1 rapide, même mécanique que la section Agents de
+  Chat) et la liste des équipes (« Salles »). Le mode de la sidebar est **indépendant du hash** une
+  fois l'app démarrée (sticky, changé uniquement par les deux boutons) — un clic sur un agent
+  depuis Bots navigue vers `#/chat` pour afficher le fil, sans faire basculer la sidebar vers Chat.
+- Page Agents : reliée à Réglages (bouton « Gérer les agents → » dans Réglages, bouton « ← Réglages »
+  dans Agents) plutôt que présente dans le bandeau ; route `#/agents` inchangée.
+- Scoping projet (chat) : la bascule « quitter le projet » n'est plus un badge `×` noyé parmi les
+  badges de session — nouvelle barre dédiée au-dessus du titre de conversation (nom du projet,
+  lien « Contexte du projet → », bouton texte « Quitter le projet »).
+- Journal d'audit : Réglages n'affiche plus que les dernières entrées (`?limit=20`) + lien
+  « Voir tous les logs → » vers une page dédiée `#/audit` (jusqu'à 1000 entrées, même backend).
+
+### 14.2 Chat d'équipe (teams) : composer + endpoint `POST /api/teams/:id/messages`
+- Avant : une équipe n'avait que Lancer/Stop sur une tâche fixée à la création — impossible
+  d'envoyer un message une fois la conversation démarrée.
+- Nouveau : `POST /api/teams/:id/messages` `{text}` → ajoute une entrée
+  `{ts, memberIndex:-1, label:'Vous', text}` au transcript (diffusée en SSE `team-entry` comme les
+  autres), **puis démarre un run si aucun n'est actif** (`startTeamRun`) ; si un run est déjà actif,
+  l'entrée est simplement lue par les membres à leur prochain tour (`buildPrompt` relit
+  `team.transcript` à chaque appel, pas de redémarrage nécessaire). Validation : `text` non vide,
+  ≤ 20000 car. Audit `team.message` (jamais le contenu). `#team-view` a maintenant un composer
+  (même pattern Entrée/Maj+Entrée que le chat 1:1) ; le frontend distingue `memberIndex === -1`
+  (auteur = l'utilisateur) des entrées de membres (`memberIndex % 8` → couleur).
+
+### 14.3 Périmètre v5
+- **backend-v5** : `src/features/teams.js` (nouvelle route `/messages` uniquement).
+- **frontend-v5** : `public/*` (navigation, barre de scoping projet, page audit dédiée, composer
+  d'équipe, polices auto-hébergées dans `public/fonts/`).
+
+### 14.4 Vérification exigée v5
+- backend-v5 : node --check ; `POST /api/teams/:id/messages` testé via curl (entrée ajoutée au
+  transcript, SSE `team-entry` reçu, run démarré si idle, pas de doublon de run si déjà actif).
+- frontend-v5 : node --check ; grep croisés ids/classes (`byId`, `$$`) contre `index.html` ; serveur
+  réel : statiques 200 (CSS/JS/polices) ; routes `#/chat #/bots(via sidebar) #/teams #/agents
+  #/settings #/audit` navigables.
