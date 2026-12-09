@@ -20,39 +20,92 @@ const SUBAGENT_POLL_MS = 2000;
 
 /* ================= Subagents (sessions filles du harness unified) =================
  * Les subagents spawnés (task / tools.agents.spawn) ont leur propre session sous
- * ~/.vibe/logs/session/unified/<id>/ avec meta.json (parent_session_id, child_sessions,
- * end_time) et journal/*.jsonl (records {"op":"append_entry","entry":{…}}). */
+ * ~/.vibe/logs/session/unified/<id>/ (souvent « child-<hex> »). Le lien parent est
+ * porté par le FILS : listing-summary.json → entry.metadata.parent_session_id
+ * (ou meta.json → parent_session_id) ; child_sessions du parent peut rester vide.
+ * Statut running : listing-summary.json → entry.session.status.type === 'running',
+ * ou présence du fichier CURRENT. Journal journal/*.jsonl, deux formats :
+ *  - récent : {"type":"projection_delta","payload":{"delta":[{"entry":{id,type,text|content,detail}}]}}
+ *    (entry.type : reasoning | message(role=assistant) | effect(outil) | user)
+ *  - ancien : {"op":"append_entry","entry":{role,type,content}} */
 const VIBE_HOME_DIR = process.env.VIBE_HOME || path.join(os.homedir(), '.vibe');
 const UNIFIED_DIR = path.join(VIBE_HOME_DIR, 'logs', 'session', 'unified');
 
+// Extrait le texte d'un content : string simple, string JSON de parts, array de blocs, {text}
+function textFromContent(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') {
+    try { return textFromContent(JSON.parse(content)); } catch { return content; }
+  }
+  if (Array.isArray(content)) {
+    return content.map((b) => (b && typeof b === 'object' && typeof b.text === 'string') ? b.text : '').filter(Boolean).join('\n');
+  }
+  if (typeof content === 'object' && typeof content.text === 'string') return content.text;
+  return '';
+}
+
+function parseJsonMaybe(v) {
+  if (typeof v !== 'string') return v;
+  try { return JSON.parse(v); } catch { return null; }
+}
+
+// Ancien format de journal : {"op":"append_entry","entry":{role,type,content}}
 function entryFromRecord(rec) {
   const e = rec && rec.entry ? rec.entry : null;
   if (!e || typeof e !== 'object') return null;
-  const content = e.content;
-  const text = typeof content === 'string' ? content
-    : Array.isArray(content) ? content.map((b) => (b && typeof b === 'object' && b.text) || '').filter(Boolean).join('\n')
-    : '';
+  const text = textFromContent(e.content);
   const type = String(e.type || '');
   const role = String(e.role || '');
   if (type === 'reasoning' || type.includes('reason') || type.includes('think')) {
-    return text ? { type: 'reasoning', text } : null;
+    return text ? { id: e.id || null, type: 'reasoning', text } : null;
   }
   if (type.includes('tool')) {
-    return { type: 'tool', name: e.name || e.toolName || type, status: (e.state && e.state.status) || e.status || '' };
+    return { id: e.id || null, type: 'tool', name: e.name || e.toolName || type, status: (e.state && e.state.status) || e.status || '' };
   }
-  if (role === 'user' || type === 'user') return text ? { type: 'user', text } : null;
+  if (role === 'user' || type === 'user') return text ? { id: e.id || null, type: 'user', text } : null;
   if (role === 'assistant' || type === 'message' || type.includes('assistant') || type.includes('text')) {
-    return text ? { type: 'assistant', text } : null;
+    return text ? { id: e.id || null, type: 'assistant', text } : null;
   }
   return null;
 }
 
+// Format récent : {"type":"projection_delta","payload":{"delta":[{"entry":{…}}]}}
+function entriesFromProjection(rec) {
+  const p = rec && rec.payload;
+  if (!p || !Array.isArray(p.delta)) return [];
+  const out = [];
+  for (const d of p.delta) {
+    const e = d && d.entry;
+    if (!e || typeof e !== 'object' || !e.id) continue;
+    const id = String(e.id);
+    const type = String(e.type || '');
+    if (type === 'reasoning' || id.startsWith('reasoning')) {
+      if (e.text) out.push({ id, type: 'reasoning', text: String(e.text) });
+    } else if (type === 'effect' || id.startsWith('effect')) {
+      const detail = parseJsonMaybe(e.detail) || {};
+      const display = detail.display || {};
+      const stDisplay = (detail.state && detail.state.display) || {};
+      const name = display.settledMessage || display.message || display.verb || 'outil';
+      const success = stDisplay.success;
+      out.push({ id, type: 'tool', name: String(name), status: success === true ? 'ok' : success === false ? 'ko' : '' });
+    } else if (type === 'user' || id.startsWith('user')) {
+      const text = textFromContent(e.content != null ? e.content : e.text);
+      if (text) out.push({ id, type: 'user', text });
+    } else if (type === 'message' || e.role === 'assistant' || id.startsWith('assistant')) {
+      const text = textFromContent(e.content != null ? e.content : e.text);
+      if (text) out.push({ id, type: 'assistant', text });
+    }
+  }
+  return out;
+}
+
 // Lit le journal d'une session unified, à partir d'un offset global en lignes.
+// Dédoublonne par id d'entrée dans le lot (un même id peut être réémis, on garde le dernier).
 export function readJournalEntries(subId, max = 50, fromLine = 0) {
   const dir = path.join(UNIFIED_DIR, subId, 'journal');
   let files = [];
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort(); } catch { return { entries: [], nextFrom: fromLine }; }
-  const entries = [];
+  const byKey = new Map(); // clé = entry.id ou position, ordre d'insertion conservé
   let lines = 0;
   outer:
   for (const f of files) {
@@ -63,42 +116,88 @@ export function readJournalEntries(subId, max = 50, fromLine = 0) {
       if (!l.trim()) continue;
       lines++;
       if (lines <= fromLine) continue;
-      try {
-        const rec = JSON.parse(l);
-        const e = entryFromRecord(rec);
-        if (e) entries.push(e);
-      } catch { /* ligne invalide ignorée */ }
-      if (entries.length >= max) break outer;
+      let rec;
+      try { rec = JSON.parse(l); } catch { continue; }
+      const batch = rec && rec.type === 'projection_delta' ? entriesFromProjection(rec)
+        : rec && rec.op === 'append_entry' ? [entryFromRecord(rec)].filter(Boolean)
+        : [];
+      for (const e of batch) byKey.set(e.id || (f + '#' + lines), e);
+      if (byKey.size >= max) break outer;
     }
   }
-  return { entries, nextFrom: lines };
+  return { entries: [...byKey.values()].slice(-max), nextFrom: lines };
+}
+
+// parent_session_id porté par une session fille (listing-summary.json prioritaire)
+function readParentLink(id) {
+  try {
+    const ls = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, id, 'listing-summary.json'), 'utf8'));
+    const md = (ls.entry && ls.entry.metadata) || {};
+    const sess = (ls.entry && ls.entry.session) || {};
+    return md.parent_session_id || sess.parentSessionId || null;
+  } catch { /* pas de listing-summary */ }
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, id, 'meta.json'), 'utf8'));
+    return meta.parent_session_id || null;
+  } catch { return null; }
+}
+
+// Infos d'un subagent : listing-summary.json (session.status, preview, metadata.cwd) + meta.json
+function readSubInfo(id) {
+  const dir = path.join(UNIFIED_DIR, id);
+  let sess = null;
+  let md = null;
+  let meta = null;
+  try {
+    const ls = JSON.parse(fs.readFileSync(path.join(dir, 'listing-summary.json'), 'utf8'));
+    sess = (ls.entry && ls.entry.session) || null;
+    md = (ls.entry && ls.entry.metadata) || null;
+  } catch { /* pas de listing-summary */ }
+  try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { /* pas de meta */ }
+  if (!sess && !meta) return null;
+  let running;
+  if (sess && sess.status && sess.status.type) running = sess.status.type === 'running';
+  else running = fs.existsSync(path.join(dir, 'CURRENT'));
+  if (meta && meta.end_time) running = false;
+  const startMs = (sess && Number(sess.createdAt)) || (meta && Date.parse(meta.start_time)) || null;
+  const endMs = (meta && Date.parse(meta.end_time)) || null;
+  const preview = sess && typeof sess.preview === 'string' ? sess.preview.replace(/\s+/g, ' ').trim().slice(0, 90) : '';
+  return {
+    id,
+    title: (sess && sess.title) || (meta && meta.title) || preview || null,
+    running: Boolean(running),
+    startTime: startMs ? new Date(startMs).toISOString() : (meta && meta.start_time) || null,
+    endTime: endMs ? new Date(endMs).toISOString() : (meta && meta.end_time) || null,
+    workdir: (md && md.cwd) || (meta && meta.environment && meta.environment.working_directory) || null,
+  };
 }
 
 // Liste les sessions filles d'une session ACP (subagents), avec entrées récentes optionnelles.
+// Le lien parent est lu côté fils (parent_session_id), child_sessions du parent en complément.
 export function scanSubagents(parentSessionId, { withEntries = false, maxEntries = 50 } = {}) {
   if (!parentSessionId) return [];
-  let childIds = [];
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(UNIFIED_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch { return []; }
+  const seen = new Set();
+  const subs = [];
+  const push = (id) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const sub = readSubInfo(id);
+    if (sub) subs.push(sub);
+  };
   try {
     const meta = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, parentSessionId, 'meta.json'), 'utf8'));
-    childIds = Array.isArray(meta.child_sessions) ? meta.child_sessions : [];
-  } catch { return []; }
-  const subs = [];
-  for (const id of childIds) {
-    try {
-      const m = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, id, 'meta.json'), 'utf8'));
-      const running = !m.end_time && fs.existsSync(path.join(UNIFIED_DIR, id, 'CURRENT'));
-      const sub = {
-        id,
-        title: m.title || null,
-        running,
-        startTime: m.start_time || null,
-        endTime: m.end_time || null,
-        workdir: (m.environment && m.environment.working_directory) || null,
-      };
-      if (withEntries) sub.entries = readJournalEntries(id, maxEntries).entries;
-      subs.push(sub);
-    } catch { /* meta illisible ignorée */ }
+    for (const id of Array.isArray(meta.child_sessions) ? meta.child_sessions : []) push(id);
+  } catch { /* parent sans meta */ }
+  for (const id of dirs) {
+    if (id === parentSessionId || seen.has(id)) continue;
+    if (readParentLink(id) === parentSessionId) push(id);
   }
+  subs.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+  if (withEntries) for (const sub of subs) sub.entries = readJournalEntries(sub.id, maxEntries).entries;
   return subs;
 }
 

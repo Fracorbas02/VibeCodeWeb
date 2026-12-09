@@ -119,7 +119,7 @@ const state = {
   teamEs: null,
   teamKeys: new Set(),   // dédup des team-entry SSE
   subs: [],              // subagents de la session courante [{id,title,running,…}]
-  subEntries: new Map(), // subId -> [{type,text|name,…}] (pensées/actions, lecture seule)
+  subEntries: new Map(), // subId -> Map<entryId, {type,text|name,…}> (lecture seule, dédup par id)
   subPanelOpen: false,
 };
 let selectToken = 0;
@@ -733,12 +733,22 @@ function openStream(id) {
     let d = null;
     try { d = JSON.parse(ev.data); } catch { return; }
     if (!d || !d.subId || !d.entry) return;
-    const arr = state.subEntries.get(d.subId) || [];
-    arr.push(d.entry);
-    if (arr.length > 300) arr.splice(0, arr.length - 300);
-    state.subEntries.set(d.subId, arr);
+    subEntryPut(d.subId, d.entry);
     if (state.subPanelOpen) renderSubagentPanel();
   });
+}
+
+function subEntryPut(subId, entry) {
+  let m = state.subEntries.get(subId);
+  if (!m) { m = new Map(); state.subEntries.set(subId, m); }
+  m.set(entry.id || ('k' + m.size), entry); // id présent → écrase l'ancienne version
+  if (m.size > 300) m.delete(m.keys().next().value);
+}
+
+function subEntriesOf(sub) {
+  const m = state.subEntries.get(sub.id);
+  if (m && m.size) return [...m.values()];
+  return Array.isArray(sub.entries) ? sub.entries : [];
 }
 
 /* ---------- barre des sous-agents (au-dessus du composer, lecture seule) ---------- */
@@ -776,7 +786,7 @@ function renderSubagentPanel() {
     head.appendChild(el('span', 'sa-id', String(sub.id || '').slice(0, 8)));
     if (sub.workdir) head.appendChild(el('span', 'sa-id', sub.workdir));
     card.appendChild(head);
-    const entries = state.subEntries.get(sub.id) || sub.entries || [];
+    const entries = subEntriesOf(sub);
     if (entries.length) {
       const box = el('div', 'subagent-entries');
       for (const e of entries.slice(-60)) {
@@ -803,7 +813,7 @@ async function loadSubagents() {
     state.subs = (d && d.subs) || [];
     state.subEntries = new Map();
     for (const sub of state.subs) {
-      if (Array.isArray(sub.entries) && sub.entries.length) state.subEntries.set(sub.id, sub.entries);
+      if (Array.isArray(sub.entries)) for (const e of sub.entries) subEntryPut(sub.id, e);
     }
     renderSubagentBar();
     if (state.subPanelOpen) renderSubagentPanel();
