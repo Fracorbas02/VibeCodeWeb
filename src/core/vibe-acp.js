@@ -257,7 +257,15 @@ export function createAcpBridge({ config, store, logger, sse, audit }) {
         if (session.vibeSessionId) {
           resumed = true;
           replaying = true;
-          await request('session/load', { sessionId: session.vibeSessionId, cwd: session.workdir, mcpServers: [] });
+          try {
+            await request('session/load', { sessionId: session.vibeSessionId, cwd: session.workdir, mcpServers: [] });
+          } catch (e) {
+            // session laissée ouverte/parked par un process précédent (session_busy) :
+            // session/resume sait rattacher une session parked
+            replaying = false;
+            logger.warn('session/load a échoué (' + String(e.message || e).slice(0, 120) + ') — tentative session/resume…');
+            await request('session/resume', { sessionId: session.vibeSessionId, cwd: session.workdir });
+          }
           replaying = false;
           acpSessionId = session.vibeSessionId;
         } else {
@@ -287,8 +295,14 @@ export function createAcpBridge({ config, store, logger, sse, audit }) {
           .catch((e) => logger.warn('set_config_option max_turns:', e.message));
 
         const res = await request('session/prompt', { sessionId: acpSessionId, prompt: [{ type: 'text', text }] });
+        // fermeture propre : libère la session dans le catalogue (évite « Session is already open » au run suivant)
+        try { await request('session/close', { sessionId: acpSessionId }); } catch {}
+        try { child.stdin.end(); } catch {}
         finish(runId, stateFromStopReason(res && res.stopReason, run), null, null, null, res);
       } catch (err) {
+        // idem en cas d'erreur : on tente de libérer la session avant de mourir
+        try { if (run.acpSessionId) await request('session/close', { sessionId: run.acpSessionId }); } catch {}
+        try { child.stdin.end(); } catch {}
         finish(runId, run.stopRequested ? 'stopped' : 'error', err, null, null, null);
       }
     })();

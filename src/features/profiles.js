@@ -371,6 +371,14 @@ function createSessionForProfile(ctx, p) {
 
 /* ================= register ================= */
 
+// Valide le modèle contre le catalogue vibe ([[models]] de la config) quand il est connu
+function checkModel(ctx, model) {
+  const models = ctx.config && ctx.config.models;
+  if (model && Array.isArray(models) && models.length && !models.includes(model)) {
+    throw new HttpError(400, 'bad_request', `model inconnu du catalogue vibe (${models.join(', ')})`);
+  }
+}
+
 export function register(ctx) {
   const { app } = ctx;
 
@@ -388,6 +396,7 @@ export function register(ctx) {
   app.post('/api/profiles', wrap(ctx, 'POST', '/api/profiles', async (c) => {
     const { res, body, ip } = c;
     const v = validateProfilePayload(body);
+    if (v.model) checkModel(ctx, v.model);
     if (profileDir(ctx, v.name)) {
       throw new HttpError(409, 'conflict', `profil « ${v.name} » existe déjà`);
     }
@@ -446,6 +455,7 @@ export function register(ctx) {
     const name = c.params.name;
     const current = readProfile(ctx, name); // 404 si absent
     const v = validateProfilePayload({ ...current, ...body, name }, { partial: true });
+    if (v.model) checkModel(ctx, v.model);
     const p = await writeProfile(ctx, {
       name,
       displayName: v.displayName !== undefined ? v.displayName : (current.displayName || name),
