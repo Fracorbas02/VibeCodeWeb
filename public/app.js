@@ -1703,61 +1703,191 @@ async function loadTeamsView() {
   }
 }
 
-/* ---------- vue agents : locaux + managés Mistral ---------- */
-/* §13.3 — note « contexte automatique par agent » sous la section agents locaux :
- * une session lancée avec agent=<nom> a pour workdir <homeDir>/agents/<nom> (créé auto),
- * donc un contexte/historique isolé par profil d'agent. */
+/* ---------- vue agents : formulaire structuré (les agents locaux = des profils) ---------- */
+const AGENT_TOOL_CHOICES = [
+  'bash', 'read_file', 'write_file', 'edit', 'grep', 'glob', 'web_search', 'web_fetch',
+  'skill', 'task', 'run_typescript', 'ask_user_question',
+  'process.start', 'process.output', 'process.list',
+];
+
 function renderAgentContextNote() {
   const p = byId('agent-context-note');
   if (!p) return;
   const home = (state.meta && state.meta.homeDir) || '~/.vibecodeweb';
   p.replaceChildren();
-  p.appendChild(document.createTextNode('Profils TOML : '));
+  p.appendChild(document.createTextNode('Les agents locaux sont des '));
+  p.appendChild(el('strong', null, 'profils'));
+  p.appendChild(document.createTextNode(' : home '));
+  p.appendChild(el('code', null, home + '/profiles/<nom>/'));
+  p.appendChild(document.createTextNode(', TOML généré dans '));
   p.appendChild(el('code', null, '~/.vibe/agents/<nom>.toml'));
-  p.appendChild(document.createTextNode('. Contexte automatique par agent : '));
-  p.appendChild(el('code', null, home + '/agents/<nom>'));
-  p.appendChild(document.createTextNode(' — créé à la première session lancée avec cet agent, l’historique vibe y est isolé par profil (les agents managés Mistral ont leur contexte côté Studio).'));
+  p.appendChild(document.createTextNode('. Modifiez-les ici en champs simples ; pour la personnalité (SOUL.md) et la mémoire, voir la vue Profils.'));
 }
 
 async function loadAgentsView() {
   try {
     await loadAgents();
+    try { await loadProfiles(); } catch (e) { if (e.status !== 401) throw e; }
+    try { await loadSkills(); } catch { /* 401 géré */ }
     fillAllSelects();
+    fillAgentFormSelects();
     renderAgentList();
     renderAgentContextNote();
+    renderAgentTools([]);
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
   await loadMistralSection();
 }
 
+function agentItems() {
+  // profils d'abord, puis agents TOML non couverts par un profil
+  const items = [];
+  for (const p of state.profiles || []) {
+    items.push({ name: p.name, label: p.displayName ? p.displayName + ' (' + p.name + ')' : p.name, profile: true, description: p.description });
+  }
+  for (const a of state.agents) {
+    if ((state.profiles || []).some((p) => p.name === a.name)) continue;
+    items.push({ name: a.name, label: a.displayName ? a.displayName + ' (' + a.name + ')' : a.name, profile: false, description: a.description });
+  }
+  return items;
+}
+
 function renderAgentList() {
   const list = byId('agent-list');
   list.replaceChildren();
-  if (!state.agents.length) {
-    list.appendChild(el('li', 'empty', 'Aucun agent local.'));
+  const items = agentItems();
+  if (!items.length) {
+    list.appendChild(el('li', 'empty', 'Aucun agent — créez-en un.'));
     return;
   }
-  for (const a of state.agents) {
+  for (const it of items) {
     const li = el('li');
-    const btn = el('button', 'session-item agent-item' + (state.currentAgent === a.name ? ' active' : ''));
+    const btn = el('button', 'session-item agent-item' + (state.currentAgent === it.name ? ' active' : ''));
     btn.type = 'button';
-    btn.dataset.name = a.name;
-    btn.textContent = a.displayName ? a.displayName + ' (' + a.name + ')' : a.name;
-    if (a.description) btn.title = a.description;
+    btn.dataset.name = it.name;
+    btn.appendChild(el('span', 'a-name', it.label));
+    btn.appendChild(el('span', 'badge ' + (it.profile ? 'mistral' : 'vibe'), it.profile ? 'profil' : 'toml'));
+    if (it.description) btn.title = it.description;
     li.appendChild(btn);
     list.appendChild(li);
   }
 }
 
+/* mini-parseur TOML light : remplit le formulaire depuis un agent TOML non-profil */
+function parseAgentTomlLight(toml) {
+  const get = (k) => {
+    const m = new RegExp('^' + k + '\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"', 'm').exec(toml);
+    return m ? m[1] : '';
+  };
+  const getList = (k) => {
+    const m = new RegExp('^' + k + '\\s*=\\s*\\[([\\s\\S]*?)\\]', 'm').exec(toml);
+    return m ? (m[1].match(/"([^"]+)"/g) || []).map((s) => s.slice(1, -1)) : [];
+  };
+  return {
+    displayName: get('display_name'),
+    description: get('description'),
+    model: get('active_model'),
+    approvalPolicy: get('approval_policy'),
+    skills: getList('enabled_skills'),
+    tools: getList('enabled_tools'),
+  };
+}
+
+function buildAgentToml(f) {
+  const q = (s) => JSON.stringify(String(s));
+  const lines = [
+    '# Agent vibe — généré depuis l’UI VibeCodeWeb (vue Agents)',
+    'agent_type = "agent"',
+    'display_name = ' + q(f.displayName || f.name),
+    'description = ' + q(f.description || ''),
+  ];
+  if (f.model) lines.push('active_model = ' + q(f.model));
+  if (f.approvalPolicy) lines.push('approval_policy = ' + q(f.approvalPolicy));
+  lines.push('enabled_skills = [' + (f.skills || []).map(q).join(', ') + ']');
+  lines.push('enabled_tools = [' + (f.tools || []).map(q).join(', ') + ']');
+  return lines.join('\n') + '\n';
+}
+
+function fillAgentFormSelects() {
+  fillModelSelect(byId('agent-model'), false);
+  fillApprovalSelect(byId('agent-approval'));
+  const sel = byId('agent-skills');
+  sel.replaceChildren();
+  for (const s of state.skills || []) {
+    const opt = document.createElement('option');
+    opt.value = s.name;
+    opt.textContent = s.name + (s.description ? ' — ' + truncate(s.description, 70) : '');
+    sel.appendChild(opt);
+  }
+}
+
+function renderAgentTools(checked) {
+  const box = byId('agent-tools');
+  if (!box) return;
+  box.replaceChildren();
+  const set = new Set(checked || []);
+  for (const t of AGENT_TOOL_CHOICES) {
+    const lab = el('label', 'check');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.value = t;
+    cb.checked = set.has(t);
+    lab.appendChild(cb);
+    lab.appendChild(document.createTextNode(t));
+    box.appendChild(lab);
+  }
+}
+
+function collectAgentForm() {
+  const name = byId('agent-name').value.trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+    throw new Error('Nom invalide (1 à 64 caractères : lettres, chiffres, _ , -).');
+  }
+  const checked = Array.from(byId('agent-tools').querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value);
+  const extra = byId('agent-tools-extra').value.trim().split(/\s+/).filter(Boolean);
+  return {
+    name,
+    displayName: byId('agent-display').value.trim(),
+    description: byId('agent-description').value.trim(),
+    model: byId('agent-model').value,
+    approvalPolicy: byId('agent-approval').value,
+    skills: Array.from(byId('agent-skills').selectedOptions).map((o) => o.value),
+    tools: [...new Set([...checked, ...extra])],
+  };
+}
+
+function fillAgentForm(f) {
+  byId('agent-name').value = f.name || '';
+  byId('agent-name').disabled = Boolean(f.name && state.currentAgent === f.name);
+  byId('agent-display').value = f.displayName || '';
+  byId('agent-description').value = f.description || '';
+  byId('agent-model').value = f.model || (modelList()[0] || '');
+  byId('agent-approval').value = f.approvalPolicy || ((state.meta && state.meta.defaultApprovalPolicy) || 'smart-approve');
+  for (const opt of Array.from(byId('agent-skills').options)) opt.selected = (f.skills || []).includes(opt.value);
+  renderAgentTools(f.tools || []);
+  const known = new Set(AGENT_TOOL_CHOICES);
+  byId('agent-tools-extra').value = (f.tools || []).filter((t) => !known.has(t)).join(' ');
+  byId('agent-toml-preview').textContent = buildAgentToml({ ...f, name: f.name || byId('agent-name').value.trim() });
+}
+
 async function onAgentListClick(ev) {
   const btn = ev.target.closest('button.agent-item');
   if (!btn) return;
+  const name = btn.dataset.name;
   try {
-    const data = await api('/api/agents/' + encodeURIComponent(btn.dataset.name));
-    state.currentAgent = data.name;
-    byId('agent-name').value = data.name;
-    byId('agent-editor').value = data.toml || '';
+    state.currentAgent = name;
+    const prof = (state.profiles || []).find((p) => p.name === name);
+    if (prof) {
+      const d = await api('/api/profiles/' + encodeURIComponent(name));
+      const p = d.profile;
+      fillAgentForm({ name, displayName: p.displayName, description: p.description, model: p.model, approvalPolicy: p.approvalPolicy, skills: p.skills, tools: p.tools });
+      byId('agent-profile-note').textContent = 'Géré par le profil « ' + name + ' » (home ~/.vibecodeweb/profiles/' + name + '/). Enregistrement → met à jour le profil + le TOML vibe.';
+    } else {
+      const d = await api('/api/agents/' + encodeURIComponent(name));
+      fillAgentForm({ name: d.name, ...parseAgentTomlLight(d.toml || '') });
+      byId('agent-profile-note').textContent = 'Agent TOML simple. Enregistrement → réécrit ~/.vibe/agents/' + name + '.toml. Pour une home + mémoire dédiées, créez un profil (vue Profils).';
+    }
     renderAgentList();
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
@@ -1766,26 +1896,48 @@ async function onAgentListClick(ev) {
 
 function onAgentNew() {
   state.currentAgent = null;
-  byId('agent-name').value = '';
-  byId('agent-editor').value = '# nouvel agent\n\n';
+  byId('agent-name').disabled = false;
+  fillAgentForm({
+    name: '', displayName: '', description: '',
+    model: modelList()[0] || '',
+    approvalPolicy: (state.meta && state.meta.defaultApprovalPolicy) || 'smart-approve',
+    skills: [],
+    tools: ['bash', 'read_file', 'write_file', 'edit', 'grep', 'skill', 'task'],
+  });
+  byId('agent-profile-note').textContent = 'Un nouvel agent est créé comme profil (home dédiée, SOUL.md par défaut avec règle de mémoire, synchro TOML vibe).';
   byId('agent-name').focus();
   renderAgentList();
 }
 
 async function onAgentSave() {
-  const name = byId('agent-name').value.trim();
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
-    banner('Nom invalide (1 à 64 caractères : lettres, chiffres, _ , -).', true);
-    return;
-  }
-  const toml = byId('agent-editor').value;
+  let f;
+  try { f = collectAgentForm(); } catch (e) { banner(e.message, true); return; }
   try {
-    await api('/api/agents/' + encodeURIComponent(name), { method: 'PUT', body: { toml } });
-    state.currentAgent = name;
-    banner('Agent « ' + name + ' » enregistré.', false);
+    const prof = (state.profiles || []).find((p) => p.name === f.name);
+    const isNew = !prof && !state.agents.some((a) => a.name === f.name);
+    if (prof) {
+      await api('/api/profiles/' + encodeURIComponent(f.name), {
+        method: 'PUT',
+        body: { displayName: f.displayName, description: f.description, model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools },
+      });
+      banner('Profil « ' + f.name + ' » mis à jour (TOML vibe resynchronisé).', false);
+    } else if (isNew) {
+      await api('/api/profiles', {
+        method: 'POST',
+        body: { name: f.name, displayName: f.displayName || f.name, description: f.description, kind: 'vibe', model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools },
+      });
+      banner('Agent « ' + f.name + ' » créé comme profil.', false);
+    } else {
+      await api('/api/agents/' + encodeURIComponent(f.name), { method: 'PUT', body: { toml: buildAgentToml(f) } });
+      banner('Agent « ' + f.name + ' » enregistré (TOML).', false);
+    }
+    state.currentAgent = f.name;
     await loadAgents();
+    await loadProfiles();
     fillAllSelects();
+    fillAgentFormSelects();
     renderAgentList();
+    renderAgentRail();
     fillTeamMembers();
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
@@ -1800,13 +1952,20 @@ async function onAgentDelete() {
   }
   if (!confirm('Supprimer l’agent « ' + name + ' » ?')) return;
   try {
-    await api('/api/agents/' + encodeURIComponent(name), { method: 'DELETE' });
+    const prof = (state.profiles || []).find((p) => p.name === name);
+    if (prof) {
+      const rm = confirm('Supprimer aussi le TOML/prompt vibe générés (~/.vibe/agents/' + name + '.toml, ~/.vibe/prompts/' + name + '.md) ?');
+      await api('/api/profiles/' + encodeURIComponent(name), { method: 'DELETE', body: { removeVibeAgent: rm } });
+    } else {
+      await api('/api/agents/' + encodeURIComponent(name), { method: 'DELETE' });
+    }
     state.currentAgent = null;
-    byId('agent-name').value = '';
-    byId('agent-editor').value = '';
+    fillAgentForm({ name: '', skills: [], tools: [] });
     await loadAgents();
+    await loadProfiles();
     fillAllSelects();
     renderAgentList();
+    renderAgentRail();
     fillTeamMembers();
     banner('Agent supprimé.', false);
   } catch (e) {

@@ -184,17 +184,36 @@
 
         <div class="panel">
           <h3>Agents locaux (vibe)</h3>
-          <p class="dim" id="agent-context-note">Fichiers TOML de <code>~/.vibe/agents/</code> — contexte auto <code>~/.vibecodeweb/agents/&lt;nom&gt;</code>.</p>
+          <p class="dim" id="agent-context-note"></p>
           <div class="agents-layout">
             <div class="agents-side">
               <button type="button" id="agent-new" class="primary">+ Nouvel agent</button>
               <ul id="agent-list" class="side-list"></ul>
             </div>
             <div class="agent-panel">
-              <label for="agent-name">Nom de l’agent (fichier ~/.vibe/agents/&lt;nom&gt;.toml)</label>
-              <input type="text" id="agent-name" maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="mon-agent">
-              <label for="agent-editor">Définition TOML</label>
-              <textarea id="agent-editor" rows="18" spellcheck="false" placeholder="# définition de l’agent"></textarea>
+              <div class="form-grid">
+                <label for="agent-name">Nom (id)</label>
+                <input type="text" id="agent-name" maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="neo">
+                <label for="agent-display">Nom affiché</label>
+                <input type="text" id="agent-display" maxlength="120" placeholder="Cyber">
+                <label for="agent-description">Description</label>
+                <input type="text" id="agent-description" maxlength="500" placeholder="Expert cybersécurité…">
+                <label for="agent-model">Modèle</label>
+                <select id="agent-model"></select>
+                <label for="agent-approval">Approbation</label>
+                <select id="agent-approval"></select>
+                <label for="agent-skills">Skills (~/.vibe/skills)</label>
+                <select id="agent-skills" multiple size="5"></select>
+                <label>Outils activés</label>
+                <div id="agent-tools" class="check-row tools-grid"></div>
+                <label for="agent-tools-extra">Autres outils (séparés par des espaces)</label>
+                <input type="text" id="agent-tools-extra" maxlength="1000" placeholder="run_typescript, …">
+              </div>
+              <p class="dim small" id="agent-profile-note"></p>
+              <details class="toml-preview">
+                <summary>TOML généré (lecture seule)</summary>
+                <pre id="agent-toml-preview" class="kv"></pre>
+              </details>
               <div class="btn-row">
                 <button type="button" id="agent-save" class="primary">Enregistrer</button>
                 <button type="button" id="agent-delete" class="danger">Supprimer</button>
