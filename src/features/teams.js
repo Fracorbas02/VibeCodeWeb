@@ -13,6 +13,9 @@
  *                                   team-entry {ts,memberIndex,label,text,mentions?:string[]},
  *                                   team-member-start {runId,memberIndex,label} (juste avant l'appel),
  *                                   team-member-end   {runId,memberIndex,label,ok} (juste après, même en cas d'erreur),
+ *                                   team-member-entry {runId,memberIndex,label,entry} (addendum v7 §16.3 :
+ *                                     chaque entrée NDJSON parsée du membre, diffusée en live pour la
+ *                                     « réflexion en continu » côté frontend),
  *                                   status {runId,state:"running"|"done"|"stopped"|"error"} + heartbeat 25 s
  *
  * Team = { id, name, task, members:[{kind:'vibe',agent,model?,approvalPolicy?,vibeSessionId?}
@@ -34,6 +37,8 @@
  *             @neo (neo), … Pour adresser la parole à un membre, écris @handle dans ta réponse…\n\n
  *             Tu es <label>, membre de l'équipe. Contribue à la tâche. Si la tâche est terminée,
  *             termine ta réponse par [TERMINÉ]."
+ *   + addendum v7 §16.3 : le contenu de <repo>/skills/vcw-team-collab/SKILL.md (lu à chaque run,
+ *   tronqué à 10 000 car.) est injecté dans buildPrompt (section « Collaboration d'équipe »).
  *   - membre vibe    → spawn `vibe --workdir <homeDir>/agents/<a> --agent <a> [-p prompt]
  *                       [--resume sid] --output streaming --max-turns 5
  *                       --approval-policy <p> [--model m]`
@@ -54,6 +59,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   HttpError,
   RE_ID,
@@ -283,10 +289,39 @@ function formatTranscript(team) {
   return team.transcript.map((e) => `${e.label}: ${e.text}`).join('\n');
 }
 
+/* ---------- Skill embarquée vcw-team-collab (addendum v7 §16.3) ----------
+ * <repo>/skills/vcw-team-collab/SKILL.md (chemin relatif à ce module : src/features/ → racine).
+ * Lu à CHAQUE appel de buildPrompt (pas de cache) : le fichier peut être édité à chaud.
+ * Jamais loggué (seule sa présence/longueur importe). */
+const SKILL_COLLAB_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'vcw-team-collab', 'SKILL.md'
+);
+const MAX_SKILL_COLLAB_LEN = 10_000;
+
+function readTeamCollabSkill() {
+  try {
+    let raw = fs.readFileSync(SKILL_COLLAB_PATH, 'utf8').slice(0, MAX_SKILL_COLLAB_LEN);
+    // ignorer le frontmatter YAML (--- ... ---) pour n'injecter que le corps du skill
+    if (raw.startsWith('---')) {
+      const end = raw.indexOf('\n---', 3);
+      if (end >= 0) raw = raw.slice(end + 4);
+    }
+    return raw;
+  } catch {
+    return ''; // skill absente : prompt inchangé
+  }
+}
+
 export function buildPrompt(team, label) {
   // contexte du projet (AGENTS.md du dossier projet) injecté en tête de prompt
   const ctxBlock = typeof team.projectContext === 'string' && team.projectContext.trim()
     ? `Contexte du projet « ${team.projectName || 'projet'} » (AGENTS.md) :\n${team.projectContext}\n\n`
+    : '';
+  // addendum v7 §16.3 : skill embarquée de collaboration d'équipe (toujours injectée,
+  // même sans skill cochée côté profil)
+  const skillRaw = readTeamCollabSkill().trim();
+  const skillBlock = skillRaw
+    ? `\n## Collaboration d'équipe (skill vcw-team-collab)\n\n${skillRaw}\n`
     : '';
   // addendum v6 §15.2 : liste des handles des membres pour le mécanisme de mentions @handle
   const membersLine = (team.members || [])
@@ -294,6 +329,7 @@ export function buildPrompt(team, label) {
     .join(', ');
   return (
     ctxBlock +
+    skillBlock +
     `Objectif du projet : ${team.task}\n` +
     (team.deliverable ? `Livrable attendu : ${team.deliverable}\n` : '') +
     `\nTranscript :\n${formatTranscript(team)}\n\n` +
@@ -383,6 +419,16 @@ export function register(ctx) {
           entry = JSON.parse(line);
         } catch {
           return;
+        }
+        // addendum v7 §16.3 — réflexion en continu : chaque entrée NDJSON parsée du membre
+        // est diffusée en live (en PLUS du lastAssistant conservé ci-dessous)
+        if (entry && typeof entry === 'object') {
+          hub.broadcast(team.id, 'team-member-entry', {
+            runId,
+            memberIndex,
+            label: memberLabel(member),
+            entry,
+          });
         }
         if (entry && entry.sessionId) lastSessionId = String(entry.sessionId);
         if (entry && entry.type === 'message' && entry.role === 'assistant') {
@@ -660,7 +706,7 @@ export function register(ctx) {
     sendJson(res, 202, { ok: true, started: Boolean(runId), runId });
   }));
 
-  // GET /api/teams/:id/stream → SSE hello/team-entry/team-member-start/team-member-end/status + heartbeat
+  // GET /api/teams/:id/stream → SSE hello/team-entry/team-member-start/team-member-end/team-member-entry/status + heartbeat
   app.get('/api/teams/:id/stream', wrap(ctx, 'GET', '/api/teams/:id/stream', async (c) => {
     const { res, params } = c;
     const team = getTeamOrError(params, res);

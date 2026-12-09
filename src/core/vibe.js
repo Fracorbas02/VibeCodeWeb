@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
-import { createAcpBridge } from './vibe-acp.js';
+import { createAcpBridge, applySkillsPrefix } from './vibe-acp.js'; // §16.1.3 — skills préchargées (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
@@ -57,9 +57,12 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   // §6 — 1er message : vibe --workdir W -p TEXT --output streaming --max-turns N --approval-policy P
   //        [--model M] [--agent A] --output-dir DATADIR/runs/RUNID ; messages suivants : + --resume SID
   function buildArgs(session, text, runId) {
+    // §16.1.3 — premier run d'une session (!vibeSessionId) : préfixe le prompt des skills
+    // préchargées (contenu jamais loggué : elideArgs ne loggue que la longueur du -p)
+    const prompt = applySkillsPrefix(session, config, text, !session.vibeSessionId, logger);
     const args = [
       '--workdir', session.workdir,
-      '-p', text,
+      '-p', prompt,
       '--output', 'streaming',
       '--max-turns', String(config.maxTurns),
       '--approval-policy', session.approvalPolicy || config.defaultApproval,

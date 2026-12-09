@@ -19,9 +19,11 @@
  *
  * Routes (kit mcp.js : auth + CSRF + audit) :
  *   GET    /api/projects                              → { projects:[…index] }
- *   POST   /api/projects                              → 201 { project } (dossier + fichiers créés)
+ *   POST   /api/projects                              → 201 { project, team } (dossier + fichiers créés
+ *                                                       + équipe AUTO « <projet> — équipe », addendum v7 §16.3)
  *   GET    /api/projects/:id                          → { project } détail complet (AGENTS.md/TODO/DONE)
- *   PUT    /api/projects/:id                          → 200 { project } (champs + fichiers contexte édités)
+ *   PUT    /api/projects/:id                          → 200 { project } (champs + fichiers contexte édités ;
+ *                                                       l'équipe auto est synchronisée si elle existe)
  *   DELETE /api/projects/:id                          → { ok:true } (dossier supprimé, teams liées supprimées)
  *   POST   /api/projects/:id/conversations            → 201 { session, firstMessage? } (default/agent)
  *                                                  ou 201 { team, firstMessage? }     (team)
@@ -290,6 +292,62 @@ function createTeamForConversation(ctx, project, conv) {
   return team;
 }
 
+/* ---------- équipe AUTO du projet (addendum v7 §16.3) ----------
+ * À la création du projet, une team « auto » est créée en interne : c'est le « chat du projet ».
+ * Création INTERNE : on ne passe PAS par validateTeamPayload (teams.js) → 0 membre autorisé.
+ * team.auto = true + team.projectId = id du projet → le frontend la reconnaît (teamAutoOf). */
+
+function autoTeamOf(store, projectId) {
+  return store.listTeams().find((t) => t && t.projectId === projectId && t.auto) || null;
+}
+
+function createAutoTeam(ctx, index, dir) {
+  const now = new Date().toISOString();
+  return {
+    id: randomUUID(),
+    name: (index.name + ' — équipe').slice(0, 80),
+    task: index.objective || ('Discussion du projet « ' + index.name + ' »'),
+    deliverable: index.deliverable || undefined,
+    members: (index.members || []).map((agent) => ({ kind: 'vibe', agent })),
+    maxRounds: 20,
+    auto: true,
+    projectId: index.id,
+    projectName: index.name,
+    projectContext: readSafe(path.join(dir, 'AGENTS.md')), // contenu du AGENTS.md créé
+    status: 'idle',
+    transcript: [],
+    pendingMentions: [],
+    activeRunId: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+// PUT /api/projects/:id — synchronise l'équipe auto (members, projectContext relu au disque,
+// deliverable, task si objective fourni, name si le projet est renommé).
+function syncAutoTeam(ctx, index, dir, v, next) {
+  const team = autoTeamOf(ctx.store, index.id);
+  if (!team) return null;
+  if (v.members !== undefined) {
+    team.members = (next.members || []).map((agent) => ({ kind: 'vibe', agent }));
+  }
+  team.projectContext = readSafe(path.join(dir, 'AGENTS.md')); // relu depuis le disque (AGENTS.md peut avoir changé)
+  if (v.deliverable !== undefined) {
+    if (next.deliverable) team.deliverable = next.deliverable;
+    else delete team.deliverable;
+  }
+  if (v.objective !== undefined) {
+    team.task = next.objective || ('Discussion du projet « ' + next.name + ' »');
+  }
+  if (v.name !== undefined) {
+    team.name = (next.name + ' — équipe').slice(0, 80);
+    team.projectName = next.name;
+  }
+  team.updatedAt = new Date().toISOString();
+  ctx.store.saveTeam(team);
+  return team;
+}
+
 /* ================= fichiers du dossier projet (onglet « fichiers » de la page projet) ================= */
 
 const RE_FILE_SEGMENT = /^[A-Za-z0-9_.-]{1,80}$/;
@@ -400,7 +458,7 @@ export function register(ctx) {
     sendJson(c.res, 200, { projects });
   }));
 
-  // POST /api/projects → 201 { project }
+  // POST /api/projects → 201 { project, team } (équipe auto créée en interne, §16.3)
   app.post('/api/projects', wrap(ctx, 'POST', '/api/projects', async (c) => {
     const { res, body, ip } = c;
     const v = validateProjectPayload(ctx, body);
@@ -419,10 +477,14 @@ export function register(ctx) {
       createdAt: now,
       updatedAt: now,
     };
-    await createProjectDir(ctx, index);
+    const dir = await createProjectDir(ctx, index);
     store.saveProject(index);
+    // addendum v7 §16.3 : team auto « chat du projet » (création interne, 0 membre autorisé)
+    const team = createAutoTeam(ctx, index, dir);
+    store.saveTeam(team);
     auditCall(ctx, ip, 'project.create', index.id, `members:${index.members.length}`);
-    sendJson(res, 201, { project: readProjectFull(ctx, index) });
+    auditCall(ctx, ip, 'team.auto.create', `${index.id}->${team.id}`, `members:${team.members.length}`);
+    sendJson(res, 201, { project: readProjectFull(ctx, index), team });
   }));
 
   // GET /api/projects/:id — détail complet (contexte + prompts)
@@ -456,6 +518,9 @@ export function register(ctx) {
     if (v.todo !== undefined) await writeAtomic(path.join(dir, 'TODO.md'), v.todo);
     if (v.done !== undefined) await writeAtomic(path.join(dir, 'DONE.md'), v.done);
     store.saveProject(next);
+    // addendum v7 §16.3 : synchroniser l'équipe auto du projet si elle existe
+    const autoTeam = syncAutoTeam(ctx, index, dir, v, next);
+    if (autoTeam) auditCall(ctx, ip, 'team.auto.sync', `${index.id}->${autoTeam.id}`, Object.keys(v).join(','));
     auditCall(ctx, ip, 'project.update', index.id, Object.keys(v).join(','));
     sendJson(res, 200, { project: readProjectFull(ctx, next) });
   }));

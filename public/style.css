@@ -454,6 +454,8 @@ button.danger:hover { background: rgba(255, 107, 94, 0.16); }
 #project-add-btn { flex: 0 0 auto; }
 /* en mode Bots, plus de création de projet depuis la sidebar */
 #sidebar.mode-bots #project-add-btn { display: none; }
+/* en mode Bots, le « + » Agents de la sidebar Chat est masqué (il n'existe que dans .sidebar-chat) */
+#sidebar.mode-bots #agent-add-btn { display: none; }
 
 /* ---------- zone principale ---------- */
 #content { flex: 1; min-width: 0; position: relative; }
@@ -909,6 +911,94 @@ button.subagent-head {
   overflow-y: auto;
 }
 
+/* ---------- modale « Nouvel agent » (même pattern que #project-modal) ---------- */
+#agent-modal { position: fixed; inset: 0; z-index: 61; display: flex; align-items: center; justify-content: center; }
+#agent-modal[hidden] { display: none; }
+#agent-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
+#agent-modal-card {
+  position: relative;
+  width: min(480px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 24px 64px rgba(2, 4, 10, 0.55);
+  overflow: hidden;
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
+}
+#agent-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+#agent-modal-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
+#agent-modal-close {
+  flex: 0 0 auto;
+  width: 28px; height: 28px;
+  background: none; border: 1px solid var(--border); border-radius: 50%;
+  color: var(--fg-dim); cursor: pointer; font-size: 14px; line-height: 1;
+}
+#agent-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
+#agent-modal-form { padding: 12px 14px 14px; overflow-y: auto; }
+
+/* ---------- pièces jointes du composer (§16.2.3) ---------- */
+/* #composer passe en colonne (règle posée ici, avant la section composer) pour empiler les
+   chips au-dessus de la pilule ; la section composer ci-dessous garde display:flex */
+#composer { flex-direction: column; align-items: center; gap: 8px; }
+#composer-attachments {
+  width: min(var(--chat-w), 100%);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#composer-attachments[hidden] { display: none; }
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  font-size: 12px;
+  color: var(--fg);
+}
+.attachment-chip .attachment-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachment-chip .attachment-remove {
+  flex: 0 0 auto;
+  border: none;
+  background: none;
+  color: var(--fg-dim);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 50%;
+}
+.attachment-chip .attachment-remove:hover { color: var(--ko); background: rgba(255, 107, 94, 0.1); }
+.attach-btn {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  border-radius: 50%;
+  cursor: pointer;
+  font-size: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.attach-btn:hover { color: var(--fg); background: var(--bg-inset); }
+
 /* ---------- composer : barre fine à coin coupé, centrée sous la colonne de chat ---------- */
 #composer {
   flex: 0 0 auto;
@@ -1166,6 +1256,21 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
 #team-typing { font-size: 12.5px; margin: 0 0 8px 2px; animation: blink 1.2s infinite; }
 /* le titre de la salle ne déborde plus sur les boutons (membres sur leur propre rangée) */
 .team-head-info h2 { overflow-wrap: anywhere; }
+
+/* ---------- réflexion en continu des membres (team-member-entry, addendum v7 §16.3) ---------- */
+/* Les entrées live d'un membre (lignes de pensée + messages partiels) sont rendues dans sa
+ * « note » colorée .team-msg du transcript : on réutilise .thought, adapté au filet membre. */
+.team-msg.team-live { margin-bottom: 10px; }
+.team-msg .thought {
+  margin: 0;
+  width: 100%;
+  max-width: 100%;
+  border-left-color: hsl(var(--member-hues) 50% 45% / 0.6);
+  background: rgba(255, 255, 255, 0.02);
+}
+.team-msg .thought:hover, .team-msg .thought.open { background: var(--bg-panel); }
+.team-msg .thought-body { width: min(680px, 100%); }
+.team-msg.team-live .msg-body { font-size: 13.5px; color: var(--fg-dim); }
 
 /* ---------- vue agents ---------- */
 .agents-layout { display: grid; grid-template-columns: 280px 1fr; gap: 16px; align-items: start; }

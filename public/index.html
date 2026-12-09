@@ -50,7 +50,7 @@
 
       <div class="sidebar-chat">
         <section class="side-section">
-          <div class="side-head"><span class="side-title">Agents</span></div>
+          <div class="side-head"><span class="side-title">Agents</span><button type="button" id="agent-add-btn" class="side-add" title="Nouvel agent">+</button></div>
           <ul id="agent-rail" class="side-list"></ul>
         </section>
         <section class="side-section projects">
@@ -138,7 +138,10 @@
           </div>
         </div>
         <form id="composer">
+          <div id="composer-attachments" class="attachments" hidden></div>
           <div class="composer-pill">
+            <button type="button" id="composer-attach" class="attach-btn" title="Joindre un fichier texte (≤ 400 Ko)" aria-label="Joindre un fichier">📎</button>
+            <input type="file" id="composer-file" multiple hidden accept="text/*,.md,.txt,.json,.js,.ts,.py,.css,.html,.csv,.log,.yml,.yaml,.toml">
             <textarea id="composer-input" rows="1" placeholder="Écrivez votre message… (Entrée : envoyer · Maj+Entrée : saut de ligne)" aria-label="Message"></textarea>
             <div class="composer-btns">
               <button type="submit" id="composer-send" class="send-btn" title="Envoyer (Entrée)" aria-label="Envoyer">↑</button>
@@ -495,6 +498,33 @@
           <select id="project-default-profile"></select>
         </div>
         <div class="btn-row"><button type="submit" id="project-create" class="primary">Créer le projet</button></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- modale « Nouvel agent » : même pattern que #project-modal, placée APRÈS #layout (dans #app,
+       sœur des vues, visible quel que soit le hash). Ouverte depuis le « + » (#agent-add-btn) de
+       la section Agents de la sidebar Chat — masquée en mode Bots (#sidebar.mode-bots). -->
+  <div id="agent-modal" hidden>
+    <div id="agent-modal-backdrop"></div>
+    <div id="agent-modal-card" role="dialog" aria-modal="true" aria-label="Nouvel agent">
+      <div id="agent-modal-head">
+        <div id="agent-modal-title">Nouvel agent</div>
+        <button type="button" id="agent-modal-close" title="Fermer (Échap)">×</button>
+      </div>
+      <form id="agent-modal-form">
+        <div class="form-grid">
+          <label for="agent-new-name">Nom (id)</label>
+          <input type="text" id="agent-new-name" required maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="neo">
+          <label for="agent-new-display">Nom affiché</label>
+          <input type="text" id="agent-new-display" maxlength="120" placeholder="Cyber">
+          <label for="agent-new-description">Description</label>
+          <input type="text" id="agent-new-description" maxlength="500" placeholder="Expert cybersécurité…">
+        </div>
+        <div class="btn-row">
+          <button type="submit" class="primary">Créer</button>
+          <button type="button" id="agent-modal-cancel">Annuler</button>
+        </div>
       </form>
     </div>
   </div>

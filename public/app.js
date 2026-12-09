@@ -700,6 +700,9 @@ async function onNewSession() {
 async function enterProjectChat(id) {
   state.projectMode = id;
   state.folded.delete(id); // déplier le dossier du projet courant
+  // fix §16.3 : pas de session hors projet conservée — loadChatView() prendra la plus
+  // récente DU projet (pool projet)
+  state.currentSessionId = null;
   renderProjectSidebar();
   updateNewSessionBtn();
   renderSessionList();
@@ -777,6 +780,50 @@ function openProjectModal() {
 function closeProjectModal() {
   const modal = byId('project-modal');
   if (modal) modal.hidden = true;
+}
+
+/* ---------- modale « Nouvel agent » (bouton « + » #agent-add-btn de la section Agents de la
+ * sidebar Chat — PAS dans .sidebar-bots) : POST /api/profiles {name, displayName, description}
+ * (§16.2.4). La modale #agent-modal est placée après #layout (pattern #project-modal). */
+function openAgentModal() {
+  const modal = byId('agent-modal');
+  if (!modal) return;
+  const form = byId('agent-modal-form');
+  if (form) form.reset();
+  modal.hidden = false;
+  const name = byId('agent-new-name');
+  if (name) name.focus();
+}
+
+function closeAgentModal() {
+  const modal = byId('agent-modal');
+  if (modal) modal.hidden = true;
+}
+
+async function onAgentModalSubmit(ev) {
+  ev.preventDefault();
+  const name = byId('agent-new-name').value.trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+    banner('Nom invalide : ^[A-Za-z0-9_-]{1,64}$ requis.', true);
+    return;
+  }
+  const body = {
+    name,
+    displayName: byId('agent-new-display').value.trim() || name,
+    description: byId('agent-new-description').value.trim(),
+  };
+  try {
+    await api('/api/profiles', { method: 'POST', body });
+    closeAgentModal();
+    await loadAgents();
+    try { await loadProfiles(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+    if (location.hash !== '#/agents') location.hash = '#/agents';
+    else route();
+    banner('Agent « ' + name + ' » créé.', false);
+  } catch (e) {
+    if (e.status === 409) banner('Un profil ou agent « ' + name + ' » existe déjà.', true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
 }
 
 function onConvTypeChange() {
@@ -932,7 +979,16 @@ async function refreshSessionQuiet() {
     renderChatBadges();
     for (const entry of s.entries || []) renderEntry(entry);
     setBusy(!!s.activeRunId);
-  } catch { /* 401 → écran de login via api() */ }
+  } catch (e) {
+    // status 0 = fetch levé (serveur injoignable) : resync impossible, le run en cours a pu
+    // être interrompu → on libère le composer + bannière (§16.2.2). Si le serveur répond
+    // encore, c'est le chemin succès ci-dessus qui gère setBusy (jamais false si activeRunId).
+    if (e && e.status === 0 && t === selectToken && state.currentSessionId === id) {
+      setBusy(false);
+      banner('Serveur inaccessible — le run en cours a pu être interrompu.', true);
+    }
+    /* sinon : 401 → écran de login via api(), autre erreur silencieuse ici */
+  }
 }
 
 /* ---------- flux SSE session (§4.1) ---------- */
@@ -981,8 +1037,10 @@ function openStream(id) {
       try { d = JSON.parse(ev.data); } catch { d = null; }
       banner((d && d.message) || 'Erreur de flux.', true);
     } else {
+      // pas de ev.data : connexion perdue, EventSource se reconnecte tout seul → resync
+      // de activeRunId depuis le serveur (§16.2.2)
       banner('Connexion au flux perdue, reconnexion…', false);
-      api('/api/meta').catch(() => { /* un 401 affichera l'écran de login via api() */ });
+      refreshSessionQuiet();
     }
   });
 
@@ -1933,12 +1991,106 @@ function setBusy(busy) {
   }
 }
 
+/* ----- pièces jointes du composer (§16.2.3) : upload dans le workdir de la session ----- */
+const ATTACH_MAX_CHARS = 400000; // 400 000 car. max par fichier (contrat route /attachments, bloc D)
+const ATTACH_NAME_RE = /^[A-Za-z0-9_.-]{1,80}$/; // même validation que la route /attachments
+// readFileAsText(file) est déclarée plus bas dans le fichier (section projets) et réutilisée ici
+
+function openFilePicker() {
+  byId('composer-file').click();
+}
+
+function attachmentNames() {
+  return $$('#composer-attachments .attachment-chip')
+    .map((c) => c.dataset.name)
+    .filter(Boolean);
+}
+
+function addAttachmentChip(name) {
+  const box = byId('composer-attachments');
+  if (!box) return;
+  for (const chip of Array.from(box.children)) {
+    if (chip.dataset && chip.dataset.name === name) chip.remove(); // même nom → remplacé
+  }
+  const chip = el('span', 'attachment-chip');
+  chip.dataset.name = name;
+  chip.appendChild(el('span', 'attachment-name', name));
+  const x = el('button', 'attachment-remove', '✕');
+  x.type = 'button';
+  x.dataset.name = name;
+  x.title = 'Retirer « ' + name + ' » du message';
+  x.setAttribute('aria-label', 'Retirer la pièce jointe ' + name);
+  chip.appendChild(x);
+  box.appendChild(chip);
+  box.hidden = false;
+}
+
+function removeAttachmentChip(name) {
+  const box = byId('composer-attachments');
+  if (!box) return;
+  for (const chip of Array.from(box.children)) {
+    if (chip.dataset && chip.dataset.name === name) chip.remove();
+  }
+  if (!box.children.length) box.hidden = true;
+}
+
+function clearAttachments() {
+  const box = byId('composer-attachments');
+  if (!box) return;
+  box.replaceChildren();
+  box.hidden = true;
+}
+
+// change de #composer-file : lecture texte (≤ 400 000 car.) → POST /attachments → chip
+async function onComposerFiles(ev) {
+  const input = ev.target;
+  const files = Array.from(input.files || []);
+  input.value = ''; // permet de re-sélectionner le même fichier
+  if (!files.length) return;
+  const id = state.currentSessionId;
+  if (!id) { banner('Créez d’abord un chat (« + Nouveau chat ») avant de joindre un fichier.', true); return; }
+  for (const file of files) {
+    if (!ATTACH_NAME_RE.test(file.name)) {
+      banner('« ' + file.name + ' » ignoré : nom non autorisé (^[A-Za-z0-9_.-]{1,80}$).', true);
+      continue;
+    }
+    if (file.size > ATTACH_MAX_CHARS || /^(image|audio|video)\//.test(file.type || '')) {
+      banner('« ' + file.name + ' » ignoré : fichier texte ≤ 400 000 car. uniquement.', true);
+      continue;
+    }
+    let content;
+    try {
+      content = await readFileAsText(file);
+    } catch {
+      banner('« ' + file.name + ' » ignoré : lecture impossible.', true);
+      continue;
+    }
+    if (content.length > ATTACH_MAX_CHARS) {
+      banner('« ' + file.name + ' » ignoré : plus de 400 000 car. une fois lu.', true);
+      continue;
+    }
+    try {
+      await api('/api/sessions/' + encodeURIComponent(id) + '/attachments', {
+        method: 'POST',
+        body: { name: file.name, content },
+      });
+      addAttachmentChip(file.name);
+    } catch (e) {
+      if (e.status !== 401) banner('Envoi de « ' + file.name + ' » échoué : ' + e.message, true);
+    }
+  }
+}
+
 async function onSend(ev) {
   ev.preventDefault();
   const id = state.currentSessionId;
   if (!id) { banner('Créez d’abord un chat (« + Nouveau chat »).', true); return; }
   const input = byId('composer-input');
-  const text = input.value.trim();
+  let text = input.value.trim();
+  const attachList = attachmentNames();
+  if (attachList.length) {
+    text += '\n\n[Pièces jointes déposées dans le workdir de la session : ' + attachList.join(', ') + ']';
+  }
   if (!text) return;
   if (state.busy) { banner('Un run est déjà en cours sur cette conversation (bouton ■).', true); return; }
   try {
@@ -1948,6 +2100,7 @@ async function onSend(ev) {
     });
     input.value = '';
     autoResize();
+    clearAttachments(); // chips vidées après envoi réussi (§16.2.3)
     setBusy(true);
     refreshSessionQuiet();
     loadSessions().catch(() => { /* 401 géré */ });
@@ -1978,7 +2131,13 @@ function onSessionListClick(ev) {
   const del = ev.target.closest('button.del');
   if (del) { ev.preventDefault(); deleteSession(del.dataset.id); return; }
   const item = ev.target.closest('button.session-item');
-  if (item && item.dataset.id !== state.currentSessionId) selectSession(item.dataset.id);
+  if (item && item.dataset.id !== state.currentSessionId) {
+    selectSession(item.dataset.id);
+    // fix nav (§16.2.1) : un clic sur une discussion depuis une autre page (ex. #/settings)
+    // doit ramener sur la vue chat
+    if (location.hash !== '#/chat') location.hash = '#/chat';
+    else route();
+  }
 }
 
 async function loadChatView() {
@@ -2007,6 +2166,12 @@ function memberLabel(m, idx) {
 // handle @ d'un membre (miroir du backend §15.2) : kind 'vibe' → agent ; 'mistral' → name || agentId
 function teamMemberHandle(m) {
   return m.kind === 'vibe' ? m.agent : (m.name || m.agentId);
+}
+
+// Équipe AUTO du projet (addendum v7 §16.3) : créée par POST /api/projects (team.auto = true,
+// team.projectId = pid) — c'est le « chat du projet ».
+function teamAutoOf(pid) {
+  return (state.teams || []).find((t) => t && t.projectId === pid && t.auto) || null;
 }
 
 // Sidebar « PROJETS » : les projets sont des DOSSIERS dépliables ; chaque dossier contient
@@ -2099,7 +2264,7 @@ function onProjectSidebarClick(ev) {
     openConvModal();
     return;
   }
-  // enfant d'un dossier : chat → enterProjectChat + selectSession ; équipe → openTeam
+  // enfant d'un dossier : équipe → openTeam ; chat → rescope propre sur le projet + selectSession
   const child = ev.target.closest('button.session-item.child');
   if (child) {
     const folder = child.closest('li.folder');
@@ -2108,16 +2273,29 @@ function onProjectSidebarClick(ev) {
       || (state.sessions.find((s) => s.id === child.dataset.id) || {}).projectId
       || (state.teams.find((t) => t.id === child.dataset.id) || {}).projectId
       || null;
-    if (child.dataset.kind === 'team') { openTeam(child.dataset.id); return; }
+    if (child.dataset.kind === 'team') { goToTeamRoom(child.dataset.id); return; }
     const sid = child.dataset.id;
     (async () => {
-      if (pid && state.projectMode !== pid) await enterProjectChat(pid);
+      if (pid) {
+        // fix §16.3 : on ne garde JAMAIS une session courante hors projet — currentSessionId = null
+        // force loadChatView() à sélectionner la plus récente DU projet (pool projet)
+        state.projectMode = pid;
+        state.folded.delete(pid);
+        state.currentSessionId = null;
+        renderProjectSidebar();
+        updateNewSessionBtn();
+        renderChatBadges();
+        if (location.hash !== '#/chat') location.hash = '#/chat';
+        else await loadChatView(); // sélectionne la plus récente du projet
+      }
       await selectSession(sid);
       renderSessionList();
     })();
     return;
   }
-  // en-tête de dossier : projectMode===pid → simple toggle du pli ; sinon on entre + déplie
+  // en-tête de dossier : projectMode===pid → simple toggle du pli ; sinon on entre + déplie.
+  // addendum v7 §16.3 : si le projet a une équipe auto, le « chat du projet » = cette team →
+  // on ouvre la salle d'équipe (et on pose projectMode pour la barre projet) au lieu de enterProjectChat.
   const head = ev.target.closest('button.folder-head');
   if (head) {
     const pid = head.dataset.id;
@@ -2126,7 +2304,16 @@ function onProjectSidebarClick(ev) {
       else state.folded.add(pid);
       renderProjectSidebar();
     } else {
-      enterProjectChat(pid); // déplie le dossier (folded.delete) + scoping projet
+      const ta = teamAutoOf(pid);
+      if (ta) {
+        state.projectMode = pid; // barre projet
+        state.folded.delete(pid);
+        renderProjectSidebar();
+        renderChatBadges();
+        goToTeamRoom(ta.id); // navigue vers #/teams puis openTeam(ta.id)
+      } else {
+        enterProjectChat(pid); // déplie le dossier (folded.delete) + scoping projet
+      }
     }
   }
 }
@@ -2198,6 +2385,8 @@ async function openTeam(id) {
   const tr = byId('team-transcript');
   tr.replaceChildren();
   state.teamKeys = new Set();
+  teamThoughtEls.clear(); // lignes de pensée live des membres (team-member-entry)
+  teamMsgEls.clear();     // messages assistant partiels cumulés par id (team-member-entry)
   for (const te of t.transcript || []) renderTeamEntry(te);
   updateTeamRunButtons(t.status);
   renderProjectSidebar();
@@ -2241,6 +2430,74 @@ function renderTeamEntry(te) {
   const body = el('div', 'msg-body');
   renderMarkdown(body, te.text || '');
   wrap.appendChild(body);
+  tr.appendChild(wrap);
+  tr.scrollTop = tr.scrollHeight;
+}
+
+/* ---------- réflexion en continu des membres (team-member-entry, addendum v7 §16.3) ----------
+ * Pendant un run, le backend diffuse chaque entrée NDJSON parsée du membre en cours
+ * (event SSE team-member-entry {runId, memberIndex, label, entry}). On la rend dans
+ * #team-transcript comme une ligne de pensée du membre (buildThoughtLine, dédup via
+ * state.teamKeys, clé 'tm:<runId>:<entry.id|json>') ; les entrées assistant/message
+ * partielles sont cumulées par id (Map) comme renderEntry. L'entrée finale du tour
+ * (team-entry) reste rendue telle quelle par renderTeamEntry. */
+const teamThoughtEls = new Map(); // clé tm:… -> parts (buildThoughtLine) — mise à jour live
+const teamMsgEls = new Map();     // clé tm:… -> nœud .team-msg (message assistant partiel)
+
+// Bulle message (assistant partiel) d'un membre, dans sa couleur .team-msg.mN
+function buildTeamMemberMsg(idx, label, entry) {
+  const wrap = el('div', 'team-msg m' + idx + ' team-live');
+  const head = el('div', 'msg-head');
+  head.appendChild(el('span', 'avatar member-' + idx, String(label || '?').slice(0, 1).toUpperCase()));
+  head.appendChild(el('span', 'role', label || 'Membre'));
+  const ts = entryTs(entry);
+  if (ts) head.appendChild(el('span', 'msg-time', fmtTime(ts)));
+  wrap.appendChild(head);
+  const body = el('div', 'msg-body');
+  renderMarkdown(body, extractText(entry)); // renderMarkdown = seul innerHTML autorisé
+  wrap.appendChild(body);
+  return wrap;
+}
+
+function renderTeamMemberEntry(runId, memberIndex, label, entry) {
+  const tr = byId('team-transcript');
+  if (!tr || !entry || typeof entry !== 'object') return;
+  const kind = classifyEntry(entry);
+  const key = 'tm:' + runId + ':' + (entry.id != null ? String(entry.id) : safeJson(entry));
+  if (getDismissed().has(key)) return; // masquée via × (persisté localStorage)
+  const idx = (typeof memberIndex === 'number' && memberIndex >= 0 ? memberIndex : 0) % 8;
+  if (kind === 'assistant') {
+    // message assistant (éventuellement partiel) : cumulé par id comme renderEntry
+    const old = teamMsgEls.get(key);
+    if (old) {
+      const node = buildTeamMemberMsg(idx, label, entry);
+      old.replaceWith(node);
+      teamMsgEls.set(key, node);
+    } else {
+      if (state.teamKeys.has(key)) return;
+      state.teamKeys.add(key);
+      const node = buildTeamMemberMsg(idx, label, entry);
+      teamMsgEls.set(key, node);
+      tr.appendChild(node);
+    }
+    tr.scrollTop = tr.scrollHeight;
+    return;
+  }
+  // toute autre entrée (reasoning, tool_call, effect, écho user…) → ligne de pensée du membre
+  if (state.teamKeys.has(key)) {
+    const parts = teamThoughtEls.get(key);
+    if (parts) updateThoughtLine(parts, entry, kind); // mise à jour live (running → completed)
+    return;
+  }
+  state.teamKeys.add(key);
+  const parts = buildThoughtLine(entry, kind, key);
+  teamThoughtEls.set(key, parts);
+  const wrap = el('div', 'team-msg m' + idx + ' team-live');
+  const head = el('div', 'msg-head');
+  head.appendChild(el('span', 'avatar member-' + idx, String(label || '?').slice(0, 1).toUpperCase()));
+  head.appendChild(el('span', 'role', label || 'Membre'));
+  wrap.appendChild(head);
+  wrap.appendChild(parts.root);
   tr.appendChild(wrap);
   tr.scrollTop = tr.scrollHeight;
 }
@@ -2303,6 +2560,13 @@ function openTeamStream(id) {
     let te = null;
     try { te = JSON.parse(ev.data); } catch { return; }
     renderTeamEntry(te); // les @handle du texte sont rendus .mention par renderMarkdown (§15.2)
+  });
+  // addendum v7 §16.3 — réflexion en continu : entrées NDJSON live du membre en cours de parole
+  es.addEventListener('team-member-entry', (ev) => {
+    let d = null;
+    try { d = JSON.parse(ev.data); } catch { return; }
+    if (!d || !d.entry) return;
+    renderTeamMemberEntry(d.runId, d.memberIndex, d.label, d.entry);
   });
   es.addEventListener('team-member-start', (ev) => {
     let d = null;
@@ -2548,6 +2812,7 @@ async function onProjectSubmit(ev) {
     if (typeof closeProjectModal === 'function') closeProjectModal(); // modale « Nouveau projet » (bloc A)
     fillProjectMembers('project-members', []);
     await loadProjects();
+    await loadTeams(); // addendum v7 §16.3 : la réponse contient la team auto créée → state.teams
     renderProjectCards();
     renderProjectSidebar();
     banner('Projet créé.', false);
@@ -2676,6 +2941,7 @@ function renderProjectConvList() {
     const open = el('button', 'primary', 'Ouvrir');
     open.type = 'button';
     open.addEventListener('click', async () => {
+      if (state.projectMode !== id) state.currentSessionId = null; // fix §16.3 : pas de session hors projet conservée
       await enterProjectChat(id);
       await selectSession(s.id);
       renderSessionList();
@@ -2697,7 +2963,7 @@ function renderProjectConvList() {
     const btns = el('div', 'btn-row');
     const open = el('button', 'primary', 'Ouvrir');
     open.type = 'button';
-    open.addEventListener('click', () => openTeam(t.id));
+    open.addEventListener('click', () => goToTeamRoom(t.id)); // navigue vers #/teams puis openTeam(t.id)
     btns.appendChild(open);
     head.appendChild(btns);
     card.appendChild(head);
@@ -2867,7 +3133,17 @@ const projectTabsBar = byId('project-tabs');
 if (projectTabsBar) projectTabsBar.addEventListener('click', onProjectTabsClick);
 const projectEnterChatBtn = byId('project-enter-chat');
 if (projectEnterChatBtn) projectEnterChatBtn.addEventListener('click', () => {
-  if (state.currentProjectId) enterProjectChat(state.currentProjectId);
+  const pid = state.currentProjectId;
+  if (!pid) return;
+  // addendum v7 §16.3 : le « chat du projet » = l'équipe auto du projet si elle existe
+  const ta = teamAutoOf(pid);
+  if (ta) {
+    state.projectMode = pid; // barre projet
+    renderChatBadges();
+    goToTeamRoom(ta.id); // openTeam(ta.id) via loadTeamsView
+  } else {
+    enterProjectChat(pid);
+  }
 });
 const projectFileUploadInput = byId('project-file-upload');
 if (projectFileUploadInput) projectFileUploadInput.addEventListener('change', onProjectFileUpload);
@@ -3872,11 +4148,21 @@ function wireEvents() {
     if (convModal && !convModal.hidden) closeConvModal();
     const projectModal = byId('project-modal');
     if (projectModal && !projectModal.hidden) closeProjectModal();
+    const agentModal = byId('agent-modal');
+    if (agentModal && !agentModal.hidden) closeAgentModal();
   });
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
   byId('composer-input').addEventListener('keydown', onComposerKeydown);
   byId('composer-input').addEventListener('input', autoResize);
+  // pièces jointes du composer (§16.2.3)
+  byId('composer-attach').addEventListener('click', openFilePicker);
+  byId('composer-file').addEventListener('change', onComposerFiles);
+  byId('composer-attachments').addEventListener('click', (ev) => {
+    const rm = ev.target.closest('button.attachment-remove');
+    // retiré du message uniquement : le fichier reste dans le workdir de la session
+    if (rm && rm.dataset.name) removeAttachmentChip(rm.dataset.name);
+  });
   // délégation : Copier des blocs de code + lignes de pensée (déplier / × dismiss) §13.1/§13.2
   byId('chat-log').addEventListener('click', onChatLogClick);
   byId('subagent-modal-body').addEventListener('click', onChatLogClick); // bouton Copier des blocs de code dans la modale
@@ -3924,6 +4210,17 @@ function wireEvents() {
   if (projectModalClose) projectModalClose.addEventListener('click', closeProjectModal);
   const projectModalBackdrop = byId('project-modal-backdrop');
   if (projectModalBackdrop) projectModalBackdrop.addEventListener('click', closeProjectModal);
+  // modale « Nouvel agent » (bouton « + » #agent-add-btn de la section Agents, sidebar Chat)
+  const agentAddBtn = byId('agent-add-btn');
+  if (agentAddBtn) agentAddBtn.addEventListener('click', openAgentModal);
+  const agentModalForm = byId('agent-modal-form');
+  if (agentModalForm) agentModalForm.addEventListener('submit', onAgentModalSubmit);
+  const agentModalClose = byId('agent-modal-close');
+  if (agentModalClose) agentModalClose.addEventListener('click', closeAgentModal);
+  const agentModalBackdrop = byId('agent-modal-backdrop');
+  if (agentModalBackdrop) agentModalBackdrop.addEventListener('click', closeAgentModal);
+  const agentModalCancel = byId('agent-modal-cancel');
+  if (agentModalCancel) agentModalCancel.addEventListener('click', closeAgentModal);
   byId('agent-list').addEventListener('click', onAgentListClick);
   byId('agent-new').addEventListener('click', onAgentNew);
   byId('agent-save').addEventListener('click', onAgentSave);

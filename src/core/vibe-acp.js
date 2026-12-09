@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { sanitizedChildEnv } from './config.js';
+import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
@@ -30,6 +31,83 @@ const SUBAGENT_POLL_MS = 2000;
  *  - ancien : {"op":"append_entry","entry":{role,type,content}} */
 const VIBE_HOME_DIR = process.env.VIBE_HOME || path.join(os.homedir(), '.vibe');
 const UNIFIED_DIR = path.join(VIBE_HOME_DIR, 'logs', 'session', 'unified');
+
+/* ================= addendum v7 §16.1.3 — skills préchargées au premier run d'une session =================
+ * Au premier run (!session.vibeSessionId), on lit les skills activées de la session :
+ *   - session.profile → <homeDir>/profiles/<profile>/profile.toml, champ `skills` (array TOML) ;
+ *   - sinon session.agent → ~/.vibe/agents/<agent>.toml, champ `enabled_skills` (array TOML) ;
+ * puis chaque ~/.vibe/skills/<name>/SKILL.md (repli ~/.agents/skills/<name>/SKILL.md).
+ * Le prompt est préfixé d'un bloc « # Skills préchargées pour cette session » (max 10 skills,
+ * ordre donné, contenu tronqué à 8 000 car. par skill). Le CONTENU n'est JAMAIS loggué
+ * (seulement les noms + le nombre). Aucun skill trouvé → prompt inchangé.
+ * Exporté : réutilisé par le pont headless (src/core/vibe.js). */
+const SKILL_MAX_COUNT = 10;
+const SKILL_MAX_CHARS = 8000;
+const RE_SKILL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+function osHome() {
+  return process.env.VIBE_HOME || process.env.HOME || os.homedir();
+}
+
+// Retourne [{ name, content }] (contenu tronqué, ordre donné, max 10) — [] si aucune skill.
+export function loadSessionSkills(session, config) {
+  let names = null;
+  try {
+    if (session.profile && RE_SKILL_NAME.test(String(session.profile))) {
+      const file = path.join(config.homeDir, 'profiles', String(session.profile), 'profile.toml');
+      const doc = parseToml(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(doc.skills)) names = doc.skills.map(String);
+    } else if (session.agent && RE_SKILL_NAME.test(String(session.agent))) {
+      const file = path.join(osHome(), '.vibe', 'agents', `${String(session.agent)}.toml`);
+      const doc = parseToml(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(doc.enabled_skills)) names = doc.enabled_skills.map(String);
+    }
+  } catch {
+    names = null; // profil/agent illisible ou TOML cassé → aucune skill
+  }
+  if (!names || names.length === 0) return [];
+  const home = osHome();
+  const bases = [path.join(home, '.vibe', 'skills'), path.join(home, '.agents', 'skills')].map((b) => {
+    try { return fs.realpathSync(b); } catch { return null; }
+  });
+  const out = [];
+  for (const raw of names.slice(0, SKILL_MAX_COUNT)) {
+    const name = String(raw).trim();
+    if (!RE_SKILL_NAME.test(name)) continue; // jamais de traversée via le nom de skill
+    for (const base of bases) {
+      if (!base) continue;
+      const file = path.join(base, name, 'SKILL.md');
+      let real;
+      try { real = fs.realpathSync(file); } catch { continue; }
+      if (real !== base && !real.startsWith(base + path.sep)) continue; // realpath + contrôle de préfixe
+      let content;
+      try { content = fs.readFileSync(real, 'utf8'); } catch { continue; }
+      out.push({ name, content: content.slice(0, SKILL_MAX_CHARS) });
+      break; // 1re source trouvée : ~/.vibe/skills d'abord, ~/.agents/skills en repli
+    }
+  }
+  return out;
+}
+
+// Construit le bloc préfixe (null si aucune skill). Ne loggue que noms + count.
+export function buildSkillsPrefix(session, config, logger) {
+  const skills = loadSessionSkills(session, config);
+  if (skills.length === 0) return null;
+  const parts = ['# Skills préchargées pour cette session'];
+  for (const sk of skills) parts.push(`## ${sk.name}\n\n${sk.content}`);
+  const block = { text: parts.join('\n\n'), names: skills.map((s) => s.name), count: skills.length };
+  if (logger) logger.info('skills préchargées:', block.names.join(','), `(count=${block.count})`); // JAMAIS le contenu
+  return block;
+}
+
+// Prompt effectif : au premier run d'une session, préfixe le texte du bloc skills + séparateur.
+// firstRun explicite (en mode ACP, session.vibeSessionId est déjà renseigné au moment du prompt).
+export function applySkillsPrefix(session, config, text, firstRun, logger) {
+  if (!firstRun) return text;
+  const block = buildSkillsPrefix(session, config, logger);
+  if (!block) return text;
+  return `${block.text}\n\n---\n\n${text}`;
+}
 
 // Extrait le texte d'un content : string simple, string JSON de parts, array de blocs, {text}
 function textFromContent(content) {
@@ -306,6 +384,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       throw e;
     }
     const runId = crypto.randomUUID();
+    // §16.1.3 — premier run d'une session neuve : le prompt sera préfixé des skills préchargées
+    // (capturé ici car session.vibeSessionId est renseigné juste après session/new)
+    const firstRun = !session.vibeSessionId;
     const run = {
       child: null, sessionId: session.id, runId, acpSessionId: null,
       stopRequested: false, timedOut: false, finished: false,
@@ -382,11 +463,12 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           break;
         }
         case 'agent_thought_chunk': {
-          const mid = u.messageId || 'th';
-          const key = 'th:' + mid;
+          // addendum v7 §16.1.4 — id STABLE par run + texte CUMULÉ via run.acc (clé fixe
+          // 'reasoning') : UNE entrée reasoning par run, pas des fragments par messageId
+          const key = 'reasoning';
           const next = (acc.get(key) || '') + (u.content && u.content.text ? u.content.text : '');
           acc.set(key, next);
-          pushEntry(session, { id: 'acp-th-' + mid, type: 'reasoning', reasoning: next, ts: now });
+          pushEntry(session, { id: 'acp-reasoning-' + runId, type: 'reasoning', reasoning: next, ts: now });
           break;
         }
         case 'tool_call': {
@@ -402,13 +484,18 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           break;
         }
         case 'tool_call_update': {
+          // addendum v7 §16.1.4 — id stable par toolCallId, entrée MISE À JOUR par id
+          // (pushEntry fait l'upsert ; on fusionne les champs pour garder l'input initial)
+          const id = 'acp-tool-' + u.toolCallId;
+          const prev = session.entries.find((e) => e && e.id === id) || {};
           pushEntry(session, {
-            id: 'acp-tool-' + u.toolCallId,
+            ...prev,
+            id,
             type: 'tool',
-            name: u.title,
-            status: u.status,
-            output: u.rawOutput,
-            content: u.content,
+            name: u.title || prev.name || 'outil',
+            status: u.status || prev.status,
+            output: u.rawOutput !== undefined ? u.rawOutput : prev.output,
+            content: u.content !== undefined ? u.content : prev.content,
             error: u.status === 'failed' ? String(u.rawOutput || 'failed') : undefined,
             ts: now,
           });
@@ -510,7 +597,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_turns', value: String(config.maxTurns) })
           .catch((e) => logger.warn('set_config_option max_turns:', e.message));
 
-        const res = await request('session/prompt', { sessionId: acpSessionId, prompt: [{ type: 'text', text }] });
+        // §16.1.3 — au premier session/prompt d'une session neuve, préfixe le prompt du bloc skills
+        const promptText = applySkillsPrefix(session, config, text, firstRun, logger);
+        const res = await request('session/prompt', { sessionId: acpSessionId, prompt: [{ type: 'text', text: promptText }] });
         // fermeture propre : libère la session dans le catalogue (évite « Session is already open » au run suivant)
         try { await request('session/close', { sessionId: acpSessionId }); } catch {}
         try { child.stdin.end(); } catch {}

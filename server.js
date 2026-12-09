@@ -31,6 +31,30 @@ const logger = createLogger(config.dataDir);
 fs.mkdirSync(config.runsDir, { recursive: true });
 
 const store = createStore(config.dataDir);
+
+// addendum v7 §16.1.1 — runs fantômes au boot : les process fils meurent avec le serveur,
+// les activeRunId persistés deviennent fantômes (UI bloquée « run en cours » impossible à stopper)
+// → reset + persistance. Le nombre est loggé (jamais d'id de run détaillé ici).
+let ghostRuns = 0;
+for (const s of store.listSessions()) {
+  if (s && s.activeRunId) {
+    s.activeRunId = null;
+    s.updatedAt = new Date().toISOString();
+    store.saveSession(s);
+    ghostRuns++;
+  }
+}
+for (const t of store.listTeams()) {
+  if (t && t.activeRunId) {
+    t.activeRunId = null;
+    if (t.status === 'running') t.status = 'stopped';
+    t.updatedAt = new Date().toISOString();
+    store.saveTeam(t);
+    ghostRuns++;
+  }
+}
+logger.info('runs actifs perdus au redémarrage:', ghostRuns);
+
 const sse = createSseHub(logger);
 const audit = (ip, action, target, status) => logger.audit(ip, action, target, status);
 const auth = createAuth(config, logger);
@@ -410,6 +434,83 @@ api('POST', '/api/sessions/:id/stop', ({ res, params, ip }) => {
   mistral.stopSession(s); // addendum v3 §12.4 — stoppe aussi un run mistral actif
   audit(ip, 'run.stop', s.id, 'requested');
   sendJson(res, 200, { ok: true });
+});
+
+// addendum v7 §16.1.2 — pièce jointe de session : écrit un fichier DANS le workdir de la session
+// (l'agent y accède ensuite via read_file). Validations strictes + realpath + contrôle de préfixe,
+// écriture atomique tmp+rename mode 0600, audit (name + taille, JAMAIS le contenu).
+const RE_ATTACH_SEGMENT = /^[A-Za-z0-9_.-]{1,80}$/;
+const MAX_ATTACHMENT_DEPTH = 4;
+const MAX_ATTACHMENT_CONTENT = 400_000;
+
+api('POST', '/api/sessions/:id/attachments', ({ res, params, body, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return httpError(res, 400, 'bad_request', 'corps JSON objet requis');
+  }
+  const { name, content } = body;
+  if (typeof name !== 'string' || !name.trim()) {
+    return httpError(res, 400, 'bad_request', 'name requis (chemin relatif dans le workdir)');
+  }
+  if (name.includes('\\') || name.includes('\0') || name.startsWith('/') || path.isAbsolute(name)) {
+    return httpError(res, 400, 'bad_request', 'name invalide (chemin relatif attendu, backslash et chemin absolu interdits)');
+  }
+  const segments = name.split('/');
+  if (segments.length < 1 || segments.length > MAX_ATTACHMENT_DEPTH) {
+    return httpError(res, 400, 'bad_request', `name invalide (profondeur <= ${MAX_ATTACHMENT_DEPTH} segments)`);
+  }
+  for (const seg of segments) {
+    if (seg === '' || seg === '.' || seg === '..' || !RE_ATTACH_SEGMENT.test(seg)) {
+      return httpError(res, 400, 'bad_request', 'name invalide (segments ^[A-Za-z0-9_.-]{1,80}$, pas de « .. » ni de segment vide)');
+    }
+  }
+  if (typeof content !== 'string') {
+    return httpError(res, 400, 'bad_request', 'content requis (chaîne)');
+  }
+  if (content.length > MAX_ATTACHMENT_CONTENT) {
+    return httpError(res, 400, 'bad_request', `content trop long (> ${MAX_ATTACHMENT_CONTENT} car.)`);
+  }
+  // realpath + contrôle de préfixe : le parent (et la cible si elle existe) doit être
+  // le workdir de la session ou strictement dessous (bloque les symlinks sortants)
+  let workdirReal;
+  try {
+    workdirReal = fs.realpathSync(s.workdir);
+  } catch {
+    return httpError(res, 400, 'bad_request', 'workdir de la session inexistant ou illisible');
+  }
+  const underWorkdir = (real) => real === workdirReal || real.startsWith(workdirReal + path.sep);
+  const targetAbs = path.join(workdirReal, ...segments);
+  let parentReal;
+  try {
+    parentReal = fs.realpathSync(path.dirname(targetAbs));
+  } catch {
+    return httpError(res, 400, 'bad_request', 'répertoire parent inexistant dans le workdir');
+  }
+  if (!underWorkdir(parentReal)) {
+    return httpError(res, 400, 'bad_request', 'name hors du workdir de la session');
+  }
+  try {
+    const targetReal = fs.realpathSync(targetAbs);
+    if (!underWorkdir(targetReal)) {
+      return httpError(res, 400, 'bad_request', 'name hors du workdir de la session (lien symbolique)');
+    }
+  } catch { /* cible inexistante : elle sera créée */ }
+  // écriture atomique : tmp 0600 + rename, puis chmod 0600 sur la cible (resserré si elle existait)
+  const tmp = path.join(parentReal, `.${segments[segments.length - 1]}.tmp-${crypto.randomUUID()}`);
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600); // 0600 même si l'umask est permissif
+    fs.renameSync(tmp, targetAbs);
+    fs.chmodSync(targetAbs, 0o600);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* tmp absent : rien à nettoyer */ }
+    return httpError(res, 500, 'internal', `écriture impossible: ${String(err.message).slice(0, 120)}`);
+  }
+  const size = fs.statSync(targetAbs).size;
+  const realPath = fs.realpathSync(targetAbs);
+  audit(ip, 'session.attachment', `${s.id}:${name}`, `size:${size}`); // JAMAIS le contenu
+  sendJson(res, 200, { file: { name, size, path: realPath } });
 });
 
 // Liste les subagents (sessions filles vibe) d'une session + leurs dernières entrées journal
