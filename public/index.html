@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: https:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
 <title>VibeCodeWeb — chat Vibe</title>
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -97,10 +97,10 @@
               <button type="button" id="conv-modal-close" title="Fermer (Échap)">×</button>
             </div>
             <form id="conv-form">
-              <div class="form-grid" style="padding:12px 14px">
-                <label>Type</label>
+              <div class="form-grid">
+                <label for="conv-type-default">Type</label>
                 <div>
-                  <label class="check"><input type="radio" name="conv-type" value="default" checked> Par défaut — profil par défaut du projet</label>
+                  <label class="check"><input type="radio" id="conv-type-default" name="conv-type" value="default" checked> Par défaut — profil par défaut du projet</label>
                   <label class="check"><input type="radio" name="conv-type" value="agent"> Agent spécifique</label>
                   <label class="check"><input type="radio" name="conv-type" value="team"> Équipe — tous les membres du projet</label>
                 </div>
@@ -109,7 +109,7 @@
                 <label for="conv-first">Premier message (optionnel)</label>
                 <textarea id="conv-first" rows="4" maxlength="20000" placeholder="Pré-rempli dans le composer à l'ouverture…"></textarea>
               </div>
-              <div class="btn-row" style="padding:0 14px 14px">
+              <div class="btn-row conv-actions">
                 <button type="submit" class="primary">Créer la conversation</button>
                 <button type="button" id="conv-cancel">Annuler</button>
               </div>
@@ -245,7 +245,7 @@
             <select id="profile-approval"></select>
             <label for="profile-mistral-id">Agent managé (id)</label>
             <input type="text" id="profile-mistral-id" maxlength="80" placeholder="ag_… (si kind mistral/dual)">
-            <label>Skills (depuis ~/.vibe/skills)</label>
+            <label for="profile-skills">Skills (depuis ~/.vibe/skills)</label>
             <div>
               <div class="btn-row tight">
                 <button type="button" id="profile-skills-all" class="btn-mini">Tout cocher</button>
@@ -293,7 +293,7 @@
                 <select id="agent-model"></select>
                 <label for="agent-approval">Approbation</label>
                 <select id="agent-approval"></select>
-                <label>Skills (~/.vibe/skills)</label>
+                <label for="agent-skills">Skills (~/.vibe/skills)</label>
                 <div>
                   <div class="btn-row tight">
                     <button type="button" id="agent-skills-all" class="btn-mini">Tout cocher</button>
@@ -301,7 +301,7 @@
                   </div>
                   <div id="agent-skills" class="check-row tools-grid skills-grid"></div>
                 </div>
-                <label>Outils activés</label>
+                <label for="agent-tools">Outils activés</label>
                 <div>
                   <div class="btn-row tight">
                     <button type="button" id="agent-tools-all" class="btn-mini">Tout autoriser</button>

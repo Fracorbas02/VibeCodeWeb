@@ -75,6 +75,7 @@ body { overflow: hidden; }
 #login-view {
   position: fixed;
   inset: 0;
+  z-index: 70;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -294,7 +295,7 @@ button.danger:hover { background: rgba(255, 90, 90, 0.16); }
 }
 .side-list li:hover .agent-new { opacity: 1; }
 .side-list .agent-new:hover { color: var(--m1); background: var(--accent-soft); }
-.side-list .team-item .s-title, .side-list .project-item .s-title { font-weight: 600; }
+.side-list .project-item .s-title { font-weight: 600; }
 
 /* ---------- zone principale ---------- */
 #content { flex: 1; min-width: 0; position: relative; }
@@ -527,6 +528,7 @@ del { color: var(--fg-dim); }
 .thought.kind-tool { border-left-color: var(--m3); }
 .thought.kind-reasoning { border-left-color: #9a6bff; }
 .thought.kind-other { border-left-color: var(--border); }
+.thought.kind-effect { border-left-color: var(--border); }
 .thought-icon { flex: 0 0 auto; width: 17px; text-align: center; font-size: 11.5px; opacity: 0.9; }
 .thought-text {
   flex: 1 1 auto;
@@ -634,7 +636,6 @@ del { color: var(--fg-dim); }
   padding: 2px;
 }
 .subagent-card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; }
-.subagent-card.open { border-color: #6b5518; }
 button.subagent-head {
   display: flex;
   align-items: center;
@@ -662,15 +663,10 @@ button.subagent-head {
 .subagent-head .sa-chev { color: var(--fg-dim); font-size: 11px; }
 .sa-workdir { margin-top: 3px; font-family: var(--mono); font-size: 11px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sa-last { margin-top: 4px; font-family: var(--mono); font-size: 11.5px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.subagent-entries { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; max-height: 240px; overflow-y: auto; }
-.subagent-entries .se { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg-dim); }
-.subagent-entries .se.assistant { color: var(--fg); }
-.subagent-entries .se.tool { color: var(--m3); }
-.subagent-entries .se.reasoning { color: #9a6bff; }
-.subagent-entries .se.user { color: var(--fg-dim); font-style: italic; }
 
 /* ---------- modales flottantes : détail d'un sous-agent (lecture seule) + « Nouvelle conversation » ---------- */
 #subagent-modal, #conv-modal { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; }
+#conv-modal { z-index: 61; }
 #subagent-modal[hidden], #conv-modal[hidden] { display: none; }
 #subagent-modal-backdrop, #conv-modal-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.62); }
 #subagent-modal-card, #conv-modal-card {
@@ -873,7 +869,6 @@ button.badge.project-exit:hover { color: var(--ko); border-color: var(--ko-borde
 .team-head-info h2 { margin: 0 0 4px; font-size: 17px; }
 .team-head-info p { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .team-head .btn-row { margin-top: 0; }
-.team-card .team-task { margin: 0 0 6px; font-size: 13px; color: var(--fg); overflow-wrap: anywhere; }
 #team-members-view { margin: 4px 0 12px; }
 #team-transcript {
   height: calc(100vh - 260px);
@@ -1003,3 +998,11 @@ table.audit tr:last-child td { border-bottom: none; }
 .badge.pt-team { color: #ffc48f; border-color: #6b4a1e; background: rgba(255,130,5,.12); }
 #project-view .panel { margin-bottom: 18px; }
 textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
+
+/* alignement des colonnes de tableaux markdown (classes, pas de style inline — CSP) */
+.md-table th.md-ta-right, .md-table td.md-ta-right { text-align: right; }
+.md-table th.md-ta-center, .md-table td.md-ta-center { text-align: center; }
+
+/* modale « nouvelle conversation » : paddings sans style inline (CSP style-src 'self') */
+#conv-form .form-grid { padding: 12px 14px; }
+#conv-form .btn-row.conv-actions { padding: 0 14px 14px; margin-top: 0; }

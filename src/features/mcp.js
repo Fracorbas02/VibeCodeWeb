@@ -446,7 +446,13 @@ function rawServers(tomlText) {
   return Array.isArray(arr) ? arr.filter((s) => s && typeof s === 'object') : [];
 }
 
-/** Projette une entrée [[mcp_servers]] vers le contrat GET /api/mcp. */
+// Clés dont la valeur est un secret : jamais renvoyée en clair par l'API (CWE-200)
+const RE_SECRET_KEY = /key|token|secret|password|passwd|credential|authorization|cookie|auth/i;
+const MASKED = '••••••';
+
+/** Projette une entrée [[mcp_servers]] vers le contrat GET /api/mcp.
+ *  Les valeurs sensibles (env/headers) sont masquées côté serveur ; apiKeyEnv
+ *  n'expose que le NOM de la variable d'env, jamais sa valeur. */
 export function toMcpServer(s) {
   const out = {};
   if (typeof s.name === 'string') out.name = s.name;
@@ -456,7 +462,7 @@ export function toMcpServer(s) {
   if (Array.isArray(s.args)) out.args = s.args.map(String);
   if (s.env && typeof s.env === 'object' && !Array.isArray(s.env)) {
     const env = {};
-    for (const [k, v] of Object.entries(s.env)) env[k] = String(v);
+    for (const [k, v] of Object.entries(s.env)) env[k] = RE_SECRET_KEY.test(k) ? MASKED : String(v);
     if (Object.keys(env).length) out.env = env;
   }
   const headersSrc =
@@ -467,9 +473,10 @@ export function toMcpServer(s) {
         : null;
   if (headersSrc) {
     const headers = {};
-    for (const [k, v] of Object.entries(headersSrc)) headers[k] = String(v);
+    for (const [k, v] of Object.entries(headersSrc)) headers[k] = RE_SECRET_KEY.test(k) ? MASKED : String(v);
     if (Object.keys(headers).length) out.headers = headers;
   }
+  if (s.auth && typeof s.auth.api_key_env === 'string' && s.auth.api_key_env) out.apiKeyEnv = s.auth.api_key_env;
   if (typeof s.enabled === 'boolean') out.enabled = s.enabled;
   return out;
 }

@@ -1201,7 +1201,7 @@ function renderBlocksHtml(escaped) {
     if (i + 1 < lines.length && isTableLine(line) && isTableSeparator(lines[i + 1])) {
       flushPara();
       const aligns = parseRow(lines[i + 1]).map(alignOf);
-      const attr = (ci) => (aligns[ci] && aligns[ci] !== 'left' ? ' style="text-align:' + aligns[ci] + '"' : '');
+      const attr = (ci) => (aligns[ci] && aligns[ci] !== 'left' ? ' class="md-ta-' + aligns[ci] + '"' : '');
       out += '<table class="md-table"><thead><tr>';
       parseRow(line).forEach((c, ci) => { out += '<th' + attr(ci) + '>' + renderInlineHtml(c) + '</th>'; });
       out += '</tr></thead><tbody>';
@@ -1913,95 +1913,6 @@ function onProjectSidebarClick(ev) {
   if (item) enterProjectChat(item.dataset.id);
 }
 
-function renderTeamCards() {
-  const box = byId('team-cards');
-  if (!box) return; // bloc supprimé du HTML (remplacé par la liste des projets)
-  box.replaceChildren();
-  if (!state.teams.length) {
-    box.appendChild(el('p', 'empty', 'Aucun projet pour l’instant — créez-en un ci-dessous.'));
-    return;
-  }
-  for (const t of [...state.teams].sort((a, b) =>
-    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))) {
-    const card = el('div', 'card team-card');
-    const head = el('div', 'card-head');
-    head.appendChild(el('strong', null, t.name));
-    head.appendChild(el('span', 'badge st-' + (t.status || 'idle'), TEAM_STATUS_LABEL[t.status] || t.status || 'idle'));
-    head.appendChild(el('span', 'dim', (t.members || []).map((m, i) => memberLabel(m, i)).join(' · ')));
-    const btns = el('div', 'btn-row');
-    const open = el('button', 'primary', 'Ouvrir');
-    open.type = 'button';
-    open.addEventListener('click', () => openTeam(t.id));
-    const del = el('button', 'danger', 'Supprimer');
-    del.type = 'button';
-    del.addEventListener('click', () => deleteTeam(t.id));
-    btns.appendChild(open);
-    btns.appendChild(del);
-    head.appendChild(btns);
-    card.appendChild(head);
-    card.appendChild(el('p', 'team-task', truncate(t.task || '', 160)));
-    if (t.deliverable) card.appendChild(el('p', 'dim small', 'Livrable attendu : ' + truncate(t.deliverable, 140)));
-    card.appendChild(el('div', 'dim small', (t.transcript || []).length + ' entrée(s) · max ' + (t.maxRounds || 6) + ' tours · ' + fmtRel(t.updatedAt || t.createdAt)));
-    box.appendChild(card);
-  }
-}
-
-function fillTeamMembers() {
-  const box = byId('team-members');
-  if (!box) return; // bloc supprimé du HTML (remplacé par le sélecteur de membres des projets)
-  box.replaceChildren();
-  const items = [];
-  for (const a of state.agents) items.push({ kind: 'vibe', agent: a.name, label: a.displayName ? a.displayName + ' (' + a.name + ')' : a.name });
-  for (const a of state.mistralAgents) items.push({ kind: 'mistral', agentId: a.id, label: a.name || a.id });
-  if (!items.length) {
-    box.appendChild(el('p', 'empty', 'Aucun agent disponible (créez un agent local ou managé d’abord).'));
-    return;
-  }
-  for (const it of items) {
-    const lab = el('label', 'check');
-    const cb = el('input');
-    cb.type = 'checkbox';
-    cb.dataset.kind = it.kind;
-    if (it.kind === 'vibe') cb.dataset.agent = it.agent;
-    else { cb.dataset.agentId = it.agentId; cb.dataset.label = it.label; }
-    lab.appendChild(cb);
-    lab.appendChild(document.createTextNode(it.label + ' '));
-    lab.appendChild(el('span', 'badge ' + (it.kind === 'mistral' ? 'mistral' : 'vibe'), it.kind === 'mistral' ? 'mistral' : 'vibe'));
-    box.appendChild(lab);
-  }
-}
-
-async function onTeamSubmit(ev) {
-  ev.preventDefault();
-  const name = byId('team-name').value.trim();
-  const task = byId('team-task').value.trim();
-  const deliverable = byId('team-deliverable').value.trim();
-  const maxRounds = Math.max(1, Math.min(20, parseInt(byId('team-maxrounds').value || '6', 10) || 6));
-  const members = Array.from(byId('team-members').querySelectorAll('input[type="checkbox"]:checked')).map((cb) =>
-    cb.dataset.kind === 'mistral'
-      ? { kind: 'mistral', agentId: cb.dataset.agentId, name: cb.dataset.label }
-      : { kind: 'vibe', agent: cb.dataset.agent });
-  if (!name) { banner('Le nom du projet est requis.', true); return; }
-  if (!task) { banner('L’objectif du projet est requis.', true); return; }
-  if (!members.length) { banner('Cochez au moins un membre.', true); return; }
-  try {
-    const data = await api('/api/teams', {
-      method: 'POST',
-      body: { name, task, members, maxRounds, ...(deliverable ? { deliverable } : {}) },
-    });
-    ev.target.reset();
-    byId('team-maxrounds').value = '6';
-    await loadTeams();
-    renderProjectSidebar();
-    renderTeamCards();
-    fillTeamMembers();
-    banner('Projet créé.', false);
-    if (data && data.team && data.team.id) openTeam(data.team.id);
-  } catch (e) {
-    if (e.status !== 401) banner(e.message, true);
-  }
-}
-
 async function deleteTeam(id) {
   if (!confirm('Supprimer ce projet et son transcript ?')) return;
   try {
@@ -2013,7 +1924,6 @@ async function deleteTeam(id) {
     }
     await loadTeams();
     renderProjectSidebar();
-    renderTeamCards();
     banner('Projet supprimé.', false);
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
@@ -2086,7 +1996,6 @@ async function refreshTeamQuiet() {
     updateTeamRunButtons(t.status);
     for (const te of t.transcript || []) renderTeamEntry(te);
     renderProjectSidebar();
-    renderTeamCards();
   } catch { /* 401 géré */ }
 }
 
@@ -2135,7 +2044,7 @@ function openTeamStream(id) {
     updateTeamRunButtons(st.state);
     if (st.state !== 'running') {
       refreshTeamQuiet();
-      loadTeams().then(() => { renderProjectSidebar(); renderTeamCards(); }).catch(() => {});
+      loadTeams().then(() => { renderProjectSidebar(); }).catch(() => {});
       if (st.state === 'error') banner('Exécution du projet terminée en erreur.', true);
       else if (st.state === 'stopped') banner('Exécution du projet interrompue.', false);
     }
@@ -2217,7 +2126,7 @@ function renderProjectCards() {
   }
   for (const p of [...state.projects].sort((a, b) =>
     String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))) {
-    const card = el('div', 'card project-card');
+    const card = el('div', 'card');
     const head = el('div', 'card-head');
     head.appendChild(el('strong', null, p.name));
     if (p.objective) head.appendChild(el('span', 'dim', truncate(p.objective, 100)));
@@ -2424,7 +2333,7 @@ function renderProjectConvList() {
     return;
   }
   for (const s of convs) {
-    const card = el('div', 'card conv-card');
+    const card = el('div', 'card');
     const head = el('div', 'card-head');
     head.appendChild(el('strong', null, s.title || 'Conversation sans titre'));
     let badgeCls = 'badge pt-default';
@@ -2447,7 +2356,7 @@ function renderProjectConvList() {
     box.appendChild(card);
   }
   for (const t of teams) {
-    const card = el('div', 'card conv-card');
+    const card = el('div', 'card');
     const head = el('div', 'card-head');
     head.appendChild(el('strong', null, t.name || 'Équipe'));
     head.appendChild(el('span', 'badge pt-team', 'équipe'));
@@ -2715,7 +2624,7 @@ async function onAgentSave() {
     fillAgentFormSelects();
     renderAgentList();
     renderAgentRail();
-    fillTeamMembers();
+    if (byId('project-members')) fillProjectMembers('project-members');
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -2743,7 +2652,7 @@ async function onAgentDelete() {
     fillAllSelects();
     renderAgentList();
     renderAgentRail();
-    fillTeamMembers();
+    if (byId('project-members')) fillProjectMembers('project-members');
     banner('Agent supprimé.', false);
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
@@ -2798,7 +2707,7 @@ function renderProfileCards() {
     return;
   }
   for (const p of profiles) {
-    const card = el('div', 'card profile-card');
+    const card = el('div', 'card');
     const head = el('div', 'card-head');
     head.appendChild(el('strong', null, p.displayName || p.name));
     head.appendChild(el('span', 'badge ' + (p.kind === 'mistral' ? 'mistral' : 'vibe'), p.kind));
@@ -2909,7 +2818,7 @@ async function onProfileSubmit(ev) {
     profileFormReset();
     await loadProfiles();
     try { await loadAgents(); } catch { /* 401 géré */ }
-    fillTeamMembers();
+    if (byId('project-members')) fillProjectMembers('project-members');
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -2925,7 +2834,7 @@ async function deleteProfile(name) {
     await loadProfiles();
     try { await loadAgents(); } catch { /* 401 géré */ }
     renderProfileCards();
-    fillTeamMembers();
+    if (byId('project-members')) fillProjectMembers('project-members');
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -3032,7 +2941,7 @@ async function loadMistralSection() {
     } catch { state.connectors = []; }
     renderMistralAgents();
     fillConnectors();
-    fillTeamMembers();
+    if (byId('project-members')) fillProjectMembers('project-members');
     renderAgentRail();
   }
 }
@@ -3637,10 +3546,8 @@ function wireEvents() {
   byId('composer-input').addEventListener('input', autoResize);
   // délégation : Copier des blocs de code + lignes de pensée (déplier / × dismiss) §13.1/§13.2
   byId('chat-log').addEventListener('click', onChatLogClick);
+  byId('subagent-modal-body').addEventListener('click', onChatLogClick); // bouton Copier des blocs de code dans la modale
   byId('team-transcript').addEventListener('click', onChatLogClick);
-  // #team-form a disparu du HTML (remplacé par #project-form) : liaison gardée si présent
-  const teamForm = byId('team-form');
-  if (teamForm) teamForm.addEventListener('submit', onTeamSubmit);
   byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderProjectSidebar(); });
   byId('team-run-btn').addEventListener('click', onTeamRun);
   byId('team-stop-btn').addEventListener('click', onTeamStop);

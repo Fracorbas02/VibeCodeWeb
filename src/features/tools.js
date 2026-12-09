@@ -274,12 +274,26 @@ export function register(ctx) {
     return tool;
   }
 
+  // Les réponses API ne renvoient jamais les valeurs d'en-têtes sensibles en clair (CWE-200)
+  const RE_SECRET_HDR = /authorization|api[-_]?key|token|secret|password|cookie|proxy-authorization|auth/i;
+  const MASKED = '••••••';
+  function publicTool(t) {
+    if (!t || typeof t !== 'object') return t;
+    const out = { ...t };
+    if (out.http && typeof out.http === 'object' && out.http.headers && typeof out.http.headers === 'object' && !Array.isArray(out.http.headers)) {
+      const headers = {};
+      for (const [k, v] of Object.entries(out.http.headers)) headers[k] = RE_SECRET_HDR.test(k) ? MASKED : String(v);
+      out.http = { ...out.http, headers };
+    }
+    return out;
+  }
+
   // L'ordre d'enregistrement compte : les routes statiques (export/import/install)
   // sont enregistrées AVANT /api/tools/:id pour ne pas être capturées par le paramètre.
 
   // GET /api/tools → { tools:[...] }
   app.get('/api/tools', wrap(ctx, 'GET', '/api/tools', async (c) => {
-    sendJson(c.res, 200, { tools: store.list() });
+    sendJson(c.res, 200, { tools: store.list().map(publicTool) });
   }));
 
   // POST /api/tools → 201 { tool }
@@ -298,7 +312,7 @@ export function register(ctx) {
     const tool = { ...v, id: randomUUID(), createdAt: now, updatedAt: now };
     store.save(tool);
     auditCall(ctx, ip, 'tools.create', `${tool.id}:${tool.name}`, `type:${tool.type}`);
-    sendJson(res, 201, { tool });
+    sendJson(res, 201, { tool: publicTool(tool) });
   }));
 
   // GET /api/tools/export → JSON téléchargeable (Content-Disposition: attachment)
@@ -367,7 +381,7 @@ export function register(ctx) {
     const already = listMcpServers().find((s) => s.name === INSTALL_NAME);
     if (already) {
       auditCall(ctx, ip, 'tools.install', INSTALL_NAME, 'already_installed');
-      sendJson(res, 200, { ok: true, installed: false, alreadyInstalled: true, server: already });
+      sendJson(res, 200, { ok: true, installed: false, alreadyInstalled: true, status: 'already_installed', message: 'Le pont « vibecodeweb-tools » est déjà installé dans vibe.', server: already });
       return;
     }
     // spawn args tableau uniquement (§5.9) : node <abs>/src/mcp-tools-server.js
@@ -389,7 +403,7 @@ export function register(ctx) {
     }
     const server = listMcpServers().find((s) => s.name === INSTALL_NAME) || null;
     auditCall(ctx, ip, 'tools.install', INSTALL_NAME, 'ok');
-    sendJson(res, 200, { ok: true, installed: true, alreadyInstalled: false, server });
+    sendJson(res, 200, { ok: true, installed: true, alreadyInstalled: false, status: 'installed', message: 'Pont « vibecodeweb-tools » installé dans vibe (présent à la prochaine session).', server });
   }));
 
   // PUT /api/tools/:id → { tool } (champs partiels ; le name en conflit → 409)
@@ -418,7 +432,7 @@ export function register(ctx) {
     const tool = { ...v, id: existing.id, createdAt: existing.createdAt, updatedAt: new Date().toISOString() };
     store.save(tool);
     auditCall(ctx, ip, 'tools.update', `${tool.id}:${tool.name}`, `type:${tool.type}`);
-    sendJson(res, 200, { tool });
+    sendJson(res, 200, { tool: publicTool(tool) });
   }));
 
   // DELETE /api/tools/:id → { ok:true }
@@ -441,7 +455,7 @@ export function register(ctx) {
     tool.updatedAt = new Date().toISOString();
     store.save(tool);
     auditCall(ctx, ip, 'tools.toggle', `${tool.id}:${tool.name}`, `enabled:${tool.enabled}`);
-    sendJson(res, 200, { tool });
+    sendJson(res, 200, { tool: publicTool(tool) });
   }));
 }
 
