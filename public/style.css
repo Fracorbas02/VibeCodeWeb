@@ -590,6 +590,44 @@ del { color: var(--fg-dim); }
 .thought-io.err { color: var(--ko); border-color: var(--ko-border); }
 .thought-io code { font-family: var(--mono); }
 
+/* ---------- barre des sous-agents (au-dessus du composer, lecture seule) ---------- */
+#subagent-bar {
+  flex: 0 0 auto;
+  width: min(var(--chat-w), 100%);
+  margin: 0 auto;
+  padding: 4px 0 2px;
+}
+#subagent-toggle {
+  width: 100%;
+  text-align: left;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--warn);
+  background: rgba(255, 212, 121, 0.07);
+  border: 1px solid #6b5518;
+  padding: 6px 12px;
+  border-radius: 10px;
+}
+#subagent-toggle:hover { background: rgba(255, 212, 121, 0.13); border-color: var(--border); }
+#subagent-panel {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.subagent-card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; }
+.subagent-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; flex-wrap: wrap; }
+.subagent-head .sa-id { font-family: var(--mono); color: var(--fg-dim); font-size: 11px; }
+.subagent-entries { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; max-height: 150px; overflow-y: auto; }
+.subagent-entries .se { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg-dim); }
+.subagent-entries .se.assistant { color: var(--fg); }
+.subagent-entries .se.tool { color: var(--m3); }
+.subagent-entries .se.reasoning { color: #9a6bff; }
+.subagent-entries .se.user { color: var(--fg-dim); font-style: italic; }
+
 /* ---------- composer en pill, centré sous la colonne de chat ---------- */
 #composer {
   flex: 0 0 auto;

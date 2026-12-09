@@ -118,6 +118,9 @@ const state = {
   currentTeamId: null,
   teamEs: null,
   teamKeys: new Set(),   // dédup des team-entry SSE
+  subs: [],              // subagents de la session courante [{id,title,running,…}]
+  subEntries: new Map(), // subId -> [{type,text|name,…}] (pensées/actions, lecture seule)
+  subPanelOpen: false,
 };
 let selectToken = 0;
 
@@ -642,6 +645,12 @@ async function selectSession(id) {
   for (const entry of entries) renderEntry(entry);
   setBusy(!!s.activeRunId);
   renderSessionList();
+  state.subs = [];
+  state.subEntries = new Map();
+  state.subPanelOpen = false;
+  byId('subagent-panel').hidden = true;
+  renderSubagentBar();
+  loadSubagents();
   openStream(id);
 }
 
@@ -711,6 +720,94 @@ function openStream(id) {
       api('/api/meta').catch(() => { /* un 401 affichera l'écran de login via api() */ });
     }
   });
+
+  // subagents (sessions filles) : liste + entrées live, lecture seule
+  es.addEventListener('subagents', (ev) => {
+    let d = null;
+    try { d = JSON.parse(ev.data); } catch { return; }
+    state.subs = (d && d.subs) || [];
+    renderSubagentBar();
+    if (state.subPanelOpen) renderSubagentPanel();
+  });
+  es.addEventListener('subagent-entry', (ev) => {
+    let d = null;
+    try { d = JSON.parse(ev.data); } catch { return; }
+    if (!d || !d.subId || !d.entry) return;
+    const arr = state.subEntries.get(d.subId) || [];
+    arr.push(d.entry);
+    if (arr.length > 300) arr.splice(0, arr.length - 300);
+    state.subEntries.set(d.subId, arr);
+    if (state.subPanelOpen) renderSubagentPanel();
+  });
+}
+
+/* ---------- barre des sous-agents (au-dessus du composer, lecture seule) ---------- */
+function renderSubagentBar() {
+  const bar = byId('subagent-bar');
+  if (!bar) return;
+  const running = (state.subs || []).filter((s) => s.running).length;
+  const total = (state.subs || []).length;
+  bar.hidden = total === 0;
+  byId('subagent-count').textContent = String(running || total);
+  const toggle = byId('subagent-toggle');
+  toggle.childNodes[0].textContent = '⚙ ';
+  toggle.childNodes[2].textContent = running > 0
+    ? ' sous-agent(s) en cours '
+    : ' sous-agent(s) (terminés) ';
+  if (!running && !state.subPanelOpen) byId('subagent-panel').hidden = true;
+}
+
+function subEntryLine(e) {
+  if (e.type === 'tool') return '🔧 ' + (e.name || 'outil') + (e.status ? ' (' + e.status + ')' : '');
+  if (e.type === 'reasoning') return '💭 ' + String(e.text || '').slice(0, 160);
+  if (e.type === 'user') return '👤 ' + String(e.text || '').slice(0, 160);
+  return String(e.text || '').slice(0, 200);
+}
+
+function renderSubagentPanel() {
+  const panel = byId('subagent-panel');
+  if (!panel) return;
+  panel.replaceChildren();
+  for (const sub of state.subs || []) {
+    const card = el('div', 'subagent-card');
+    const head = el('div', 'subagent-head');
+    head.appendChild(el('strong', null, sub.title || 'sous-agent'));
+    head.appendChild(el('span', 'badge ' + (sub.running ? 'run' : 'ok'), sub.running ? 'en cours' : 'terminé'));
+    head.appendChild(el('span', 'sa-id', String(sub.id || '').slice(0, 8)));
+    if (sub.workdir) head.appendChild(el('span', 'sa-id', sub.workdir));
+    card.appendChild(head);
+    const entries = state.subEntries.get(sub.id) || sub.entries || [];
+    if (entries.length) {
+      const box = el('div', 'subagent-entries');
+      for (const e of entries.slice(-60)) {
+        box.appendChild(el('div', 'se ' + (e.type || 'assistant'), subEntryLine(e)));
+      }
+      card.appendChild(box);
+    }
+    panel.appendChild(card);
+  }
+}
+
+function onSubagentToggle() {
+  state.subPanelOpen = !state.subPanelOpen;
+  byId('subagent-panel').hidden = !state.subPanelOpen;
+  byId('subagent-chev').textContent = state.subPanelOpen ? '▾' : '▸';
+  if (state.subPanelOpen) renderSubagentPanel();
+}
+
+async function loadSubagents() {
+  const id = state.currentSessionId;
+  if (!id) { state.subs = []; state.subEntries = new Map(); renderSubagentBar(); return; }
+  try {
+    const d = await api('/api/sessions/' + encodeURIComponent(id) + '/subagents');
+    state.subs = (d && d.subs) || [];
+    state.subEntries = new Map();
+    for (const sub of state.subs) {
+      if (Array.isArray(sub.entries) && sub.entries.length) state.subEntries.set(sub.id, sub.entries);
+    }
+    renderSubagentBar();
+    if (state.subPanelOpen) renderSubagentPanel();
+  } catch { /* 401 géré par api() */ }
 }
 
 /* ---------- markdown riche SÛR — fonction pure renderMarkdownToHtml (§13.1) ----------
@@ -2855,6 +2952,7 @@ function wireEvents() {
   byId('session-list').addEventListener('click', onSessionListClick);
   byId('team-list').addEventListener('click', onTeamListClick);
   byId('agent-rail').addEventListener('click', onAgentRailClick);
+  byId('subagent-toggle').addEventListener('click', onSubagentToggle);
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
   byId('composer-input').addEventListener('keydown', onComposerKeydown);

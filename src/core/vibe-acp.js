@@ -7,12 +7,100 @@
 // le frontend met à jour la bulle/ligne live par id (msgEls/thoughtEls) → rendu token par token.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
 import { sanitizedChildEnv } from './config.js';
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
 const DETECT_TIMEOUT_MS = 8000;
+const SUBAGENT_POLL_MS = 2000;
+
+/* ================= Subagents (sessions filles du harness unified) =================
+ * Les subagents spawnés (task / tools.agents.spawn) ont leur propre session sous
+ * ~/.vibe/logs/session/unified/<id>/ avec meta.json (parent_session_id, child_sessions,
+ * end_time) et journal/*.jsonl (records {"op":"append_entry","entry":{…}}). */
+const VIBE_HOME_DIR = process.env.VIBE_HOME || path.join(os.homedir(), '.vibe');
+const UNIFIED_DIR = path.join(VIBE_HOME_DIR, 'logs', 'session', 'unified');
+
+function entryFromRecord(rec) {
+  const e = rec && rec.entry ? rec.entry : null;
+  if (!e || typeof e !== 'object') return null;
+  const content = e.content;
+  const text = typeof content === 'string' ? content
+    : Array.isArray(content) ? content.map((b) => (b && typeof b === 'object' && b.text) || '').filter(Boolean).join('\n')
+    : '';
+  const type = String(e.type || '');
+  const role = String(e.role || '');
+  if (type === 'reasoning' || type.includes('reason') || type.includes('think')) {
+    return text ? { type: 'reasoning', text } : null;
+  }
+  if (type.includes('tool')) {
+    return { type: 'tool', name: e.name || e.toolName || type, status: (e.state && e.state.status) || e.status || '' };
+  }
+  if (role === 'user' || type === 'user') return text ? { type: 'user', text } : null;
+  if (role === 'assistant' || type === 'message' || type.includes('assistant') || type.includes('text')) {
+    return text ? { type: 'assistant', text } : null;
+  }
+  return null;
+}
+
+// Lit le journal d'une session unified, à partir d'un offset global en lignes.
+export function readJournalEntries(subId, max = 50, fromLine = 0) {
+  const dir = path.join(UNIFIED_DIR, subId, 'journal');
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort(); } catch { return { entries: [], nextFrom: fromLine }; }
+  const entries = [];
+  let lines = 0;
+  outer:
+  for (const f of files) {
+    let txt;
+    try { txt = fs.readFileSync(path.join(dir, f), 'utf8'); } catch { continue; }
+    const ls = txt.split('\n');
+    for (const l of ls) {
+      if (!l.trim()) continue;
+      lines++;
+      if (lines <= fromLine) continue;
+      try {
+        const rec = JSON.parse(l);
+        const e = entryFromRecord(rec);
+        if (e) entries.push(e);
+      } catch { /* ligne invalide ignorée */ }
+      if (entries.length >= max) break outer;
+    }
+  }
+  return { entries, nextFrom: lines };
+}
+
+// Liste les sessions filles d'une session ACP (subagents), avec entrées récentes optionnelles.
+export function scanSubagents(parentSessionId, { withEntries = false, maxEntries = 50 } = {}) {
+  if (!parentSessionId) return [];
+  let childIds = [];
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, parentSessionId, 'meta.json'), 'utf8'));
+    childIds = Array.isArray(meta.child_sessions) ? meta.child_sessions : [];
+  } catch { return []; }
+  const subs = [];
+  for (const id of childIds) {
+    try {
+      const m = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, id, 'meta.json'), 'utf8'));
+      const running = !m.end_time && fs.existsSync(path.join(UNIFIED_DIR, id, 'CURRENT'));
+      const sub = {
+        id,
+        title: m.title || null,
+        running,
+        startTime: m.start_time || null,
+        endTime: m.end_time || null,
+        workdir: (m.environment && m.environment.working_directory) || null,
+      };
+      if (withEntries) sub.entries = readJournalEntries(id, maxEntries).entries;
+      subs.push(sub);
+    } catch { /* meta illisible ignorée */ }
+  }
+  return subs;
+}
 
 export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
   const runs = new Map(); // runId -> run
@@ -43,6 +131,24 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     return Boolean(session.activeRunId && runs.has(session.activeRunId));
   }
 
+  // Poll les subagents de la session ACP du run + tail de leurs journaux → SSE
+  function pollSubagents(session, run) {
+    if (!run.acpSessionId) return;
+    let subs;
+    try { subs = scanSubagents(run.acpSessionId); } catch { return; }
+    run.subs = subs;
+    sse.broadcast(session.id, 'subagents', { subs });
+    for (const sub of subs) {
+      if (!sub.running) continue;
+      let r;
+      try { r = readJournalEntries(sub.id, 100, run.subLines[sub.id] || 0); } catch { continue; }
+      run.subLines[sub.id] = r.nextFrom;
+      for (const e of r.entries) {
+        sse.broadcast(session.id, 'subagent-entry', { subId: sub.id, entry: e });
+      }
+    }
+  }
+
   // Pousse/met à jour une entrée du journal (par id) + persiste + broadcast SSE
   function pushEntry(session, entry) {
     const arr = session.entries;
@@ -66,6 +172,12 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     run.finished = true;
     runs.delete(runId);
     if (run.timer) clearTimeout(run.timer);
+    if (run.subTimer) clearInterval(run.subTimer);
+    // scan final : les subagents passent à « terminé » côté UI dès la fin du run
+    if (run.acpSessionId) {
+      const s0 = store.getSession(run.sessionId);
+      if (s0) { try { pollSubagents(s0, run); } catch { /* best-effort */ } }
+    }
     const session = store.getSession(run.sessionId);
     if (session) {
       session.activeRunId = null;
@@ -99,6 +211,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       child: null, sessionId: session.id, runId, acpSessionId: null,
       stopRequested: false, timedOut: false, finished: false,
       ip: opts.ip || '-', acc: new Map(), timer: null, notify: null,
+      subTimer: null, subs: [], subLines: {},
     };
     runs.set(runId, run);
     session.activeRunId = runId;
@@ -274,6 +387,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           acpSessionId = r.sessionId;
         }
         run.acpSessionId = acpSessionId;
+        // poll des subagents (sessions filles) pendant le run → SSE subagents/subagent-entry
+        run.subTimer = setInterval(() => pollSubagents(session, run), SUBAGENT_POLL_MS);
+        if (typeof run.subTimer.unref === 'function') run.subTimer.unref();
         if (!session.vibeSessionId) {
           session.vibeSessionId = acpSessionId;
           session.updatedAt = new Date().toISOString();

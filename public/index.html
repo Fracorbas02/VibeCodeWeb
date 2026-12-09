@@ -71,6 +71,11 @@
           </div>
         </div>
         <div id="chat-log" aria-live="polite"><p class="empty">Créez un chat (« + Nouveau chat ») ou sélectionnez une conversation dans la barre latérale.</p></div>
+        <!-- barre des sous-agents en cours (lecture seule), juste au-dessus du composer -->
+        <div id="subagent-bar" hidden>
+          <button type="button" id="subagent-toggle">⚙ <span id="subagent-count">0</span> sous-agent(s) en cours <span id="subagent-chev">▸</span></button>
+          <div id="subagent-panel" hidden></div>
+        </div>
         <form id="composer">
           <div class="composer-pill">
             <textarea id="composer-input" rows="1" placeholder="Écrivez votre message… (Entrée : envoyer · Maj+Entrée : saut de ligne)" aria-label="Message"></textarea>

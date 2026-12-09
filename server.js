@@ -12,6 +12,7 @@ import { createApp, sendJson, httpError } from './src/core/httpd.js';
 import { createStore } from './src/core/store.js';
 import { createSseHub } from './src/core/sse.js';
 import { createVibeBridge } from './src/core/vibe.js';
+import { scanSubagents } from './src/core/vibe-acp.js';
 import { loadFeatures } from './src/core/features.js';
 import { createMistralBridge } from './src/features/mistral.js'; // addendum v3 §12.4
 
@@ -357,6 +358,14 @@ api('POST', '/api/sessions/:id/stop', ({ res, params, ip }) => {
   mistral.stopSession(s); // addendum v3 §12.4 — stoppe aussi un run mistral actif
   audit(ip, 'run.stop', s.id, 'requested');
   sendJson(res, 200, { ok: true });
+});
+
+// Liste les subagents (sessions filles vibe) d'une session + leurs dernières entrées journal
+api('GET', '/api/sessions/:id/subagents', ({ res, params }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  const subs = s.vibeSessionId ? scanSubagents(s.vibeSessionId, { withEntries: true, maxEntries: 60 }) : [];
+  sendJson(res, 200, { subs });
 });
 
 api('GET', '/api/sessions/:id/stream', ({ res, params }) => {
