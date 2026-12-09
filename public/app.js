@@ -104,6 +104,7 @@ const state = {
   currentProject: null,  // détail complet du projet ouvert (GET /api/projects/:id)
   projectMode: null,     // id du projet dans lequel on est « entré » (espace de chat scoping projet), ou null
   folded: new Set(),     // ids de dossiers de la sidebar PROJETS repliés (par défaut tous repliés sauf projectMode)
+  projectsAll: false,    // « Afficher plus » : tous les projets de la sidebar (sinon max 5)
   convProjectId: null,   // projet ciblé par le bouton « + » d'un dossier (modale nouvelle conversation)
   mistralStatus: null,   // GET /api/mistral/status
   mistralAgents: [],     // GET /api/mistral/agents
@@ -228,6 +229,7 @@ async function onLogout() {
   state.teams = [];
   state.projectMode = null;
   state.folded = new Set();
+  state.projectsAll = false;
   state.convProjectId = null;
   closeStream();
   closeTeamStream();
@@ -1902,7 +1904,9 @@ function renderProjectSidebar() {
   }
   const byDate = (a, b) =>
     String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''));
-  for (const p of [...state.projects].sort(byDate)) {
+  const sorted = [...state.projects].sort(byDate);
+  const limit = state.projectsAll ? sorted.length : Math.min(5, sorted.length); // max 5 projets sauf « Afficher plus »
+  for (const p of sorted.slice(0, limit)) {
     const isFolded = state.folded.has(p.id) || p.id !== state.projectMode; // défaut : replié hors projectMode
     // enfants du dossier : sessions (chat) + équipes du projet, triées par updatedAt desc
     const children = [
@@ -1949,9 +1953,24 @@ function renderProjectSidebar() {
     li.appendChild(kids);
     ul.appendChild(li);
   }
+  if (sorted.length > limit) {
+    const li = el('li');
+    const more = el('button', 'session-item side-more', 'Afficher plus (' + (sorted.length - limit) + ')');
+    more.type = 'button';
+    more.dataset.action = 'more-projects';
+    li.appendChild(more);
+    ul.appendChild(li);
+  }
 }
 
 function onProjectSidebarClick(ev) {
+  // « Afficher plus » : déplie la liste des projets au-delà de 5
+  const moreBtn = ev.target.closest('button.side-more');
+  if (moreBtn) {
+    state.projectsAll = true;
+    renderProjectSidebar();
+    return;
+  }
   // « + » d'un dossier : nouvelle conversation ciblée sur ce projet (sans y entrer)
   const newBtn = ev.target.closest('button.folder-new');
   if (newBtn) {
