@@ -361,10 +361,15 @@ api('POST', '/api/sessions/:id/stop', ({ res, params, ip }) => {
 });
 
 // Liste les subagents (sessions filles vibe) d'une session + leurs dernières entrées journal
-api('GET', '/api/sessions/:id/subagents', ({ res, params }) => {
+api('GET', '/api/sessions/:id/subagents', ({ res, params, query }) => {
   const s = getSessionOrError(params, res);
   if (!s) return;
-  const subs = s.vibeSessionId ? scanSubagents(s.vibeSessionId, { withEntries: true, maxEntries: 60 }) : [];
+  let maxEntries = Number.parseInt((query && query.maxEntries) || '60', 10);
+  if (!Number.isInteger(maxEntries) || maxEntries < 1) maxEntries = 60;
+  if (maxEntries > 2000) maxEntries = 2000;
+  let subs = s.vibeSessionId ? scanSubagents(s.vibeSessionId, { withEntries: true, maxEntries }) : [];
+  const subId = query && typeof query.sub === 'string' ? query.sub : null;
+  if (subId) subs = subs.filter((x) => x.id === subId);
   sendJson(res, 200, { subs });
 });
 

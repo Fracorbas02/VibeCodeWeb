@@ -76,6 +76,18 @@
           <button type="button" id="subagent-toggle">⚙ <span id="subagent-count">0</span> sous-agent(s) en cours <span id="subagent-chev">▸</span></button>
           <div id="subagent-panel" hidden></div>
         </div>
+        <!-- fenêtre flottante : détail complet d'un sous-agent (lecture seule) -->
+        <div id="subagent-modal" hidden>
+          <div id="subagent-modal-backdrop"></div>
+          <div id="subagent-modal-card" role="dialog" aria-modal="true" aria-label="Détail du sous-agent">
+            <div id="subagent-modal-head">
+              <div id="subagent-modal-title"></div>
+              <button type="button" id="subagent-modal-close" title="Fermer (Échap)">×</button>
+            </div>
+            <div id="subagent-modal-meta"></div>
+            <div id="subagent-modal-body"></div>
+          </div>
+        </div>
         <form id="composer">
           <div class="composer-pill">
             <textarea id="composer-input" rows="1" placeholder="Écrivez votre message… (Entrée : envoyer · Maj+Entrée : saut de ligne)" aria-label="Message"></textarea>

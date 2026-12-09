@@ -654,6 +654,51 @@ button.subagent-head {
 .subagent-entries .se.reasoning { color: #9a6bff; }
 .subagent-entries .se.user { color: var(--fg-dim); font-style: italic; }
 
+/* ---------- modale de détail d'un sous-agent (fenêtre flottante, lecture seule) ---------- */
+#subagent-modal { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; }
+#subagent-modal[hidden] { display: none; }
+#subagent-modal-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.62); }
+#subagent-modal-card {
+  position: relative;
+  width: min(880px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+#subagent-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+#subagent-modal-title { flex: 1; min-width: 0; font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+#subagent-modal-close {
+  flex: 0 0 auto;
+  width: 28px; height: 28px;
+  background: none; border: 1px solid var(--border); border-radius: 8px;
+  color: var(--fg-dim); cursor: pointer; font-size: 14px; line-height: 1;
+}
+#subagent-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
+#subagent-modal-meta {
+  padding: 8px 14px;
+  font-family: var(--mono); font-size: 11px; color: var(--fg-dim);
+  border-bottom: 1px solid var(--border);
+  display: flex; flex-wrap: wrap; gap: 4px 14px;
+}
+#subagent-modal-body { padding: 10px 14px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+#subagent-modal-body .se-head { font-size: 11px; color: var(--fg-dim); margin-bottom: 2px; }
+#subagent-modal-body .se {
+  font-family: var(--mono); font-size: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--fg-dim);
+  border-left: 2px solid var(--border);
+  padding-left: 8px;
+}
+#subagent-modal-body .se.assistant { color: var(--fg); border-left-color: var(--m3); }
+#subagent-modal-body .se.tool { color: var(--m3); }
+#subagent-modal-body .se.reasoning { color: #9a6bff; }
+#subagent-modal-body .se.user { color: var(--fg-dim); font-style: italic; }
+
 /* ---------- composer en pill, centré sous la colonne de chat ---------- */
 #composer {
   flex: 0 0 auto;

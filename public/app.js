@@ -121,8 +121,8 @@ const state = {
   subs: [],              // subagents de la session courante [{id,title,running,…}]
   subEntries: new Map(), // subId -> Map<entryId, {type,text|name,…}> (lecture seule, dédup par id)
   subPanelOpen: false,
-  subExpanded: new Set(), // subIds dépliés (détail visible)
-  subKnown: new Set(),    // subIds déjà vus (auto-dépli si running à l'apparition)
+  subModalId: null,  // subagent ouvert dans la modale de détail
+  subModalSub: null, // snapshot des métadonnées du subagent de la modale
 };
 let selectToken = 0;
 
@@ -650,8 +650,7 @@ async function selectSession(id) {
   state.subs = [];
   state.subEntries = new Map();
   state.subPanelOpen = false;
-  state.subExpanded = new Set();
-  state.subKnown = new Set();
+  closeSubagentModal();
   byId('subagent-panel').hidden = true;
   renderSubagentBar();
   loadSubagents();
@@ -730,12 +729,6 @@ function openStream(id) {
     let d = null;
     try { d = JSON.parse(ev.data); } catch { return; }
     state.subs = (d && d.subs) || [];
-    for (const s of state.subs) {
-      if (!state.subKnown.has(s.id)) {
-        state.subKnown.add(s.id);
-        if (s.running) state.subExpanded.add(s.id); // déplié en live tant qu'il tourne
-      }
-    }
     renderSubagentBar();
     if (state.subPanelOpen) renderSubagentPanel();
   });
@@ -745,6 +738,7 @@ function openStream(id) {
     if (!d || !d.subId || !d.entry) return;
     subEntryPut(d.subId, d.entry);
     if (state.subPanelOpen) renderSubagentPanel();
+    if (state.subModalId === d.subId) renderSubagentModal();
   });
 }
 
@@ -789,40 +783,81 @@ function renderSubagentPanel() {
   if (!panel) return;
   panel.replaceChildren();
   for (const sub of state.subs || []) {
-    const expanded = state.subExpanded.has(sub.id);
-    const card = el('div', 'subagent-card' + (expanded ? ' open' : ''));
-    // en-tête cliquable : mission (preview) + statut + id → replie/déplie le détail
+    const card = el('div', 'subagent-card');
+    // en-tête cliquable : mission (preview) + statut + id → ouvre la modale de détail
     const head = el('button', 'subagent-head');
     head.type = 'button';
-    head.title = 'Déplier / replier le détail';
-    head.addEventListener('click', () => onSubagentCardToggle(sub.id));
+    head.title = 'Voir le détail complet';
+    head.addEventListener('click', () => openSubagentModal(sub.id, sub));
     head.appendChild(el('span', 'sa-title', sub.title || 'sous-agent'));
     head.appendChild(el('span', 'badge ' + (sub.running ? 'run' : 'ok'), sub.running ? 'en cours' : 'terminé'));
     head.appendChild(el('span', 'sa-id', String(sub.id || '').slice(0, 12)));
-    head.appendChild(el('span', 'sa-chev', expanded ? '▾' : '▸'));
+    head.appendChild(el('span', 'sa-chev', '▸'));
     card.appendChild(head);
     if (sub.workdir) card.appendChild(el('div', 'sa-workdir', sub.workdir));
     const entries = subEntriesOf(sub);
     if (entries.length) {
-      if (expanded) {
-        const box = el('div', 'subagent-entries');
-        for (const e of entries.slice(-80)) {
-          box.appendChild(el('div', 'se ' + (e.type || 'assistant'), subEntryLine(e)));
-        }
-        card.appendChild(box);
-        box.scrollTop = box.scrollHeight;
-      } else {
-        card.appendChild(el('div', 'sa-last', 'Dernière action : ' + subEntryLine(entries[entries.length - 1])));
-      }
+      card.appendChild(el('div', 'sa-last', 'Dernière action : ' + subEntryLine(entries[entries.length - 1])));
     }
     panel.appendChild(card);
   }
 }
 
-function onSubagentCardToggle(subId) {
-  if (state.subExpanded.has(subId)) state.subExpanded.delete(subId);
-  else state.subExpanded.add(subId);
-  if (state.subPanelOpen) renderSubagentPanel();
+/* ---------- modale de détail d'un sous-agent (vue globale, lecture seule) ---------- */
+function subEntryLineFull(e) {
+  if (e.type === 'tool') return '🔧 ' + (e.name || 'outil') + (e.status ? ' (' + e.status + ')' : '');
+  if (e.type === 'reasoning') return '💭 ' + String(e.text || '');
+  if (e.type === 'user') return '👤 ' + String(e.text || '');
+  return String(e.text || '');
+}
+
+async function openSubagentModal(subId, subSnapshot) {
+  state.subModalId = subId;
+  state.subModalSub = subSnapshot || null;
+  byId('subagent-modal').hidden = false;
+  renderSubagentModal();
+  // charge l'intégralité du journal du subagent (pas seulement les dernières entrées)
+  const id = state.currentSessionId;
+  if (!id) return;
+  try {
+    const d = await api('/api/sessions/' + encodeURIComponent(id) + '/subagents?sub=' + encodeURIComponent(subId) + '&maxEntries=2000');
+    const sub = d && Array.isArray(d.subs) && d.subs[0];
+    if (sub) {
+      state.subModalSub = sub;
+      if (Array.isArray(sub.entries)) for (const e of sub.entries) subEntryPut(subId, e);
+    }
+    renderSubagentModal();
+  } catch { /* 401 géré par api() */ }
+}
+
+function closeSubagentModal() {
+  state.subModalId = null;
+  state.subModalSub = null;
+  const m = byId('subagent-modal');
+  if (m) m.hidden = true;
+}
+
+function renderSubagentModal() {
+  const subId = state.subModalId;
+  if (!subId) return;
+  const sub = (state.subs || []).find((s) => s.id === subId) || state.subModalSub || { id: subId };
+  byId('subagent-modal-title').textContent = sub.title || ('sous-agent ' + String(sub.id || '').slice(0, 12));
+  const meta = byId('subagent-modal-meta');
+  meta.replaceChildren();
+  meta.appendChild(el('span', null, (sub.running ? '● en cours' : '● terminé') + ' · ' + String(sub.id || '')));
+  if (sub.workdir) meta.appendChild(el('span', null, sub.workdir));
+  if (sub.startTime) meta.appendChild(el('span', null, 'début : ' + sub.startTime));
+  if (sub.endTime) meta.appendChild(el('span', null, 'fin : ' + sub.endTime));
+  const body = byId('subagent-modal-body');
+  body.replaceChildren();
+  const entries = subEntriesOf(sub);
+  body.appendChild(el('div', 'se-head', entries.length + ' entrée(s) — lecture seule'));
+  const frag = document.createDocumentFragment();
+  for (const e of entries.slice(-500)) {
+    frag.appendChild(el('div', 'se ' + (e.type || 'assistant'), subEntryLineFull(e)));
+  }
+  body.appendChild(frag);
+  body.scrollTop = body.scrollHeight;
 }
 
 function onSubagentToggle() {
@@ -837,8 +872,6 @@ async function loadSubagents() {
   if (!id) {
     state.subs = [];
     state.subEntries = new Map();
-    state.subExpanded = new Set();
-    state.subKnown = new Set();
     renderSubagentBar();
     return;
   }
@@ -846,11 +879,7 @@ async function loadSubagents() {
     const d = await api('/api/sessions/' + encodeURIComponent(id) + '/subagents');
     state.subs = (d && d.subs) || [];
     state.subEntries = new Map();
-    state.subKnown = new Set();
-    state.subExpanded = new Set();
     for (const sub of state.subs) {
-      state.subKnown.add(sub.id);
-      if (sub.running) state.subExpanded.add(sub.id);
       if (Array.isArray(sub.entries)) for (const e of sub.entries) subEntryPut(sub.id, e);
     }
     renderSubagentBar();
@@ -3001,6 +3030,11 @@ function wireEvents() {
   byId('team-list').addEventListener('click', onTeamListClick);
   byId('agent-rail').addEventListener('click', onAgentRailClick);
   byId('subagent-toggle').addEventListener('click', onSubagentToggle);
+  byId('subagent-modal-close').addEventListener('click', closeSubagentModal);
+  byId('subagent-modal-backdrop').addEventListener('click', closeSubagentModal);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && state.subModalId) closeSubagentModal();
+  });
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
   byId('composer-input').addEventListener('keydown', onComposerKeydown);
