@@ -687,17 +687,14 @@ button.subagent-head {
 }
 #subagent-modal-body { padding: 10px 14px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
 #subagent-modal-body .se-head { font-size: 11px; color: var(--fg-dim); margin-bottom: 2px; }
-#subagent-modal-body .se {
-  font-family: var(--mono); font-size: 12px;
-  white-space: pre-wrap; overflow-wrap: anywhere;
-  color: var(--fg-dim);
-  border-left: 2px solid var(--border);
-  padding-left: 8px;
-}
-#subagent-modal-body .se.assistant { color: var(--fg); border-left-color: var(--m3); }
-#subagent-modal-body .se.tool { color: var(--m3); }
-#subagent-modal-body .se.reasoning { color: #9a6bff; }
-#subagent-modal-body .se.user { color: var(--fg-dim); font-style: italic; }
+#subagent-modal-body .se-wrap { border-left: 2px solid var(--border); padding-left: 10px; display: flex; flex-direction: column; gap: 2px; }
+#subagent-modal-body .se-wrap.assistant { border-left-color: var(--m3); }
+#subagent-modal-body .se-wrap.tool .se { color: var(--m3); }
+#subagent-modal-body .se-wrap.reasoning .se { color: #9a6bff; }
+#subagent-modal-body .se-wrap.user .se-label { font-style: italic; }
+#subagent-modal-body .se-label { font-family: var(--mono); font-size: 10.5px; color: var(--fg-dim); }
+#subagent-modal-body .se { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-dim); }
+#subagent-modal-body .md { font-size: 13px; }
 
 /* ---------- composer en pill, centré sous la colonne de chat ---------- */
 #composer {

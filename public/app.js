@@ -804,13 +804,6 @@ function renderSubagentPanel() {
 }
 
 /* ---------- modale de détail d'un sous-agent (vue globale, lecture seule) ---------- */
-function subEntryLineFull(e) {
-  if (e.type === 'tool') return '🔧 ' + (e.name || 'outil') + (e.status ? ' (' + e.status + ')' : '');
-  if (e.type === 'reasoning') return '💭 ' + String(e.text || '');
-  if (e.type === 'user') return '👤 ' + String(e.text || '');
-  return String(e.text || '');
-}
-
 async function openSubagentModal(subId, subSnapshot) {
   state.subModalId = subId;
   state.subModalSub = subSnapshot || null;
@@ -854,7 +847,20 @@ function renderSubagentModal() {
   body.appendChild(el('div', 'se-head', entries.length + ' entrée(s) — lecture seule'));
   const frag = document.createDocumentFragment();
   for (const e of entries.slice(-500)) {
-    frag.appendChild(el('div', 'se ' + (e.type || 'assistant'), subEntryLineFull(e)));
+    const kind = e.type || 'assistant';
+    const wrap = el('div', 'se-wrap ' + kind);
+    if (kind === 'assistant' || kind === 'user') {
+      // markdown interprété via renderMarkdown (unique innerHTML, texte échappé avant tout)
+      wrap.appendChild(el('div', 'se-label', kind === 'user' ? '👤 user' : '🤖 assistant'));
+      const md = el('div', 'md');
+      renderMarkdown(md, String(e.text || ''));
+      wrap.appendChild(md);
+    } else if (kind === 'tool') {
+      wrap.appendChild(el('div', 'se', '🔧 ' + (e.name || 'outil') + (e.status ? ' (' + e.status + ')' : '')));
+    } else {
+      wrap.appendChild(el('div', 'se', '💭 ' + String(e.text || '')));
+    }
+    frag.appendChild(wrap);
   }
   body.appendChild(frag);
   body.scrollTop = body.scrollHeight;
