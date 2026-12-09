@@ -1,16 +1,22 @@
-// src/core/vibe.js — pont CLI vibe (contrat §6)
-// spawn toujours avec tableau d'args (jamais de shell string), stdout NDJSON ligne à ligne,
-// timeout SIGTERM puis SIGKILL (5 s), stderr bufferisé tronqué (64 Ko), un seul run actif par session.
+// src/core/vibe.js — pont Vibe (contrat §6) : wrapper qui délègue au pont ACP (vibe-acp,
+// streaming token-par-token, src/core/vibe-acp.js) ou au pont headless (vibe -p --output
+// streaming, ci-dessous). Choix : VIBECODEWEB_VIBE_MODE = auto (défaut : ACP si `vibe-acp
+// --version` répond, sinon headless) | acp | headless. Le headless reste donc le backup.
+// Interface commune : getVersion() / startRun(session, text, opts) / stopSession(session) /
+// hasActiveRun(session). startRun devient async (attente de la détection ACP en mode auto).
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
+import { createAcpBridge } from './vibe-acp.js';
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
 
-export function createVibeBridge({ config, store, logger, sse, audit }) {
+/* ================= Pont headless (vibe -p --output streaming) — backup ================= */
+
+function createHeadlessBridge({ config, store, logger, sse, audit }) {
   const runs = new Map(); // runId -> { child, sessionId, stopRequested, timedOut, ip }
   let versionCache = null;
 
@@ -58,7 +64,7 @@ export function createVibeBridge({ config, store, logger, sse, audit }) {
       '--max-turns', String(config.maxTurns),
       '--approval-policy', session.approvalPolicy || config.defaultApproval,
     ];
-    // /!	--model n'est accepté par vibe que pour une NOUVELLE session
+    // /!\t--model n'est accepté par vibe que pour une NOUVELLE session
     // ("Error: --model only applies to a new session") : on ne le passe pas avec --resume.
     if (session.model && !session.vibeSessionId) args.push('--model', session.model);
     if (session.agent) args.push('--agent', session.agent);
@@ -195,4 +201,45 @@ export function createVibeBridge({ config, store, logger, sse, audit }) {
   }
 
   return { getVersion, startRun, stopSession, hasActiveRun };
+}
+
+/* ================= Wrapper : choisit ACP ou headless ================= */
+
+export function createVibeBridge(ctx) {
+  const { config, logger } = ctx;
+  const headless = createHeadlessBridge(ctx);
+  const acp = createAcpBridge(ctx);
+
+  // Détection ACP lancée au boot ; en mode auto, le 1er run attend cette détection
+  const mode = config.vibeMode; // 'auto' | 'acp' | 'headless'
+  const acpReadyP = acp.detect();
+  let acpReady = mode !== 'auto';
+  acpReadyP.then((ok) => {
+    acpReady = ok;
+    logger.info(mode === 'auto'
+      ? `pont vibe : mode auto → ${ok ? 'ACP (vibe-acp, streaming token-par-token)' : 'headless (vibe-acp indisponible, backup)'} (${config.acpBin})`
+      : `pont vibe : mode forcé ${mode}`);
+  });
+
+  function pick() {
+    if (mode === 'headless') return headless;
+    if (mode === 'acp') return acp;
+    return acpReady ? acp : headless; // auto
+  }
+
+  return {
+    getVersion: () => headless.getVersion(),
+    async startRun(session, text, opts = {}) {
+      if (mode === 'auto') acpReady = await acpReadyP;
+      const bridge = pick();
+      return bridge.startRun(session, text, opts);
+    },
+    stopSession(session) {
+      if (acp.stopSession(session)) return true;
+      return headless.stopSession(session);
+    },
+    hasActiveRun(session) {
+      return acp.hasActiveRun(session) || headless.hasActiveRun(session);
+    },
+  };
 }

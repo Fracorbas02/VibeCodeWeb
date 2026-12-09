@@ -200,6 +200,7 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
   const eff = effectiveDefaults(); // addendum §11.4
   let mistralAgentId = null;
   let agentName = ''; // addendum v4 §13.3
+  let profileName = ''; // profil lié : workdir = <homeDir>/profiles/<profile>/context
   let w;
   if (kind === 'mistral') {
     // §12.4 — session mistral : workdir forcé à homeDir, agentId validé ^ag_[A-Za-z0-9_-]+$
@@ -210,6 +211,27 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
     mistralAgentId = agentId;
     w = { real: config.homeDir };
   } else {
+    // profil lié (prioritaire sur agent/workdir) : le contexte du profil devient le workdir
+    if (typeof body.profile === 'string' && body.profile.trim()) {
+      profileName = body.profile.trim();
+      if (!ID_RE.test(profileName)) {
+        return httpError(res, 400, 'bad_request', 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+      }
+      if (!fs.existsSync(path.join(config.homeDir, 'profiles', profileName, 'profile.toml'))) {
+        return httpError(res, 400, 'bad_request', `profil « ${profileName} » inconnu`);
+      }
+    }
+    if (profileName) {
+      agentName = profileName;
+      const ctxDir = path.join(config.homeDir, 'profiles', profileName, 'context');
+      try {
+        fs.mkdirSync(ctxDir, { recursive: true });
+      } catch (err) {
+        return httpError(res, 500, 'internal', `création du contexte profil impossible: ${err.message}`);
+      }
+      w = checkWorkdir(ctxDir);
+      if (w.error) return httpError(res, 400, 'bad_request', w.error);
+    } else {
     agentName =
       typeof body.agent === 'string' && body.agent.trim() ? body.agent.trim() : eff.defaultAgent || '';
     if (agentName) {
@@ -233,6 +255,7 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
         : { real: config.homeDir };
       if (w.error) return httpError(res, 400, 'bad_request', w.error);
     }
+    }
   }
   if (body.approvalPolicy !== undefined && !APPROVAL_POLICIES.includes(body.approvalPolicy)) {
     return httpError(res, 400, 'bad_request', `approvalPolicy invalide (${APPROVAL_POLICIES.join('|')})`);
@@ -249,6 +272,7 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
     model:
       typeof body.model === 'string' && body.model.trim() ? body.model.trim() : eff.defaultModel,
     agent: kind === 'mistral' ? '' : agentName, // addendum v4 §13.3 (workdir = <homeDir>/agents/<agentName> si non vide)
+    profile: kind === 'vibe' ? profileName || null : null, // profil lié (workdir = profiles/<profile>/context)
     approvalPolicy: body.approvalPolicy || eff.defaultApprovalPolicy,
     // addendum v3 §12.4
     kind,
@@ -292,7 +316,7 @@ api('DELETE', '/api/sessions/:id', ({ res, params, ip }) => {
   sendJson(res, 200, { ok: true });
 });
 
-api('POST', '/api/sessions/:id/messages', ({ res, params, body, ip }) => {
+api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
   const s = getSessionOrError(params, res);
   if (!s) return;
   const text = body && body.text;
@@ -314,7 +338,8 @@ api('POST', '/api/sessions/:id/messages', ({ res, params, body, ip }) => {
   }
   let runId;
   try {
-    runId = isMistral ? mistral.startRun(s, text, { ip }) : vibe.startRun(s, text, { ip });
+    // vibe.startRun est async (détection ACP en mode auto) ; mistral.startRun reste sync
+    runId = isMistral ? mistral.startRun(s, text, { ip }) : await vibe.startRun(s, text, { ip });
   } catch (err) {
     if (err && err.code === 'conflict') {
       return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
