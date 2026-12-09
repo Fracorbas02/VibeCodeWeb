@@ -103,6 +103,7 @@ const state = {
   projects: [],          // GET /api/projects
   currentProjectId: null,
   currentProject: null,  // détail complet du projet ouvert (GET /api/projects/:id)
+  projectMode: null,     // id du projet dans lequel on est « entré » (espace de chat scoping projet), ou null
   mistralStatus: null,   // GET /api/mistral/status
   mistralAgents: [],     // GET /api/mistral/agents
   connectors: [],        // GET /api/mistral/connectors
@@ -224,6 +225,7 @@ async function onLogout() {
   state.streamFor = null;
   state.sessions = [];
   state.teams = [];
+  state.projectMode = null;
   closeStream();
   closeTeamStream();
   showLogin();
@@ -374,7 +376,8 @@ async function bootData() {
   try { await loadSkills(); } catch { /* 401 géré par api() */ }
   fillAllSelects();
   updateModelBadge();
-  renderTeamSidebar();
+  renderProjectSidebar();
+  updateNewSessionBtn();
   renderAgentRail();
   renderAgentContextNote();
 }
@@ -414,11 +417,22 @@ async function loadSessions(selectId) {
   state.sessions = (data && data.sessions) || [];
   let want = selectId || state.currentSessionId;
   if (!want && state.sessions.length) {
-    want = [...state.sessions].sort((a, b) =>
+    // scoping projet : pré-sélectionner la plus récente DU PROJET (sans forcer si une session
+    // courante existe déjà, même hors projet — on la laisse telle quelle)
+    const pool = state.projectMode
+      ? state.sessions.filter((s) => s.projectId === state.projectMode)
+      : state.sessions;
+    const src = pool.length ? pool : state.sessions;
+    want = [...src].sort((a, b) =>
       String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0].id;
   }
   renderSessionList();
   if (want && state.streamFor !== want) await selectSession(want);
+}
+
+function projectNameOf(pid) {
+  const p = (state.projects || []).find((x) => x.id === pid);
+  return (p && p.name) || pid || '';
 }
 
 function renderSessionList() {
@@ -427,10 +441,15 @@ function renderSessionList() {
   const q = state.sessionFilter.trim().toLowerCase();
   const sorted = [...state.sessions].sort((a, b) =>
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
-  const visible = sorted.filter((s) =>
-    !q || String(s.title || '').toLowerCase().includes(q) || String(s.id).includes(q));
+  const visible = sorted.filter((s) => {
+    if (state.projectMode && s.projectId !== state.projectMode) return false; // scoping projet
+    return !q || String(s.title || '').toLowerCase().includes(q) || String(s.id).includes(q);
+  });
   if (!visible.length) {
-    ul.appendChild(el('li', 'empty', state.sessions.length ? 'Aucun résultat.' : 'Aucune session.'));
+    const msg = state.projectMode
+      ? 'Aucune conversation dans ce projet.'
+      : (state.sessions.length ? 'Aucun résultat.' : 'Aucune session.');
+    ul.appendChild(el('li', 'empty', msg));
     return;
   }
   for (const s of visible) {
@@ -443,6 +462,7 @@ function renderSessionList() {
     meta.appendChild(el('span', 's-date', fmtRel(s.updatedAt || s.createdAt)));
     if (s.kind === 'mistral') meta.appendChild(el('span', 'badge mistral', 'mistral · ' + (s.mistralAgentId || '')));
     if (s.activeRunId) meta.appendChild(el('span', 'badge run', '● run en cours'));
+    if (s.projectId && !state.projectMode) meta.appendChild(el('span', 'badge project', '📁 ' + projectNameOf(s.projectId)));
     btn.appendChild(meta);
     li.appendChild(btn);
     const del = el('button', 'del', '✕');
@@ -560,7 +580,15 @@ async function onAgentRailClick(ev) {
   }
 }
 
+function updateNewSessionBtn() {
+  const btn = byId('new-session-btn');
+  if (btn) btn.textContent = state.projectMode ? '+ Nouvelle conversation' : '+ Nouveau chat';
+}
+
 async function onNewSession() {
+  // En scoping projet, « + Nouvelle conversation » ouvre la modale à 3 choix
+  // (POST /api/projects/:id/conversations) au lieu de POST /api/sessions.
+  if (state.projectMode) { openConvModal(); return; }
   const btn = byId('new-session-btn');
   btn.disabled = true;
   try {
@@ -574,6 +602,108 @@ async function onNewSession() {
     if (e.status !== 401) banner(e.message, true);
   } finally {
     btn.disabled = false;
+  }
+}
+
+/* ---------- scoping projet (espace de chat d'un projet) ---------- */
+
+// Entre dans le projet : l'UI chat devient scoping projet (liste filtrée, badge, bouton renommé).
+async function enterProjectChat(id) {
+  state.projectMode = id;
+  renderProjectSidebar();
+  updateNewSessionBtn();
+  renderSessionList();
+  renderChatBadges();
+  if (location.hash !== '#/chat') location.hash = '#/chat';
+  else await loadChatView();
+}
+
+// Quitte le scoping projet : retour à la liste de toutes les conversations.
+function exitProjectMode() {
+  state.projectMode = null;
+  renderProjectSidebar();
+  updateNewSessionBtn();
+  renderSessionList();
+  renderChatBadges();
+}
+
+// Demande explicite d'ouvrir les réglages d'un projet (badge 📁 du chat) :
+// consommée une fois par loadTeamsView (qui sinon affiche la liste des projets).
+let pendingProjectDetailId = null;
+function goToProjectSettings(id) {
+  if (!id) return;
+  pendingProjectDetailId = id;
+  if (location.hash !== '#/teams') location.hash = '#/teams';
+  else loadTeamsView();
+}
+
+/* ---------- modale « Nouvelle conversation » (projet) ---------- */
+
+function openConvModal() {
+  const modal = byId('conv-modal');
+  if (!modal) return;
+  const p = (state.projects || []).find((x) => x.id === state.projectMode) || state.currentProject || {};
+  const members = (Array.isArray(p.members) && p.members.length)
+    ? p.members
+    : (state.profiles || []).map((x) => x.name);
+  const opts = members.map((m) => {
+    const prof = (state.profiles || []).find((x) => x.name === m);
+    return { value: m, label: ((prof && (prof.displayName || prof.name)) || m) };
+  });
+  fillSelect(byId('conv-agent'), opts, (opts[0] && opts[0].value) || '');
+  byId('conv-form').reset();
+  onConvTypeChange();
+  modal.hidden = false;
+  const first = byId('conv-first');
+  if (first) first.focus();
+}
+
+function closeConvModal() {
+  const modal = byId('conv-modal');
+  if (modal) modal.hidden = true;
+}
+
+function onConvTypeChange() {
+  const checked = document.querySelector('input[name="conv-type"]:checked');
+  const isAgent = !!checked && checked.value === 'agent';
+  const lab = byId('conv-agent-label');
+  const sel = byId('conv-agent');
+  if (lab) lab.hidden = !isAgent;
+  if (sel) sel.hidden = !isAgent;
+}
+
+async function onConvSubmit(ev) {
+  ev.preventDefault();
+  const id = state.projectMode;
+  if (!id) return;
+  const checked = document.querySelector('input[name="conv-type"]:checked');
+  const type = (checked && checked.value) || 'default';
+  const body = { type };
+  if (type === 'agent') body.agent = byId('conv-agent').value;
+  const firstRaw = byId('conv-first').value;
+  if (firstRaw.trim()) body.firstMessage = firstRaw;
+  try {
+    const data = await api('/api/projects/' + encodeURIComponent(id) + '/conversations',
+      { method: 'POST', body });
+    closeConvModal();
+    if (data && data.session) {
+      await loadSessions(data.session.id);
+      if (state.currentSessionId !== data.session.id) await selectSession(data.session.id);
+      if (location.hash !== '#/chat') location.hash = '#/chat';
+      else route();
+      if (data.firstMessage) {
+        const input = byId('composer-input');
+        input.value = data.firstMessage;
+        autoResize();
+      }
+      banner('Conversation créée dans le projet.', false);
+    } else if (data && data.team) {
+      if (location.hash !== '#/teams') location.hash = '#/teams';
+      openTeam(data.team.id);
+      banner('Équipe créée dans le projet.', false);
+    }
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
   }
 }
 
@@ -601,12 +731,25 @@ async function deleteSession(id) {
   }
 }
 
-/* badges de la conversation courante (kind, agent, modèle, approbation, workdir) */
+/* badges de la conversation courante (kind, agent, modèle, approbation, workdir)
+ * + en scoping projet : badge « 📁 <projet> » (→ réglages du projet) et bouton « × » (quitter) */
 function renderChatBadges() {
   const box = byId('chat-badges');
   if (!box) return;
-  const s = state.currentSession;
   box.replaceChildren();
+  if (state.projectMode) {
+    const pb = el('button', 'badge project', '📁 ' + projectNameOf(state.projectMode));
+    pb.type = 'button';
+    pb.title = 'Réglages du projet (contexte, membres, conversations…)';
+    pb.addEventListener('click', () => goToProjectSettings(state.projectMode));
+    box.appendChild(pb);
+    const xb = el('button', 'badge project-exit', '×');
+    xb.type = 'button';
+    xb.title = 'Quitter le projet (retour à toutes les conversations)';
+    xb.addEventListener('click', exitProjectMode);
+    box.appendChild(xb);
+  }
+  const s = state.currentSession;
   if (!s) return;
   if (s.kind === 'mistral') {
     const a = (state.mistralAgents || []).find((x) => x.id === s.mistralAgentId);
@@ -1586,32 +1729,34 @@ function memberLabel(m, idx) {
   return m.label || m.name || m.agent || m.agentId || ('Membre ' + (idx + 1));
 }
 
-function renderTeamSidebar() {
-  const ul = byId('team-list');
+// Sidebar « PROJETS » : liste des projets, cliquables → on entre dans le projet (espace de chat).
+function renderProjectSidebar() {
+  const ul = byId('project-list');
+  if (!ul) return;
   ul.replaceChildren();
-  if (!state.teams.length) {
+  if (!state.projects.length) {
     ul.appendChild(el('li', 'empty', 'Aucun projet.'));
     return;
   }
-  for (const t of [...state.teams].sort((a, b) =>
+  for (const p of [...state.projects].sort((a, b) =>
     String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))) {
     const li = el('li');
-    const btn = el('button', 'session-item team-item' + (t.id === state.currentTeamId ? ' active' : ''));
+    const btn = el('button', 'session-item project-item' + (p.id === state.projectMode ? ' active' : ''));
     btn.type = 'button';
-    btn.dataset.id = t.id;
-    btn.appendChild(el('span', 's-title', t.name));
+    btn.dataset.id = p.id;
+    btn.title = 'Ouvrir « ' + p.name + ' » (espace de chat du projet)';
+    btn.appendChild(el('span', 's-title', p.name));
     const meta = el('span', 's-meta');
-    meta.appendChild(el('span', 'badge st-' + (t.status || 'idle'), TEAM_STATUS_LABEL[t.status] || t.status || 'idle'));
-    meta.appendChild(el('span', 's-date', (t.members || []).length + ' membre(s)'));
+    meta.appendChild(el('span', 's-date', (p.members || []).length + ' membre(s)'));
     btn.appendChild(meta);
     li.appendChild(btn);
-    const del = el('button', 'del', '✕');
-    del.type = 'button';
-    del.dataset.id = t.id;
-    del.title = 'Supprimer le projet';
-    li.appendChild(del);
     ul.appendChild(li);
   }
+}
+
+function onProjectSidebarClick(ev) {
+  const item = ev.target.closest('button.project-item');
+  if (item) enterProjectChat(item.dataset.id);
 }
 
 function renderTeamCards() {
@@ -1693,7 +1838,7 @@ async function onTeamSubmit(ev) {
     ev.target.reset();
     byId('team-maxrounds').value = '6';
     await loadTeams();
-    renderTeamSidebar();
+    renderProjectSidebar();
     renderTeamCards();
     fillTeamMembers();
     banner('Projet créé.', false);
@@ -1713,7 +1858,7 @@ async function deleteTeam(id) {
       showTeamListView();
     }
     await loadTeams();
-    renderTeamSidebar();
+    renderProjectSidebar();
     renderTeamCards();
     banner('Projet supprimé.', false);
   } catch (e) {
@@ -1721,19 +1866,9 @@ async function deleteTeam(id) {
   }
 }
 
-function onTeamListClick(ev) {
-  const del = ev.target.closest('button.del');
-  if (del) { ev.preventDefault(); deleteTeam(del.dataset.id); return; }
-  const item = ev.target.closest('button.team-item');
-  if (item) {
-    if (location.hash !== '#/teams') location.hash = '#/teams';
-    openTeam(item.dataset.id);
-  }
-}
-
 function showTeamListView() {
   // la « liste » de la vue Projets est désormais la liste des projets ;
-  // #team-view ne sert plus que pour les runs des prompts « équipe ».
+  // #team-view ne sert plus que pour les conversations « équipe » d'un projet.
   byId('project-list-view').hidden = false;
   byId('project-view').hidden = true;
   byId('team-view').hidden = true;
@@ -1777,7 +1912,7 @@ async function openTeam(id) {
   state.teamKeys = new Set();
   for (const te of t.transcript || []) renderTeamEntry(te);
   updateTeamRunButtons(t.status);
-  renderTeamSidebar();
+  renderProjectSidebar();
   openTeamStream(id);
 }
 
@@ -1796,7 +1931,7 @@ async function refreshTeamQuiet() {
     setTeamStatusBadge(t.status || 'idle');
     updateTeamRunButtons(t.status);
     for (const te of t.transcript || []) renderTeamEntry(te);
-    renderTeamSidebar();
+    renderProjectSidebar();
     renderTeamCards();
   } catch { /* 401 géré */ }
 }
@@ -1846,7 +1981,7 @@ function openTeamStream(id) {
     updateTeamRunButtons(st.state);
     if (st.state !== 'running') {
       refreshTeamQuiet();
-      loadTeams().then(() => { renderTeamSidebar(); renderTeamCards(); }).catch(() => {});
+      loadTeams().then(() => { renderProjectSidebar(); renderTeamCards(); }).catch(() => {});
       if (st.state === 'error') banner('Exécution du projet terminée en erreur.', true);
       else if (st.state === 'stopped') banner('Exécution du projet interrompue.', false);
     }
@@ -1888,30 +2023,25 @@ async function loadTeamsView() {
   try {
     await loadTeams();
     try { await loadMistralAgentsQuiet(); } catch { /* 401 géré par api() */ }
-    renderTeamSidebar();
     await loadProjects();
+    renderProjectSidebar();
     renderProjectCards();
     fillProjectMembers('project-members', []);
     fillProfileSelects(['project-default-profile', 'set-profile'], (state.settings && state.settings.defaultProfile) || '');
-    if (state.currentTeamId) {
-      const stillThere = state.teams.some((t) => t.id === state.currentTeamId);
-      if (stillThere) { await openTeam(state.currentTeamId); return; }
-      state.currentTeamId = null;
-      closeTeamStream();
+    // Demande explicite d'ouvrir les réglages d'un projet (badge 📁 du chat) :
+    if (pendingProjectDetailId) {
+      const pid = pendingProjectDetailId;
+      pendingProjectDetailId = null;
+      if (state.projects.some((p) => p.id === pid)) { await openProject(pid); return; }
     }
-    if (state.currentProjectId) {
-      const stillThere = state.projects.some((p) => p.id === state.currentProjectId);
-      if (stillThere) { await openProject(state.currentProjectId); return; }
-      state.currentProjectId = null;
-      state.currentProject = null;
-    }
+    // Sinon : toujours afficher la LISTE des projets (pas de réouverture auto du projet/team courant).
     showProjectListView();
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
 }
 
-/* ---------- projets (dossiers ~/.vibecodeweb/projects/<id>/ : contexte + prompts) ---------- */
+/* ---------- projets (dossiers ~/.vibecodeweb/projects/<id>/ : contexte + conversations) ---------- */
 
 async function loadProjects() {
   try {
@@ -1937,18 +2067,24 @@ function renderProjectCards() {
     const head = el('div', 'card-head');
     head.appendChild(el('strong', null, p.name));
     if (p.objective) head.appendChild(el('span', 'dim', truncate(p.objective, 100)));
-    head.appendChild(el('span', 'dim small',
-      (p.members || []).length + ' membre(s) · ' + (p.promptCount || 0) + ' prompt(s)'));
+    head.appendChild(el('span', 'dim small', (p.members || []).length + ' membre(s)'));
     const btns = el('div', 'btn-row');
     const open = el('button', 'primary', 'Ouvrir');
     open.type = 'button';
     open.dataset.action = 'open';
     open.dataset.id = p.id;
+    open.title = 'Entrer dans le projet (espace de chat)';
+    const settings = el('button', null, 'Réglages');
+    settings.type = 'button';
+    settings.dataset.action = 'settings';
+    settings.dataset.id = p.id;
+    settings.title = 'Réglages du projet (contexte, membres, conversations…)';
     const del = el('button', 'danger', 'Supprimer');
     del.type = 'button';
     del.dataset.action = 'delete';
     del.dataset.id = p.id;
     btns.appendChild(open);
+    btns.appendChild(settings);
     btns.appendChild(del);
     head.appendChild(btns);
     card.appendChild(head);
@@ -1962,7 +2098,8 @@ function renderProjectCards() {
 function onProjectListClick(ev) {
   const b = ev.target.closest('button[data-action]');
   if (!b) return;
-  if (b.dataset.action === 'open') openProject(b.dataset.id);
+  if (b.dataset.action === 'open') enterProjectChat(b.dataset.id);      // entrer dans le projet (chat)
+  else if (b.dataset.action === 'settings') openProject(b.dataset.id);  // page de réglages du projet
   else if (b.dataset.action === 'delete') deleteProject(b.dataset.id);
 }
 
@@ -2025,6 +2162,7 @@ async function onProjectSubmit(ev) {
     fillProjectMembers('project-members', []);
     await loadProjects();
     renderProjectCards();
+    renderProjectSidebar();
     banner('Projet créé.', false);
     const p = data && data.project;
     if (p && p.id) openProject(p.id);
@@ -2055,9 +2193,13 @@ async function openProject(id) {
   byId('project-ctx-agents').value = p.agentsMd || '';
   byId('project-ctx-todo').value = p.todo || '';
   byId('project-ctx-done').value = p.done || '';
-  fillPromptAgentSelect();
-  onPromptTypeChange();
-  renderPromptList();
+  // rafraîchir la liste des sessions (sans rien sélectionner) pour alimenter les conversations du projet
+  try {
+    const sd = await api('/api/sessions');
+    state.sessions = (sd && sd.sessions) || [];
+    renderSessionList();
+  } catch { /* 401 géré par api() */ }
+  renderProjectConvList();
   showProjectDetailView();
 }
 
@@ -2082,6 +2224,8 @@ async function onProjectSave() {
     banner('Projet enregistré.', false);
     await loadProjects();
     renderProjectCards();
+    renderProjectSidebar();
+    if (state.projectMode === id) renderChatBadges(); // le nom du projet peut avoir changé
     openProject(id); // re-charger le détail
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
@@ -2089,7 +2233,7 @@ async function onProjectSave() {
 }
 
 async function deleteProject(id) {
-  if (!confirm('Supprimer ce projet, son dossier et ses prompts ?')) return;
+  if (!confirm('Supprimer ce projet et son dossier ?')) return;
   try {
     await api('/api/projects/' + encodeURIComponent(id), { method: 'DELETE' });
     if (state.currentProjectId === id) {
@@ -2097,138 +2241,73 @@ async function deleteProject(id) {
       state.currentProject = null;
       showProjectListView();
     }
+    if (state.projectMode === id) exitProjectMode(); // on était scoping ce projet
     await loadProjects();
     renderProjectCards();
+    renderProjectSidebar();
     banner('Projet supprimé.', false);
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
 }
 
-function renderPromptList() {
-  const box = byId('prompt-list');
+// Conversations (sessions) + équipes du projet ouvert en réglages.
+function renderProjectConvList() {
+  const box = byId('project-conv-list');
   if (!box) return;
   box.replaceChildren();
-  const project = state.currentProject || {};
-  const prompts = project.prompts || [];
-  if (!prompts.length) {
-    box.appendChild(el('p', 'empty', 'Aucun prompt pour ce projet — ajoutez-en un ci-dessous.'));
+  const id = state.currentProjectId;
+  if (!id) return;
+  const convs = [...state.sessions]
+    .filter((s) => s.projectId === id)
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  const teams = [...state.teams]
+    .filter((t) => t.projectId === id)
+    .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+  if (!convs.length && !teams.length) {
+    box.appendChild(el('p', 'empty',
+      'Aucune conversation dans ce projet — ouvrez-le dans le chat et créez-en une (« + Nouvelle conversation »).'));
     return;
   }
-  for (const pr of prompts) {
-    const card = el('div', 'card prompt-card');
+  for (const s of convs) {
+    const card = el('div', 'card conv-card');
     const head = el('div', 'card-head');
-    head.appendChild(el('strong', null, pr.name));
-    let badgeCls, badgeTxt;
-    if (pr.type === 'agent') { badgeCls = 'badge pt-agent'; badgeTxt = 'Agent : ' + (pr.agent || ''); }
-    else if (pr.type === 'team') { badgeCls = 'badge pt-team'; badgeTxt = 'Équipe'; }
-    else { badgeCls = 'badge pt-default'; badgeTxt = 'Par défaut'; }
+    head.appendChild(el('strong', null, s.title || 'Conversation sans titre'));
+    let badgeCls = 'badge pt-default';
+    let badgeTxt = 'par défaut';
+    if (s.mode === 'agent') { badgeCls = 'badge pt-agent'; badgeTxt = 'agent · ' + (s.agent || s.profile || ''); }
+    else if (s.mode === 'team') { badgeCls = 'badge pt-team'; badgeTxt = 'équipe'; }
     head.appendChild(el('span', badgeCls, badgeTxt));
-    head.appendChild(el('span', 'dim', truncate(pr.content || '', 120)));
+    head.appendChild(el('span', 'dim small', fmtRel(s.updatedAt || s.createdAt)));
     const btns = el('div', 'btn-row');
     const open = el('button', 'primary', 'Ouvrir');
     open.type = 'button';
-    open.dataset.action = 'open';
-    open.dataset.id = pr.id;
-    const del = el('button', 'danger', 'Supprimer');
-    del.type = 'button';
-    del.dataset.action = 'delete';
-    del.dataset.id = pr.id;
+    open.addEventListener('click', async () => {
+      await enterProjectChat(id);
+      await selectSession(s.id);
+      renderSessionList();
+    });
     btns.appendChild(open);
-    btns.appendChild(del);
     head.appendChild(btns);
     card.appendChild(head);
     box.appendChild(card);
   }
-}
-
-function onPromptListClick(ev) {
-  const b = ev.target.closest('button[data-action]');
-  if (!b) return;
-  if (b.dataset.action === 'open') openPrompt(b.dataset.id);
-  else if (b.dataset.action === 'delete') deletePrompt(b.dataset.id);
-}
-
-function onPromptTypeChange() {
-  const typeSel = byId('prompt-type');
-  if (!typeSel) return;
-  const isAgent = typeSel.value === 'agent';
-  byId('prompt-agent-label').hidden = !isAgent;
-  byId('prompt-agent').hidden = !isAgent;
-}
-
-function fillPromptAgentSelect() {
-  const sel = byId('prompt-agent');
-  if (!sel) return;
-  const project = state.currentProject || {};
-  const members = (Array.isArray(project.members) && project.members.length)
-    ? project.members
-    : (state.profiles || []).map((p) => p.name);
-  const opts = members.map((m) => {
-    const prof = (state.profiles || []).find((x) => x.name === m);
-    return { value: m, label: (prof && prof.displayName) || m };
-  });
-  fillSelect(sel, opts, sel.value || (opts[0] && opts[0].value) || '');
-}
-
-async function onPromptSubmit(ev) {
-  ev.preventDefault();
-  const id = state.currentProjectId;
-  if (!id) return;
-  const name = byId('prompt-name').value.trim();
-  const type = byId('prompt-type').value;
-  const content = byId('prompt-content').value;
-  if (!name) { banner('Le nom du prompt est requis.', true); return; }
-  if (!content.trim()) { banner('Le contenu du prompt est requis.', true); return; }
-  const body = { name, type, content };
-  if (type === 'agent') body.agent = byId('prompt-agent').value;
-  try {
-    await api('/api/projects/' + encodeURIComponent(id) + '/prompts', { method: 'POST', body });
-    ev.target.reset();
-    onPromptTypeChange();
-    banner('Prompt ajouté.', false);
-    openProject(id); // re-charger le détail (liste des prompts)
-  } catch (e) {
-    if (e.status !== 401) banner(e.message, true);
-  }
-}
-
-async function deletePrompt(pid) {
-  const id = state.currentProjectId;
-  if (!id || !pid) return;
-  if (!confirm('Supprimer ce prompt ?')) return;
-  try {
-    await api('/api/projects/' + encodeURIComponent(id) + '/prompts/' + encodeURIComponent(pid),
-      { method: 'DELETE' });
-    banner('Prompt supprimé.', false);
-    openProject(id); // re-charger
-  } catch (e) {
-    if (e.status !== 401) banner(e.message, true);
-  }
-}
-
-async function openPrompt(pid) {
-  const project = state.currentProject || {};
-  const prompt = (project.prompts || []).find((x) => x.id === pid);
-  const id = state.currentProjectId;
-  if (!prompt || !id) return;
-  try {
-    const data = await api('/api/projects/' + encodeURIComponent(id) + '/prompts/' + encodeURIComponent(pid) + '/chat',
-      { method: 'POST', body: {} });
-    if (data && data.session) {
-      await loadSessions(data.session.id);
-      if (location.hash !== '#/chat') location.hash = '#/chat';
-      else route();
-      const input = byId('composer-input');
-      input.value = prompt.content || '';
-      autoResize(); // textarea du composer : autoresize si dispo
-      banner('Chat ouvert — prompt « ' + prompt.name + ' » pré-rempli dans le composer.', false);
-    } else if (data && data.team) {
-      if (location.hash !== '#/teams') location.hash = '#/teams';
-      openTeam(data.team.id);
-    }
-  } catch (e) {
-    if (e.status !== 401) banner(e.message, true);
+  for (const t of teams) {
+    const card = el('div', 'card conv-card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, t.name || 'Équipe'));
+    head.appendChild(el('span', 'badge pt-team', 'équipe'));
+    head.appendChild(el('span', 'badge st-' + (t.status || 'idle'), TEAM_STATUS_LABEL[t.status] || t.status || 'idle'));
+    head.appendChild(el('span', 'dim small', fmtRel(t.updatedAt || t.createdAt)));
+    const btns = el('div', 'btn-row');
+    const open = el('button', 'primary', 'Ouvrir');
+    open.type = 'button';
+    open.addEventListener('click', () => openTeam(t.id));
+    btns.appendChild(open);
+    head.appendChild(btns);
+    card.appendChild(head);
+    card.appendChild(el('p', 'dim', truncate(t.task || '', 160)));
+    box.appendChild(card);
   }
 }
 
@@ -3386,13 +3465,17 @@ function wireEvents() {
   byId('new-session-btn').addEventListener('click', onNewSession);
   byId('session-search').addEventListener('input', onSessionSearch);
   byId('session-list').addEventListener('click', onSessionListClick);
-  byId('team-list').addEventListener('click', onTeamListClick);
+  const projectSidebarList = byId('project-list');
+  if (projectSidebarList) projectSidebarList.addEventListener('click', onProjectSidebarClick);
   byId('agent-rail').addEventListener('click', onAgentRailClick);
   byId('subagent-toggle').addEventListener('click', onSubagentToggle);
   byId('subagent-modal-close').addEventListener('click', closeSubagentModal);
   byId('subagent-modal-backdrop').addEventListener('click', closeSubagentModal);
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && state.subModalId) closeSubagentModal();
+    if (ev.key !== 'Escape') return;
+    if (state.subModalId) closeSubagentModal();
+    const convModal = byId('conv-modal');
+    if (convModal && !convModal.hidden) closeConvModal();
   });
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
@@ -3404,11 +3487,11 @@ function wireEvents() {
   // #team-form a disparu du HTML (remplacé par #project-form) : liaison gardée si présent
   const teamForm = byId('team-form');
   if (teamForm) teamForm.addEventListener('submit', onTeamSubmit);
-  byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderTeamSidebar(); });
+  byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderProjectSidebar(); });
   byId('team-run-btn').addEventListener('click', onTeamRun);
   byId('team-stop-btn').addEventListener('click', onTeamStop);
   byId('team-delete-btn').addEventListener('click', () => { if (state.currentTeamId) deleteTeam(state.currentTeamId); });
-  // projets (liste + détail + prompts)
+  // projets (liste + réglages + conversations)
   const projectForm = byId('project-form');
   if (projectForm) projectForm.addEventListener('submit', onProjectSubmit);
   const projectBack = byId('project-back');
@@ -3423,12 +3506,20 @@ function wireEvents() {
   if (projectDeleteBtn) projectDeleteBtn.addEventListener('click', () => { if (state.currentProjectId) deleteProject(state.currentProjectId); });
   const projectCards = byId('project-cards');
   if (projectCards) projectCards.addEventListener('click', onProjectListClick);
-  const promptForm = byId('prompt-form');
-  if (promptForm) promptForm.addEventListener('submit', onPromptSubmit);
-  const promptType = byId('prompt-type');
-  if (promptType) promptType.addEventListener('change', onPromptTypeChange);
-  const promptList = byId('prompt-list');
-  if (promptList) promptList.addEventListener('click', onPromptListClick);
+  // modale « Nouvelle conversation » (scoping projet)
+  const convForm = byId('conv-form');
+  if (convForm) {
+    convForm.addEventListener('submit', onConvSubmit);
+    convForm.addEventListener('change', (ev) => {
+      if (ev.target && ev.target.name === 'conv-type') onConvTypeChange();
+    });
+  }
+  const convClose = byId('conv-modal-close');
+  if (convClose) convClose.addEventListener('click', closeConvModal);
+  const convBackdrop = byId('conv-modal-backdrop');
+  if (convBackdrop) convBackdrop.addEventListener('click', closeConvModal);
+  const convCancel = byId('conv-cancel');
+  if (convCancel) convCancel.addEventListener('click', closeConvModal);
   // profils
   byId('profile-new').addEventListener('click', onProfileNew);
   byId('profile-cancel').addEventListener('click', profileFormReset);

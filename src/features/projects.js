@@ -1,5 +1,5 @@
 /**
- * src/features/projects.js — Projets = dossiers de travail avec contexte et prompts (auto-chargée).
+ * src/features/projects.js — Projets = dossiers de travail avec contexte et conversations (auto-chargée).
  *
  * Un projet = un dossier dans <homeDir>/projects/<id>/ (~/.vibecodeweb/projects/<id>/) :
  *   project.json    index persisté aussi dans data/projects.json (store) :
@@ -9,26 +9,22 @@
  *                   sessions du projet = ce dossier (include_project_context)
  *   TODO.md         « à faire »  (suivi du projet, visible des agents)
  *   DONE.md         « fait »     (ce qui a été livré)
- *   prompts/<pid>.json  prompts enregistrés du projet :
- *                   { id, name, type:'default'|'agent'|'team', agent?, content, createdAt, updatedAt }
  *
- * Types de prompt → type de conversation ouverte :
- *   default → session chat avec le profil par défaut du projet (ou celui de l'utilisateur)
- *   agent   → session chat avec un agent (profil) spécifique
- *   team    → équipe (teams.js) avec tous les membres du projet, task = contenu du prompt,
- *             contexte du projet injecté dans le prompt d'orchestration (team.projectContext)
+ * Une conversation du projet = une session chat (workdir = dossier du projet) ou une
+ * équipe (teams.js), avec session/team.projectId = id du projet. Types de conversation :
+ *   default → session avec le profil par défaut du projet (ou celui de l'utilisateur)
+ *   agent   → session avec un agent (profil) spécifique
+ *   team    → équipe avec tous les membres du projet, contexte du projet injecté
+ *             dans le prompt d'orchestration (team.projectContext)
  *
  * Routes (kit mcp.js : auth + CSRF + audit) :
- *   GET    /api/projects                              → { projects:[…index + promptCount] }
+ *   GET    /api/projects                              → { projects:[…index] }
  *   POST   /api/projects                              → 201 { project } (dossier + fichiers créés)
- *   GET    /api/projects/:id                          → { project } détail complet (AGENTS.md/TODO/DONE/prompts)
+ *   GET    /api/projects/:id                          → { project } détail complet (AGENTS.md/TODO/DONE)
  *   PUT    /api/projects/:id                          → 200 { project } (champs + fichiers contexte édités)
  *   DELETE /api/projects/:id                          → { ok:true } (dossier supprimé, teams liées supprimées)
- *   POST   /api/projects/:id/prompts                  → 201 { prompt }
- *   PUT    /api/projects/:id/prompts/:pid             → 200 { prompt }
- *   DELETE /api/projects/:id/prompts/:pid             → { ok:true }
- *   POST   /api/projects/:id/prompts/:pid/chat        → 201 { session, prompt } (default/agent)
- *                                                  ou 201 { team, prompt }     (team)
+ *   POST   /api/projects/:id/conversations            → 201 { session, firstMessage? } (default/agent)
+ *                                                  ou 201 { team, firstMessage? }     (team)
  *
  * Sécurité : id = RE_ID, realpath + contrôle de préfixe sous <homeDir>/projects, écritures
  * atomiques tmp+rename mode 0600, membres/defaultProfile/agent = profils existants uniquement,
@@ -49,7 +45,7 @@ import {
 } from './mcp.js';
 
 const RE_PROJECT_NAME = /^[\p{L}\p{N}_ .-]{1,80}$/u;
-const PROMPT_TYPES = ['default', 'agent', 'team'];
+const CONV_TYPES = ['default', 'agent', 'team'];
 const MAX = {
   description: 500,
   objective: 4000,
@@ -57,8 +53,7 @@ const MAX = {
   agentsMd: 20000,
   todo: 20000,
   done: 20000,
-  promptName: 80,
-  promptContent: 20000,
+  firstMessage: 20000,
   members: 16,
 };
 
@@ -82,10 +77,6 @@ function projectDir(ctx, id) {
     throw new HttpError(403, 'forbidden', 'chemin de projet hors de la racine autorisée');
   }
   return real;
-}
-
-function promptsDir(ctx, id) {
-  return path.join(projectDir(ctx, id), 'prompts');
 }
 
 async function writeAtomic(file, content) {
@@ -113,44 +104,15 @@ function readProfileLite(ctx, name) {
 
 /* ================= index + lecture ================= */
 
-function listPromptFiles(ctx, id) {
-  try {
-    return fs.readdirSync(promptsDir(ctx, id)).filter((f) => f.endsWith('.json')).sort();
-  } catch { return []; }
-}
-
-function readPrompt(ctx, id, pid) {
-  if (typeof pid !== 'string' || !RE_ID.test(pid)) throw new HttpError(400, 'bad_request', 'promptId invalide');
-  const pdir = fs.realpathSync(promptsDir(ctx, id));
-  let real;
-  try {
-    real = fs.realpathSync(path.join(pdir, `${pid}.json`));
-  } catch {
-    throw new HttpError(404, 'not_found', 'prompt inconnu');
-  }
-  if (!real.startsWith(pdir + path.sep)) {
-    throw new HttpError(403, 'forbidden', 'prompt hors du dossier autorisé');
-  }
-  try {
-    return JSON.parse(fs.readFileSync(real, 'utf8'));
-  } catch {
-    throw new HttpError(500, 'internal', 'prompt illisible');
-  }
-}
-
 function readProjectFull(ctx, index) {
   const dir = projectDir(ctx, index.id);
   if (!dir) throw new HttpError(404, 'not_found', `projet « ${index.id} » introuvable`);
-  const prompts = listPromptFiles(ctx, index.id).map((f) => {
-    try { return JSON.parse(fs.readFileSync(path.join(dir, 'prompts', f), 'utf8')); } catch { return null; }
-  }).filter(Boolean).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   return {
     ...index,
     path: dir,
     agentsMd: readSafe(path.join(dir, 'AGENTS.md')),
     todo: readSafe(path.join(dir, 'TODO.md')),
     done: readSafe(path.join(dir, 'DONE.md')),
-    prompts,
   };
 }
 
@@ -208,34 +170,26 @@ function validateProjectPayload(ctx, body, { partial = false } = {}) {
   return out;
 }
 
-function validatePromptPayload(ctx, body, { partial = false } = {}) {
+function validateConversationPayload(ctx, body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
   }
-  const out = {};
-  if (!partial || body.name !== undefined) {
-    const name = strField(body.name, MAX.promptName, 'name');
-    if (!name || !RE_PROJECT_NAME.test(name)) {
-      throw new HttpError(400, 'bad_request', 'name invalide (attendu ^[\\p{L}\\p{N}_ .-]{1,80}$)');
-    }
-    out.name = name;
+  if (!CONV_TYPES.includes(body.type)) {
+    throw new HttpError(400, 'bad_request', `type invalide (${CONV_TYPES.join('|')})`);
   }
-  if (!partial || body.type !== undefined) {
-    if (!PROMPT_TYPES.includes(body.type)) {
-      throw new HttpError(400, 'bad_request', `type invalide (${PROMPT_TYPES.join('|')})`);
-    }
-    out.type = body.type;
-  }
-  if (body.agent !== undefined) {
-    if (body.agent !== null && body.agent !== '' && (typeof body.agent !== 'string' || !RE_ID.test(body.agent.trim()) || !profileExists(ctx, body.agent.trim()))) {
+  const out = { type: body.type };
+  if (body.agent !== undefined && body.agent !== null && body.agent !== '') {
+    if (typeof body.agent !== 'string' || !RE_ID.test(body.agent.trim()) || !profileExists(ctx, body.agent.trim())) {
       throw new HttpError(400, 'bad_request', 'agent invalide (profil existant requis)');
     }
-    out.agent = body.agent ? body.agent.trim() : '';
+    out.agent = body.agent.trim();
   }
-  if (!partial || body.content !== undefined) {
-    const content = strField(body.content, MAX.promptContent, 'content');
-    if (!content) throw new HttpError(400, 'bad_request', 'content requis (chaîne non vide)');
-    out.content = content;
+  if (out.type === 'agent' && !out.agent) {
+    throw new HttpError(400, 'bad_request', 'agent requis pour une conversation de type « agent »');
+  }
+  if (body.firstMessage !== undefined && body.firstMessage !== null && body.firstMessage !== '') {
+    const fm = strField(body.firstMessage, MAX.firstMessage, 'firstMessage');
+    if (fm) out.firstMessage = fm;
   }
   return out;
 }
@@ -252,7 +206,7 @@ const AGENTS_MD_TEMPLATE = (p) =>
 
 async function createProjectDir(ctx, index) {
   const dir = path.join(projectsRoot(ctx), index.id);
-  fs.mkdirSync(path.join(dir, 'prompts'), { recursive: true });
+  fs.mkdirSync(dir, { recursive: true });
   await writeAtomic(path.join(dir, 'project.json'), JSON.stringify(index, null, 2));
   await writeAtomic(path.join(dir, 'AGENTS.md'), AGENTS_MD_TEMPLATE(index));
   await writeAtomic(path.join(dir, 'TODO.md'), '# À faire\n\n- \n');
@@ -260,7 +214,7 @@ async function createProjectDir(ctx, index) {
   return fs.realpathSync(dir);
 }
 
-/* ================= création de conversation depuis un prompt ================= */
+/* ================= création de conversation dans un projet ================= */
 
 function effectiveDefaults(ctx) {
   const s = typeof ctx.store.getSettings === 'function' ? ctx.store.getSettings() : {};
@@ -272,12 +226,12 @@ function effectiveDefaults(ctx) {
   };
 }
 
-function createSessionForPrompt(ctx, project, prompt) {
-  const { config, store } = ctx;
+function createSessionForConversation(ctx, project, conv) {
+  const { store } = ctx;
   const eff = effectiveDefaults(ctx);
   const dir = projectDir(ctx, project.id);
   let profileName = '';
-  if (prompt.type === 'agent') profileName = prompt.agent || '';
+  if (conv.type === 'agent') profileName = conv.agent || '';
   else profileName = project.defaultProfile || eff.profile || '';
   if (profileName && !profileExists(ctx, profileName)) {
     throw new HttpError(400, 'bad_request', `profil « ${profileName} » introuvable`);
@@ -286,14 +240,13 @@ function createSessionForPrompt(ctx, project, prompt) {
   const now = new Date().toISOString();
   const session = {
     id: randomUUID(),
-    title: prompt.name,
+    title: null, // titre auto depuis le 1er message
     workdir: dir, // workdir = dossier du projet → AGENTS.md du projet lu par vibe
     model: prof.model || eff.model,
     agent: profileName || eff.agent || '',
     profile: profileName || null,
     projectId: project.id,
-    promptId: prompt.id,
-    mode: prompt.type,
+    mode: conv.type,
     approvalPolicy: prof.approvalPolicy || eff.approval,
     kind: 'vibe',
     mistralAgentId: null,
@@ -307,17 +260,17 @@ function createSessionForPrompt(ctx, project, prompt) {
   return session;
 }
 
-function createTeamForPrompt(ctx, project, prompt) {
+function createTeamForConversation(ctx, project, conv) {
   const { store } = ctx;
   const members = (project.members || []).map((agent) => ({ kind: 'vibe', agent }));
   if (!members.length) {
-    throw new HttpError(400, 'bad_request', 'le projet doit avoir au moins un membre pour un prompt « équipe »');
+    throw new HttpError(400, 'bad_request', 'le projet doit avoir au moins un membre pour une conversation « équipe »');
   }
   const now = new Date().toISOString();
   const team = {
     id: randomUUID(),
-    name: `${project.name} — ${prompt.name}`.slice(0, 80),
-    task: prompt.content,
+    name: `${project.name} — équipe`.slice(0, 80),
+    task: conv.firstMessage || `Conversation d'équipe dans le projet « ${project.name} » (objectif : ${project.objective || '—'})`,
     deliverable: project.deliverable || undefined,
     members,
     maxRounds: 6,
@@ -325,7 +278,6 @@ function createTeamForPrompt(ctx, project, prompt) {
     transcript: [],
     activeRunId: null,
     projectId: project.id, // teams.js injecte le contexte du projet dans le prompt d'orchestration
-    promptId: prompt.id,
     projectContext: readSafe(path.join(projectDir(ctx, project.id), 'AGENTS.md')),
     createdAt: now,
     updatedAt: now,
@@ -339,9 +291,9 @@ function createTeamForPrompt(ctx, project, prompt) {
 export function register(ctx) {
   const { app, store } = ctx;
 
-  // GET /api/projects — index + nombre de prompts
+  // GET /api/projects — index
   app.get('/api/projects', wrap(ctx, 'GET', '/api/projects', async (c) => {
-    const projects = store.listProjects().map((p) => ({ ...p, promptCount: listPromptFiles(ctx, p.id).length }));
+    const projects = [...store.listProjects()];
     projects.sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
     sendJson(c.res, 200, { projects });
   }));
@@ -420,82 +372,23 @@ export function register(ctx) {
     sendJson(res, 200, { ok: true });
   }));
 
-  // POST /api/projects/:id/prompts → 201 { prompt }
-  app.post('/api/projects/:id/prompts', wrap(ctx, 'POST', '/api/projects/:id/prompts', async (c) => {
+  // POST /api/projects/:id/conversations → ouvre une nouvelle conversation DANS le projet
+  // type 'default' | 'agent' → session chat (workdir = dossier du projet)
+  // type 'team'             → team avec tous les membres du projet
+  app.post('/api/projects/:id/conversations', wrap(ctx, 'POST', '/api/projects/:id/conversations', async (c) => {
     const { res, body, ip } = c;
     const index = getProjectOrError(ctx, c.params.id);
-    const v = validatePromptPayload(ctx, body);
-    if (v.type === 'agent' && !v.agent) {
-      throw new HttpError(400, 'bad_request', 'agent requis pour un prompt de type « agent »');
-    }
-    const now = new Date().toISOString();
-    const prompt = {
-      id: randomUUID(),
-      name: v.name,
-      type: v.type,
-      ...(v.agent ? { agent: v.agent } : {}),
-      content: v.content,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await writeAtomic(path.join(promptsDir(ctx, index.id), `${prompt.id}.json`), JSON.stringify(prompt, null, 2));
-    index.updatedAt = now;
-    store.saveProject(index);
-    auditCall(ctx, ip, 'project.prompt.create', `${index.id}/${prompt.id}`, `type:${prompt.type}`);
-    sendJson(res, 201, { prompt });
-  }));
-
-  // PUT /api/projects/:id/prompts/:pid → 200 { prompt }
-  app.put('/api/projects/:id/prompts/:pid', wrap(ctx, 'PUT', '/api/projects/:id/prompts/:pid', async (c) => {
-    const { res, body, ip } = c;
-    const index = getProjectOrError(ctx, c.params.id);
-    const cur = readPrompt(ctx, index.id, c.params.pid);
-    const v = validatePromptPayload(ctx, body, { partial: true });
-    const type = v.type !== undefined ? v.type : cur.type;
-    const agent = v.agent !== undefined ? v.agent : (cur.agent || '');
-    if (type === 'agent' && !agent) {
-      throw new HttpError(400, 'bad_request', 'agent requis pour un prompt de type « agent »');
-    }
-    const next = {
-      ...cur,
-      ...(v.name !== undefined ? { name: v.name } : {}),
-      type,
-      ...(agent ? { agent } : {}),
-      ...(v.content !== undefined ? { content: v.content } : {}),
-      updatedAt: new Date().toISOString(),
-    };
-    if (!agent) delete next.agent;
-    await writeAtomic(path.join(promptsDir(ctx, index.id), `${cur.id}.json`), JSON.stringify(next, null, 2));
-    auditCall(ctx, ip, 'project.prompt.update', `${index.id}/${cur.id}`, Object.keys(v).join(','));
-    sendJson(res, 200, { prompt: next });
-  }));
-
-  // DELETE /api/projects/:id/prompts/:pid
-  app.delete('/api/projects/:id/prompts/:pid', wrap(ctx, 'DELETE', '/api/projects/:id/prompts/:pid', async (c) => {
-    const { res, ip } = c;
-    const index = getProjectOrError(ctx, c.params.id);
-    const cur = readPrompt(ctx, index.id, c.params.pid); // 404 si absent
-    const file = path.join(promptsDir(ctx, index.id), `${cur.id}.json`);
-    try { await fsp.unlink(fs.realpathSync(file)); } catch { /* absent */ }
-    auditCall(ctx, ip, 'project.prompt.delete', `${index.id}/${cur.id}`, 'ok');
-    sendJson(res, 200, { ok: true });
-  }));
-
-  // POST /api/projects/:id/prompts/:pid/chat → ouvre la conversation du prompt
-  app.post('/api/projects/:id/prompts/:pid/chat', wrap(ctx, 'POST', '/api/projects/:id/prompts/:pid/chat', async (c) => {
-    const { res, ip } = c;
-    const index = getProjectOrError(ctx, c.params.id);
-    const prompt = readPrompt(ctx, index.id, c.params.pid);
-    if (prompt.type === 'team') {
-      const team = createTeamForPrompt(ctx, index, prompt);
-      auditCall(ctx, ip, 'project.prompt.chat', `${index.id}/${prompt.id}`, `team:${team.id}`);
-      sendJson(res, 201, { team, prompt });
+    const v = validateConversationPayload(ctx, body);
+    if (v.type === 'team') {
+      const team = createTeamForConversation(ctx, index, v);
+      auditCall(ctx, ip, 'project.conversation', `${index.id}`, `team:${team.id}`);
+      sendJson(res, 201, { team, ...(v.firstMessage ? { firstMessage: v.firstMessage } : {}) });
       return;
     }
-    const session = createSessionForPrompt(ctx, index, prompt);
-    auditCall(ctx, ip, 'project.prompt.chat', `${index.id}/${prompt.id}`, `session:${session.id}:${prompt.type}`);
-    sendJson(res, 201, { session, prompt });
+    const session = createSessionForConversation(ctx, index, v);
+    auditCall(ctx, ip, 'project.conversation', `${index.id}`, `session:${session.id}:${v.type}`);
+    sendJson(res, 201, { session, ...(v.firstMessage ? { firstMessage: v.firstMessage } : {}) });
   }));
 }
 
-export const __test = { RE_PROJECT_NAME, PROMPT_TYPES };
+export const __test = { RE_PROJECT_NAME, CONV_TYPES };

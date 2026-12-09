@@ -57,7 +57,7 @@
       </section>
       <section class="side-section">
         <div class="side-head"><span class="side-title">Projets</span></div>
-        <ul id="team-list" class="side-list"></ul>
+        <ul id="project-list" class="side-list"></ul>
       </section>
     </aside>
 
@@ -88,6 +88,34 @@
             <div id="subagent-modal-body"></div>
           </div>
         </div>
+        <!-- modale « Nouvelle conversation » (scoping projet) -->
+        <div id="conv-modal" hidden>
+          <div id="conv-modal-backdrop"></div>
+          <div id="conv-modal-card" role="dialog" aria-modal="true" aria-label="Nouvelle conversation">
+            <div id="conv-modal-head">
+              <div id="conv-modal-title">Nouvelle conversation</div>
+              <button type="button" id="conv-modal-close" title="Fermer (Échap)">×</button>
+            </div>
+            <form id="conv-form">
+              <div class="form-grid" style="padding:12px 14px">
+                <label>Type</label>
+                <div>
+                  <label class="check"><input type="radio" name="conv-type" value="default" checked> Par défaut — profil par défaut du projet</label>
+                  <label class="check"><input type="radio" name="conv-type" value="agent"> Agent spécifique</label>
+                  <label class="check"><input type="radio" name="conv-type" value="team"> Équipe — tous les membres du projet</label>
+                </div>
+                <label for="conv-agent" id="conv-agent-label" hidden>Agent</label>
+                <select id="conv-agent" hidden></select>
+                <label for="conv-first">Premier message (optionnel)</label>
+                <textarea id="conv-first" rows="4" maxlength="20000" placeholder="Pré-rempli dans le composer à l'ouverture…"></textarea>
+              </div>
+              <div class="btn-row" style="padding:0 14px 14px">
+                <button type="submit" class="primary">Créer la conversation</button>
+                <button type="button" id="conv-cancel">Annuler</button>
+              </div>
+            </form>
+          </div>
+        </div>
         <form id="composer">
           <div class="composer-pill">
             <textarea id="composer-input" rows="1" placeholder="Écrivez votre message… (Entrée : envoyer · Maj+Entrée : saut de ligne)" aria-label="Message"></textarea>
@@ -103,7 +131,7 @@
       <section id="view-teams" class="view" hidden>
         <div id="project-list-view">
           <h2>Projets</h2>
-          <p class="dim small">Un projet = un dossier (<code>~/.vibecodeweb/projects/&lt;id&gt;/</code>) avec contexte (AGENTS.md, TODO.md, DONE.md) et prompts. Les agents qui y travaillent héritent de ce contexte (workdir = dossier du projet).</p>
+          <p class="dim small">Un projet = un dossier (<code>~/.vibecodeweb/projects/&lt;id&gt;/</code>) avec contexte (AGENTS.md, TODO.md, DONE.md). « Ouvrir » entre dans l’espace de chat du projet ; les agents qui y travaillent héritent de ce contexte (workdir = dossier du projet).</p>
           <div id="project-cards" class="card-list"></div>
           <form id="project-form" class="panel">
             <h3>Nouveau projet</h3>
@@ -125,7 +153,7 @@
           </form>
         </div>
 
-        <!-- Vue détail d'un projet : édition du contexte + liste des prompts -->
+        <!-- Vue détail d'un projet : réglages (contexte, membres, profil par défaut) + conversations -->
         <div id="project-view" hidden>
           <div class="team-head">
             <button type="button" id="project-back">← Projets</button>
@@ -160,26 +188,8 @@
               <textarea id="project-ctx-done" rows="5" maxlength="20000" spellcheck="false"></textarea>
             </div>
           </div>
-          <h3>Prompts du projet</h3>
-          <div id="prompt-list" class="card-list"></div>
-          <form id="prompt-form" class="panel">
-            <h4>Nouveau prompt</h4>
-            <div class="form-grid">
-              <label for="prompt-name">Nom</label>
-              <input type="text" id="prompt-name" required maxlength="80" placeholder="Mise en place">
-              <label for="prompt-type">Type de conversation</label>
-              <select id="prompt-type">
-                <option value="default">Par défaut — profil par défaut du projet</option>
-                <option value="agent">Agent spécifique</option>
-                <option value="team">Équipe — tous les membres du projet</option>
-              </select>
-              <label for="prompt-agent" id="prompt-agent-label" hidden>Agent</label>
-              <select id="prompt-agent" hidden></select>
-              <label for="prompt-content">Contenu du prompt</label>
-              <textarea id="prompt-content" rows="5" maxlength="20000" required placeholder="Ce texte pré-remplira le composer à l'ouverture du chat…"></textarea>
-            </div>
-            <div class="btn-row"><button type="submit" class="primary">Ajouter le prompt</button></div>
-          </form>
+          <h3>Conversations du projet</h3>
+          <div id="project-conv-list" class="card-list"></div>
         </div>
 
         <!-- Vue détail d'une équipe : transcript live façon chat de groupe -->
