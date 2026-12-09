@@ -136,10 +136,49 @@ function nativeProfileMemory(args) {
   }
   const mem = readTextSafe(path.join(memDir, 'MEMORY.md'));
   const user = readTextSafe(path.join(memDir, 'USER.md'));
+  const sessions = readTextSafe(path.join(memDir, 'SESSIONS.md'));
   const soul = readTextSafe(path.join(HOME_DIR, 'profiles', name, 'SOUL.md'), 4000);
   return {
-    text: `# Profil ${name}\n\n## SOUL.md (personnalité, extrait)\n${soul || '(vide)'}\n\n## MEMORY.md\n${mem || '(vide)'}\n\n## USER.md\n${user || '(vide)'}`,
+    text: `# Profil ${name}\n\n## SOUL.md (personnalité, extrait)\n${soul || '(vide)'}\n\n## MEMORY.md\n${mem || '(vide)'}\n\n## USER.md\n${user || '(vide)'}\n\n## SESSIONS.md (index auto des sessions)\n${sessions || '(vide)'}`,
   };
+}
+
+/* vcw_memory_write : l'agent écrit lui-même dans la mémoire persistante de son profil
+ * (append dans memory/MEMORY.md + régénère context/AGENTS.md, lu par vibe à la session suivante). */
+const MEMORY_MAX = 100_000;
+
+function nativeMemoryWrite(args) {
+  const name = String((args && args.profile) || '').trim();
+  const content = String((args && args.content) || '').trim();
+  if (!RE_ID.test(name)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
+  if (!content || content.length > 8000) return { isError: true, text: 'content requis (1..8000 caractères)' };
+  const dir = path.join(HOME_DIR, 'profiles', name);
+  if (!fs.existsSync(path.join(dir, 'profile.toml'))) {
+    return { isError: true, text: `profil « ${name} » introuvable` };
+  }
+  try {
+    const memDir = path.join(dir, 'memory');
+    fs.mkdirSync(memDir, { recursive: true });
+    const memFile = path.join(memDir, 'MEMORY.md');
+    const cur = readTextSafe(memFile, MEMORY_MAX);
+    let next = (cur ? cur.replace(/\s*$/, '') + '\n\n' : '') + content + '\n';
+    if (next.length > MEMORY_MAX) next = next.slice(next.length - MEMORY_MAX);
+    fs.writeFileSync(memFile, next, { mode: 0o600 });
+    // régénère context/AGENTS.md (la mémoire sera injectée à la prochaine session)
+    const toml = readTextSafe(path.join(dir, 'profile.toml'), 4000);
+    const dm = /display_name\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(toml);
+    const display = dm ? dm[1] : name;
+    const agentsMd =
+      `# Contexte du profil « ${display} » — généré par VibeCodeWeb\n\n` +
+      `## Mémoire de l'agent (MEMORY.md)\n\n${readTextSafe(memFile) || '(vide)'}\n\n` +
+      `## Profil utilisateur (USER.md)\n\n${readTextSafe(path.join(memDir, 'USER.md')) || '(vide)'}\n\n` +
+      `## Sessions récentes (SESSIONS.md)\n\n${readTextSafe(path.join(memDir, 'SESSIONS.md')) || '(vide)'}\n`;
+    fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), agentsMd, { mode: 0o600 });
+    return { text: `Mémoire du profil « ${name} » mise à jour (MEMORY.md, ${next.length} car.) ; AGENTS.md régénéré, la mémoire sera injectée à la prochaine session.` };
+  } catch (e) {
+    return { isError: true, text: 'écriture mémoire impossible: ' + String((e && e.message) || e).slice(0, 120) };
+  }
 }
 
 function nativeProfilesList() {
@@ -176,6 +215,19 @@ const NATIVE_TOOLS = [
     description: 'Liste les profils d\'agents disponibles sur ce serveur VibeCodeWeb.',
     inputSchema: { type: 'object', properties: {} },
     run: nativeProfilesList,
+  },
+  {
+    name: 'vcw_memory_write',
+    description: 'Écrit dans la mémoire persistante d\'un profil (append dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md + régénère context/AGENTS.md). À utiliser dès qu\'une info importante apparaît (décision, config, préférence, procédure) pour être retrouvé dans les prochaines sessions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
+        content: { type: 'string', description: 'texte à mémoriser (markdown, <= 8000 car.)' },
+      },
+      required: ['profile', 'content'],
+    },
+    run: nativeMemoryWrite,
   },
 ];
 

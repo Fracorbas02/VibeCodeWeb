@@ -157,6 +157,7 @@ function readProfile(ctx, name) {
   p.soul = readFileSafe(path.join(dir, 'SOUL.md'));
   p.memory = readFileSafe(path.join(dir, 'memory', 'MEMORY.md'));
   p.user = readFileSafe(path.join(dir, 'memory', 'USER.md'));
+  p.sessions = readFileSafe(path.join(dir, 'memory', 'SESSIONS.md'));
   p.skillsManifest = readFileSafe(path.join(dir, 'skills', 'skills.txt')).split('\n').map((s) => s.trim()).filter(Boolean);
   const vd = vibeDirs(ctx);
   p.hasVibeAgent = fs.existsSync(path.join(vd.agents, `${name}.toml`));
@@ -197,7 +198,14 @@ function vibePromptMd(p) {
   if (soul) return soul + '\n';
   return (
     `Tu es ${p.displayName || p.name}, un agent spécialisé hébergé dans VibeCodeWeb.\n` +
-    `Réponds en français, de façon concise et sourcée.\n`
+    `Réponds en français, de façon concise et sourcée.\n\n` +
+    `## Mémoire persistante (façon Hermes)\n` +
+    `Ce profil a une mémoire sur disque : ~/.vibecodeweb/profiles/${p.name}/memory/.\n` +
+    `- Ta mémoire (MEMORY.md + USER.md + SESSIONS.md) est injectée dans chaque session via AGENTS.md.\n` +
+    `- Quand un échange contient une info importante (décision, config, préférence, procédure, URL),\n` +
+    `  résume-la et ajoute-la toi-même avec l'outil MCP \`vcw_memory_write\` (params : profile="${p.name}", content="…").\n` +
+    `- \`vcw_sessions_search\` (param q) retrouve le plein texte des conversations passées.\n` +
+    `- VibeCodeWeb indexe aussi automatiquement chaque session terminée dans memory/SESSIONS.md.\n`
   );
 }
 
@@ -205,7 +213,8 @@ function contextAgentsMd(p) {
   return (
     `# Contexte du profil « ${p.displayName || p.name} » — généré par VibeCodeWeb\n\n` +
     `## Mémoire de l'agent (MEMORY.md)\n\n${(p.memory || '').trim() || '(vide)'}\n\n` +
-    `## Profil utilisateur (USER.md)\n\n${(p.user || '').trim() || '(vide)'}\n`
+    `## Profil utilisateur (USER.md)\n\n${(p.user || '').trim() || '(vide)'}\n\n` +
+    `## Sessions récentes (SESSIONS.md)\n\n${(p.sessions || '').trim() || '(vide)'}\n`
   );
 }
 
@@ -369,6 +378,48 @@ function createSessionForProfile(ctx, p) {
   return session;
 }
 
+/* ================= mémoire auto des sessions (façon Hermes) =================
+ * À chaque run terminé en "done" sur une session liée à un profil, on indexe la session dans
+ * profiles/<nom>/memory/SESSIONS.md (date, titre, extrait question/réponse) et on régénère
+ * context/AGENTS.md → la mémoire est de nouveau injectée dans la PROCHAINE session du profil. */
+const SESSIONS_MAX = 200_000;
+
+function sessionMemoryHook(ctx) {
+  return (session, state) => {
+    if (state !== 'done' || !session || !session.profile) return;
+    const name = session.profile;
+    if (!RE_ID.test(name)) return;
+    let dir;
+    try { dir = profileDir(ctx, name); } catch { return; }
+    if (!dir) return;
+    const entries = Array.isArray(session.entries) ? session.entries : [];
+    const lastUser = [...entries].reverse().find((e) => e && (e.role === 'user' || e.type === 'user'));
+    const lastAssistant = [...entries].reverse().find((e) => e && (e.role === 'assistant' || e.type === 'assistant' || e.type === 'message'));
+    const txt = (e) => String((e && (e.text || e.content)) || '').replace(/\s+/g, ' ').trim();
+    const when = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    const line =
+      `\n## ${when} — ${String(session.title || 'sans titre').slice(0, 80)}\n` +
+      `- Question : ${(txt(lastUser) || '(—)').slice(0, 200)}\n` +
+      `- Réponse : ${(txt(lastAssistant) || '(—)').slice(0, 300)}\n`;
+    try {
+      const memDir = path.join(dir, 'memory');
+      fs.mkdirSync(memDir, { recursive: true });
+      const f = path.join(memDir, 'SESSIONS.md');
+      let cur = '';
+      try { cur = fs.readFileSync(f, 'utf8'); } catch { /* absent */ }
+      let next = cur + line;
+      if (next.length > SESSIONS_MAX) next = next.slice(next.length - SESSIONS_MAX);
+      fs.writeFileSync(f, next, { mode: 0o600 });
+      // régénère context/AGENTS.md avec la mémoire à jour (lu par vibe à la prochaine session)
+      const p = readProfile(ctx, name);
+      fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), contextAgentsMd(p), { mode: 0o600 });
+    } catch (e) {
+      ctx.logger.warn('mémoire session profil', name, ':', String((e && e.message) || e).slice(0, 150));
+    }
+  };
+}
+
 /* ================= register ================= */
 
 // Valide le modèle contre le catalogue vibe ([[models]] de la config) quand il est connu
@@ -381,6 +432,11 @@ function checkModel(ctx, model) {
 
 export function register(ctx) {
   const { app } = ctx;
+
+  // hook mémoire : indexe chaque session terminée dans la mémoire du profil
+  if (ctx.vibe && typeof ctx.vibe.onRunFinished === 'function') {
+    ctx.vibe.onRunFinished(sessionMemoryHook(ctx));
+  }
 
   // GET /api/profiles
   app.get('/api/profiles', wrap(ctx, 'GET', '/api/profiles', async (c) => {

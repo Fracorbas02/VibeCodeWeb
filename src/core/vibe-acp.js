@@ -14,7 +14,7 @@ const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
 const DETECT_TIMEOUT_MS = 8000;
 
-export function createAcpBridge({ config, store, logger, sse, audit }) {
+export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
   const runs = new Map(); // runId -> run
 
   // Détection au boot : `vibe-acp --version` exit 0 → ACP dispo
@@ -79,6 +79,7 @@ export function createAcpBridge({ config, store, logger, sse, audit }) {
       ...(signal ? { signal } : {}),
       ...(err ? { message: String(err.message || err).slice(0, 300) } : {}),
     });
+    if (typeof emit === 'function') emit(session, state); // hook fin de run (mémoire profil…)
     if (audit) audit(run.ip, 'run.finish', `${run.sessionId}/${runId}`, state);
     if (state === 'error') {
       logger.warn('run ACP terminé en erreur', runId, err ? String(err.message || err).slice(0, 300) : '', 'exit=', code, 'signal=', signal);

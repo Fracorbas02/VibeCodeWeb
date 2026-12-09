@@ -16,7 +16,7 @@ const KILL_GRACE_MS = 5000;
 
 /* ================= Pont headless (vibe -p --output streaming) — backup ================= */
 
-function createHeadlessBridge({ config, store, logger, sse, audit }) {
+function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   const runs = new Map(); // runId -> { child, sessionId, stopRequested, timedOut, ip }
   let versionCache = null;
 
@@ -180,6 +180,7 @@ function createHeadlessBridge({ config, store, logger, sse, audit }) {
       ...(code !== null && code !== undefined ? { exitCode: code } : {}),
       ...(signal ? { signal } : {}),
     });
+    if (typeof emit === 'function') emit(session, state); // hook fin de run (mémoire profil…)
     if (audit) audit(run.ip, 'run.finish', `${run.sessionId}/${runId}`, state);
     if (state === 'error') {
       logger.warn('run terminé en erreur', runId, 'exit=', code, 'signal=', signal);
@@ -207,8 +208,17 @@ function createHeadlessBridge({ config, store, logger, sse, audit }) {
 
 export function createVibeBridge(ctx) {
   const { config, logger } = ctx;
-  const headless = createHeadlessBridge(ctx);
-  const acp = createAcpBridge(ctx);
+  // hooks de fin de run (ex. mémoire persistante des profils) : onRunFinished(fn(session, state))
+  const hooks = [];
+  const emit = (session, state) => {
+    for (const h of hooks) {
+      try { h(session, state); } catch (e) {
+        logger.warn('hook runFinished:', String((e && e.message) || e).slice(0, 150));
+      }
+    }
+  };
+  const headless = createHeadlessBridge({ ...ctx, emit });
+  const acp = createAcpBridge({ ...ctx, emit });
 
   // Détection ACP lancée au boot ; en mode auto, le 1er run attend cette détection
   const mode = config.vibeMode; // 'auto' | 'acp' | 'headless'
@@ -229,6 +239,9 @@ export function createVibeBridge(ctx) {
 
   return {
     getVersion: () => headless.getVersion(),
+    onRunFinished(fn) {
+      if (typeof fn === 'function') hooks.push(fn);
+    },
     async startRun(session, text, opts = {}) {
       if (mode === 'auto') acpReady = await acpReadyP;
       const bridge = pick();
