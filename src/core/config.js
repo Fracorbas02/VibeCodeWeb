@@ -37,7 +37,34 @@ function parseBoolEnv(raw, fallback = false) {
   return ['true', '1', 'yes', 'on'].includes(String(raw).toLowerCase());
 }
 
+// Charge <racine>/.env si présent (zéro dépendance) : lignes K=V, commentaires '#',
+// guillemets simples/doubles retirés. Les variables DÉJÀ définies dans l'environnement
+// du process gardent la priorité et ne sont jamais écrasées (ex. export dans le shell,
+// systemd, /etc/vibecodeweb/env). Valeurs jamais loggées.
+function loadDotEnv(env) {
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join(PROJECT_ROOT, '.env'), 'utf8');
+  } catch {
+    return; // pas de .env : on compte sur l'environnement du process
+  }
+  for (const line of raw.split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const i = t.indexOf('=');
+    if (i <= 0) continue;
+    const k = t.slice(0, i).trim();
+    let v = t.slice(i + 1).trim();
+    if (v.length >= 2 &&
+        ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) {
+      v = v.slice(1, -1);
+    }
+    if (k && env[k] === undefined) env[k] = v;
+  }
+}
+
 export function loadConfig(env = process.env) {
+  loadDotEnv(env); // .env local en appoint — l'env du process reste prioritaire
   // §5.1 — refus de démarrer sans token >= 16 caractères
   const token = env.VIBECODEWEB_TOKEN ?? '';
   if (typeof token !== 'string' || token.length < 16) {
@@ -90,6 +117,12 @@ export function loadConfig(env = process.env) {
     throw new Error(`VIBECODEWEB_MISTRAL_API_BASE invalide (URL http(s) attendue, reçu "${mistralBaseRaw}")`);
   }
 
+  // Pont vibe : 'auto' (défaut : ACP si vibe-acp dispo, sinon headless) | 'acp' | 'headless'
+  const vibeModeRaw = String(env.VIBECODEWEB_VIBE_MODE || 'auto').toLowerCase();
+  if (!['auto', 'acp', 'headless'].includes(vibeModeRaw)) {
+    throw new Error('VIBECODEWEB_VIBE_MODE invalide (attendu auto|acp|headless)');
+  }
+
   return {
     mistral: { apiKey: mistralApiKey, base: mistralBase },
     token,
@@ -100,6 +133,8 @@ export function loadConfig(env = process.env) {
     dataDir,
     runsDir: path.join(dataDir, 'runs'),
     vibeBin: env.VIBECODEWEB_VIBE_BIN || 'vibe',
+    acpBin: env.VIBECODEWEB_VIBE_ACP_BIN || 'vibe-acp',
+    vibeMode: vibeModeRaw,
     vibeConfigPath,
     models: vibeCfg.models,
     defaultModel,
