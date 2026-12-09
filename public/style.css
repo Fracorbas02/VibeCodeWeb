@@ -590,6 +590,21 @@ del { color: var(--fg-dim); }
 .thought-io.err { color: var(--ko); border-color: var(--ko-border); }
 .thought-io code { font-family: var(--mono); }
 
+/* ---------- diff inline des éditions de fichiers (outils edit/write_file) ---------- */
+.file-diff { margin: 6px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-inset); }
+.file-diff summary { cursor: pointer; padding: 5px 10px; font-family: var(--mono); font-size: 11.5px; color: var(--fg); list-style: none; }
+.file-diff summary::before { content: '▸ '; color: var(--fg-dim); }
+.file-diff[open] summary::before { content: '▾ '; }
+.file-diff summary:hover { color: var(--m3); }
+.file-diff .diff { max-height: 320px; overflow: auto; padding: 4px 0 6px; border-top: 1px solid var(--border); }
+.diff-line { font-family: var(--mono); font-size: 11.5px; white-space: pre; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; }
+.diff-line.add { color: var(--ok); background: rgba(126, 226, 168, 0.08); }
+.diff-line.del { color: var(--ko); background: rgba(255, 143, 143, 0.08); }
+.diff-line.ctx { color: var(--fg-dim); }
+.diff-line.skip { color: var(--fg-dim); font-style: italic; text-align: center; padding: 2px 0; }
+.file-diff-raw { margin-top: 4px; }
+.file-diff-raw summary { cursor: pointer; font-size: 11px; color: var(--fg-dim); }
+
 /* ---------- barre des sous-agents (au-dessus du composer, lecture seule) ---------- */
 #subagent-bar {
   flex: 0 0 auto;

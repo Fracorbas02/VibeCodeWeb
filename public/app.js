@@ -1439,7 +1439,14 @@ function thoughtLabel(e, kind) {
     const name = e.name || e.toolName ||
       (e.tool && typeof e.tool === 'object' && e.tool.name) ||
       (e.function && typeof e.function === 'object' && e.function.name) || '';
-    return 'Outil' + (name ? ' : ' + name : '');
+    let label = 'Outil' + (name ? ' : ' + name : '');
+    // édition de fichier → « — <fichier> (+a −d) » dans le label replié
+    const diff = extractFileDiff(e);
+    if (diff) {
+      const stats = diffLines(diff.oldStr, diff.newStr, 0);
+      label += ' — ' + diff.path.split('/').pop() + (stats ? ` (+${stats.adds} −${stats.dels})` : '');
+    }
+    return label;
   }
   const d = e.detail || {};
   const disp = d.display || {};
@@ -1477,6 +1484,95 @@ function setThoughtState(stEl, status) {
     stEl.textContent = '•';
     stEl.title = s || 'état inconnu';
   }
+}
+
+/* ---------- diff inline des éditions de fichiers (outils edit/write_file/…) ---------- */
+function parseMaybeJson(v) {
+  if (typeof v !== 'string') return v;
+  try { return JSON.parse(v); } catch { return null; }
+}
+
+// Extrait {path, oldStr, newStr, isWrite} d'une entrée tool d'édition de fichier, sinon null
+function extractFileDiff(e) {
+  if (!e || typeof e !== 'object') return null;
+  let input = e.input !== undefined ? parseMaybeJson(e.input) : null;
+  if ((!input || typeof input !== 'object') && Array.isArray(e.content)) {
+    for (const p of e.content) {
+      const aj = p && (p.arguments_json || p.argumentsJson);
+      const x = aj !== undefined ? parseMaybeJson(aj) : null;
+      if (x && typeof x === 'object') { input = x; break; }
+    }
+  }
+  if ((!input || typeof input !== 'object')) {
+    const x = parseMaybeJson(e.args !== undefined ? e.args : e.arguments);
+    if (x && typeof x === 'object') input = x;
+  }
+  if (!input || typeof input !== 'object') return null;
+  const path = input.file_path || input.filePath || input.path || input.filename;
+  if (typeof path !== 'string' || !path) return null;
+  const name = String(e.name || e.toolName || '');
+  const looksEdit = /edit|write|patch|apply|str_replace|replace/i.test(name) ||
+    ('old_string' in input) || ('new_string' in input);
+  if (!looksEdit) return null;
+  const oldStr = typeof input.old_string === 'string' ? input.old_string : '';
+  const newStr = typeof input.new_string === 'string' ? input.new_string
+    : typeof input.new_content === 'string' ? input.new_content
+    : typeof input.content === 'string' ? input.content : null;
+  if (newStr === null && !oldStr) return null;
+  return { path, oldStr, newStr: newStr || '', isWrite: !('old_string' in input) };
+}
+
+// Mini-diff ligne par ligne (prefix/suffix communs), retourne null si trop gros
+function diffLines(oldStr, newStr, maxLines = 400) {
+  const a = oldStr === '' ? [] : String(oldStr).split('\n');
+  const b = newStr === '' ? [] : String(newStr).split('\n');
+  if (a.length + b.length > 8000) return null;
+  let pre = 0;
+  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  const midA = a.slice(pre, a.length - suf);
+  const midB = b.slice(pre, b.length - suf);
+  const raw = [];
+  for (let i = 0; i < pre; i++) raw.push({ t: 'ctx', text: a[i] });
+  for (const l of midA) raw.push({ t: 'del', text: l });
+  for (const l of midB) raw.push({ t: 'add', text: l });
+  for (let i = a.length - suf; i < a.length; i++) raw.push({ t: 'ctx', text: a[i] });
+  // compresse les runs de contexte > 6 lignes (garde 3 au début et 3 à la fin du run)
+  const lines = [];
+  let run = [];
+  const flushRun = () => {
+    if (run.length > 6) {
+      for (const l of run.slice(0, 3)) lines.push(l);
+      lines.push({ t: 'skip', text: '… ' + (run.length - 6) + ' lignes identiques …' });
+      for (const l of run.slice(-3)) lines.push(l);
+    } else {
+      for (const l of run) lines.push(l);
+    }
+    run = [];
+  };
+  for (const l of raw) {
+    if (l.t === 'ctx') run.push(l);
+    else { flushRun(); lines.push(l); }
+  }
+  flushRun();
+  return { lines: lines.slice(0, maxLines), adds: midB.length, dels: midA.length, truncated: lines.length > maxLines };
+}
+
+function renderFileDiff(container, diff, stats) {
+  const det = el('details', 'file-diff');
+  det.open = true;
+  const base = diff.path.split('/').pop();
+  const sum = el('summary', null, '✎ ' + base + '  (+' + stats.adds + ' −' + stats.dels + ')' + (stats.truncated ? ' …' : ''));
+  sum.title = diff.path;
+  det.appendChild(sum);
+  const box = el('div', 'diff');
+  for (const l of stats.lines) {
+    const prefix = l.t === 'add' ? '+ ' : l.t === 'del' ? '− ' : l.t === 'skip' ? '' : '  ';
+    box.appendChild(el('div', 'diff-line ' + l.t, prefix + l.text));
+  }
+  det.appendChild(box);
+  container.appendChild(det);
 }
 
 function fillThoughtBody(body, e, kind) {
@@ -1520,6 +1616,21 @@ function fillThoughtBody(body, e, kind) {
   const payload = {};
   for (const k of ['name', 'toolName', 'input', 'args', 'arguments', 'result', 'output', 'response', 'content', 'error']) {
     if (e[k] !== undefined) payload[k] = e[k];
+  }
+  // édition de fichier → diff inline repliable, puis le brut en <details>
+  if (kind === 'tool') {
+    const diff = extractFileDiff(e);
+    const stats = diff ? diffLines(diff.oldStr, diff.newStr) : null;
+    if (diff && stats) {
+      renderFileDiff(body, diff, stats);
+      const raw = el('details', 'file-diff-raw');
+      raw.appendChild(el('summary', null, 'Détail brut'));
+      const pre = el('pre', 'thought-io');
+      pre.appendChild(el('code', null, truncate(safeJson(payload), 6000)));
+      raw.appendChild(pre);
+      body.appendChild(raw);
+      return;
+    }
   }
   addPre('Détail', truncate(Object.keys(payload).length ? safeJson(payload) : safeJson(e), 6000));
 }
