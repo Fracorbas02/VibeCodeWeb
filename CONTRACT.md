@@ -459,3 +459,117 @@ lecture seule pour B et C : gardez votre état local dans une `const` de votre s
 - Bloc A : statiques 200, grep des ids de la modale, règle CSS mode-bots présente.
 - Aucun secret loggué ; audit présent sur chaque mutation ; `X-Requested-With` toujours requis
   (déjà géré par `wrap`/`api`).
+
+## 16. Addendum v7 — runs fantômes au boot, pièces jointes, skills préchargées, chat d'équipe auto par projet, « + » agent, nav/SSE fixes, reasoning ACP cumulé
+
+Même règles §1/§5. Trois blocs parallèles, périmètres disjoints (§16.4). Ne jamais renommer un
+id/classe existant. Un seul `innerHTML` (renderMarkdown). Listeners : seul le bloc E édite
+`wireEvents()` ; D et F posent leurs listeners en top-level de LEUR section d'app.js (jamais dans
+`wireEvents`), ou backend pur pour D.
+
+### 16.1 Bloc D — backend core (`server.js`, `src/core/store.js`, `src/core/vibe.js`, `src/core/vibe-acp.js` uniquement)
+
+1. **Runs fantômes au boot** : dans `server.js`, juste après `createStore(...)`, nettoyer :
+   pour chaque session avec `activeRunId` → `activeRunId = null`, `saveSession`, compter ;
+   idem teams (`activeRunId=null`, et si `status==='running'` → `status='stopped'`), `saveTeam`.
+   Logger `INFO runs actifs perdus au redémarrage: N`. (Les process fils meurent avec le serveur,
+   les `activeRunId` persistés devenaient fantômes → UI bloquée « run en cours » impossible à stopper.)
+2. **Pièces jointes de session** : nouvelle route core
+   `POST /api/sessions/:id/attachments` body `{name, content}` → écrit le fichier DANS
+   `session.workdir` (realpath du parent strictement sous realpath de `session.workdir`, `name`
+   segments `^[A-Za-z0-9_.-]{1,80}$`, pas de `..`, pas de chemin absolu/backslash, profondeur ≤ 4,
+   `content` string ≤ 400 000 car., écriture atomique tmp+rename mode 0600) → `200 {file:{name,size,path}}`.
+   404 session inconnue, validations → 400. Audit `session.attachment` (name + taille, JAMAIS le
+   contenu). La route passe par l'enveloppe `api()` (auth + X-Requested-With + audit).
+3. **Skills préchargées au démarrage d'une session** : au premier run d'une session
+   (`!session.vibeSessionId`), lire les skills activées :
+   - si `session.profile` : `<homeDir>/profiles/<profile>/profile.toml` → champ `skills` (array) ;
+   - sinon si `session.agent` : `~/.vibe/agents/<agent>.toml` → `enabled_skills` (array) ;
+   - lire chaque `~/.vibe/skills/<name>/SKILL.md` (puis `~/.agents/skills/<name>/SKILL.md` en repli),
+   - et préfixer le prompt utilisateur d'un bloc :
+     `# Skills préchargées pour cette session\n\n## <name>\n\n<contenu SKILL.md>`
+     (tronqué à 8 000 car. par skill, max 10 skills, dans l'ordre). À faire dans `vibe.js`
+     (`buildArgs`/`startRun`) ET dans `vibe-acp.js` (premier `session/prompt` d'une session neuve).
+   Ne JAMAIS logger le contenu des skills (juste les noms + nb). Si aucun skill → prompt inchangé.
+4. **Reasoning ACP cumulé** (`vibe-acp.js`, `handleUpdate` case `agent_thought_chunk`) : id STABLE
+   par run (`acp-reasoning-<runId>` au lieu de `acp-th-<messageId>` qui fragmentait les lignes de
+   pensée en « L'utilisateur me », « Les outils »…) avec texte CUMULÉ via `run.acc` (même mécanisme
+   que `agent_message_chunk`). Idem si des `tool_call` updates arrivent par morceaux : id stable par
+   toolCallId, entrée mise à jour par id (pas une nouvelle ligne par chunk).
+
+### 16.2 Bloc E — frontend chat/nav/composer/sidebar (`public/app.js` sections ~391–731, 492–559, 914–995, 1879–1958 + `wireEvents()` RÉSERVÉ à E ; `public/index.html` : sidebar + `#chat-view` + modale agent après `#layout` ; `public/style.css` : insérer avant `/* ---------- zone principale ---------- */` et avant `/* ---------- composer`)
+
+1. **Fix navigation** : tout clic qui appelle `selectSession(...)` (notamment `onSessionListClick`,
+   et les enfants `session` de `onProjectSidebarClick`) doit ENSURE `#/chat` :
+   `if (location.hash !== '#/chat') location.hash = '#/chat'; else route();` après sélection.
+   (Bug : depuis Réglages, cliquer sur une discussion ne changeait pas de page.)
+2. **Fix resync SSE** : dans `openStream`, gestionnaire `error` SANS `ev.data` (connexion perdue,
+   EventSource tente de se reconnecter) → appeler `refreshSessionQuiet()` (resync `activeRunId`
+   depuis le serveur) ; si l'API échoue (status 0, serveur down) → `setBusy(false)` +
+   `banner('Serveur inaccessible — le run en cours a pu être interrompu.', true)`.
+   Ne PAS setBusy(false) sur une simple reconnexion transitoire si le serveur répond et que
+   `activeRunId` est encore là.
+3. **Pièce jointe dans le composer** : dans `#chat-view` `.composer-pill`, ajouter un bouton
+   `#composer-attach` (📎, title « Joindre un fichier ») + `<input type="file" id="composer-file" multiple hidden>`
+   + un conteneur `#composer-attachments` (chips avec nom + ✕). Flux : sélection de fichiers →
+   `FileReader.readAsText` (texte uniquement, ≤ 400 Ko chacun, sinon banner) →
+   `POST /api/sessions/<id>/attachments {name, content}` → chip ajoutée (ou remplacée si même nom).
+   À l'envoi (`onSend`) : si chips présentes, append au texte :
+   `\n\n[Pièces jointes déposées dans le workdir de la session : <noms…>]` puis vider les chips.
+   Les fichiers sont écrits dans le workdir → l'agent y accède via read_file.
+4. **« + » Agents** : bouton `#agent-add-btn` (classe `side-add`) dans le `.side-head` « Agents »
+   de `.sidebar-chat` (PAS dans `.sidebar-bots`) → modale `#agent-modal` (après `#layout`, pattern
+   `#project-modal`) avec champs `#agent-new-name`, `#agent-new-display`, `#agent-new-description`
+   + submit → `POST /api/profiles {name, displayName, description}` → fermer modale, `loadAgents()`
+   (et profils), `location.hash = '#/agents'`. Masqué en mode bots :
+   `#sidebar.mode-bots #agent-add-btn { display:none }`.
+   `openAgentModal()`/`closeAgentModal()` dans la section sidebar ; listeners dans `wireEvents()`.
+
+### 16.3 Bloc F — projets/équipes (`src/features/projects.js`, `src/features/teams.js`, `skills/vcw-team-collab/SKILL.md` (NOUVEAU, racine repo), `public/app.js` sections ~1958–2594 uniquement, `public/index.html` : `#team-view` + vues projet, `public/style.css` : insérer avant `/* ---------- vue agents ---------- */`)
+
+1. **Chat d'équipe AUTO à la création du projet** : `POST /api/projects` crée aussi une team
+   `{ id, name: '<projet> — équipe', task: objective || 'Discussion du projet', deliverable,
+   members: project.members.map(m => ({kind:'vibe', agent:m})), maxRounds: 20, auto: true,
+   projectId, projectContext: <AGENTS.md>, projectName, status:'idle', transcript: [], … }`
+   (création interne — autoriser 0 membre pour une team auto). Réponse : `201 { project, team }`.
+   `PUT /api/projects/:id` : synchroniser la team auto (members, projectContext, deliverable, task
+   si objective change) si elle existe. `DELETE /api/projects/:id` supprime déjà les teams liées.
+2. **« Chat du projet » = cette team auto** : frontend — `#project-enter-chat` et le clic sur un
+   dossier projet (`.folder-head` dans `onProjectSidebarClick`) ouvrent `openTeam(teamAuto)`
+   (team avec `auto:true` et `projectId`) au lieu de `enterProjectChat`.
+   **Fix bug** : `enterProjectChat(id)` ne doit plus sélectionner une session HORS projet :
+   poser `state.currentSessionId = null` avant `loadChatView()` pour que `loadSessions` prenne la
+   plus récente DU projet (pool projet), ou ouvrir la team auto si elle existe.
+3. **Réflexion en continu des membres** (`teams.js`) : pendant `runVibeMember`, broadcaster chaque
+   entrée NDJSON parsée en live : nouvel event SSE `team-member-entry`
+   `{ runId, memberIndex, label, entry }` (en plus de `team-member-start/end`). Le frontend
+   (section équipes) affiche ces entrées dans `#team-transcript` comme des lignes de pensée du
+   membre (réutiliser le rendu thought-line, dédup par `entry.id`, préfixe de clé
+   `tm:<runId>:<entry.id>`), suivies de l'entrée finale `team-entry` à la clôture du tour.
+   → on voit l'agent réfléchir/outiller en direct, pas seulement sa réponse finale.
+4. **Skill embarquée `vcw-team-collab`** : créer `skills/vcw-team-collab/SKILL.md` (racine repo)
+   documentant la collaboration d'équipe : mentionner `@handle` d'un collègue pour lui passer la
+   parole (il répond juste après), `[TERMINÉ]` pour conclure, le contexte projet est dans AGENTS.md,
+   etc. `teams.js` lit ce fichier à chaque run (chemin `<repo>/skills/vcw-team-collab/SKILL.md`,
+   tronqué à 10 000 car.) et le préfixe dans `buildPrompt` (section « Collaboration d'équipe »)
+   pour que chaque membre sache comment appeler un collègue — même sans skill cochée.
+
+### 16.4 Périmètres (disjoints)
+
+| Bloc | Fichiers |
+|---|---|
+| D backend-core | `server.js`, `src/core/store.js`, `src/core/vibe.js`, `src/core/vibe-acp.js` UNIQUEMENT |
+| E frontend-chat | `public/app.js` (sections ~391–731, 492–559, 914–995, 1879–1958 + `wireEvents()` réservé), `public/index.html` (sidebar, `#chat-view`, modale `#agent-modal` après `#layout`), `public/style.css` (avant « zone principale » et avant « composer ») |
+| F projets/équipes | `src/features/projects.js`, `src/features/teams.js`, `skills/vcw-team-collab/SKILL.md` (nouveau), `public/app.js` (sections ~1958–2594 UNIQUEMENT), `public/index.html` (`#team-view` + vues projet), `public/style.css` (avant « vue agents ») |
+
+### 16.5 Vérification exigée
+
+- `node --check` tous les JS modifiés ; grep croisés ids/classes app.js ↔ index.html ↔ style.css.
+- D : serveur de test — tuer le serveur pendant un run simulé, redémarrer → `GET /api/sessions/:id`
+  montre `activeRunId:null` ; `POST /:id/attachments` OK + rejets (`..`, >400 Ko, hors workdir) ;
+  premier run d'une session avec agent ayant des skills → le spawn loggue les noms de skills
+  (pas le contenu) ; ACP : reasoning cumulé en UNE entrée par run.
+- E : clic sur une discussion depuis `#/settings` → navigue vers `#/chat` ; SSE coupé → resync ;
+  upload PJ via curl + UI ; modale agent → POST /api/profiles 201.
+- F : POST /api/projects → réponse contient `team` auto ; PUT membres → team auto sync ; SSE run équipe
+  → `team-member-entry` présents ; prompt membre contient le skill vcw-team-collab.
