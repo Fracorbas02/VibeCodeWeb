@@ -83,6 +83,102 @@ function loadTools() {
 
 const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
 
+/* ================= Outils natifs vcw_* (mémoire / historique) =================
+ * Exposés à vibe en plus des outils custom de tools.json. Toujours résolus côté serveur :
+ * - vcw_sessions_search : recherche plein texte dans data/sessions.json (discussions passées)
+ * - vcw_profile_memory  : lit la mémoire d'un profil (profiles/<nom>/memory/)
+ * - vcw_profiles_list   : liste les profils disponibles
+ * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu). */
+const RE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function readTextSafe(file, max = MAX_TEXT) {
+  try { return fs.readFileSync(file, 'utf8').slice(0, max); } catch { return ''; }
+}
+
+function nativeSessionsSearch(args) {
+  const q = String((args && args.q) || '').trim().toLowerCase();
+  if (!q || q.length < 2) return { isError: true, text: 'paramètre q requis (>= 2 caractères)' };
+  let sessions = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
+    sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
+  } catch { return { isError: true, text: 'sessions.json illisible' }; }
+  const hits = [];
+  for (const s of sessions) {
+    for (const e of s.entries || []) {
+      const blob = JSON.stringify(e);
+      const i = blob.toLowerCase().indexOf(q);
+      if (i < 0) continue;
+      hits.push({
+        sessionId: s.id,
+        title: s.title || null,
+        kind: s.kind || 'vibe',
+        profile: s.profile || null,
+        ts: e.ts || e.createdAt || null,
+        snippet: blob.slice(Math.max(0, i - 120), i + 240),
+      });
+      if (hits.length >= 20) break;
+    }
+    if (hits.length >= 20) break;
+  }
+  return {
+    text: `Recherche « ${q} » dans ${sessions.length} session(s) : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué à 20)' : ''}\n\n` +
+      hits.map((h) => `[${h.sessionId}${h.title ? ' — ' + h.title : ''}${h.profile ? ' — profil ' + h.profile : ''}] ${h.ts || ''}\n${h.snippet}`).join('\n\n'),
+  };
+}
+
+function nativeProfileMemory(args) {
+  const name = String((args && args.name) || '').trim();
+  if (!RE_ID.test(name)) return { isError: true, text: 'name invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
+  const memDir = path.join(HOME_DIR, 'profiles', name, 'memory');
+  if (!fs.existsSync(path.join(HOME_DIR, 'profiles', name, 'profile.toml'))) {
+    return { isError: true, text: `profil « ${name} » introuvable` };
+  }
+  const mem = readTextSafe(path.join(memDir, 'MEMORY.md'));
+  const user = readTextSafe(path.join(memDir, 'USER.md'));
+  const soul = readTextSafe(path.join(HOME_DIR, 'profiles', name, 'SOUL.md'), 4000);
+  return {
+    text: `# Profil ${name}\n\n## SOUL.md (personnalité, extrait)\n${soul || '(vide)'}\n\n## MEMORY.md\n${mem || '(vide)'}\n\n## USER.md\n${user || '(vide)'}`,
+  };
+}
+
+function nativeProfilesList() {
+  const root = path.join(HOME_DIR, 'profiles');
+  let names = [];
+  try { names = fs.readdirSync(root).filter((n) => RE_ID.test(n) && fs.statSync(path.join(root, n)).isDirectory()); }
+  catch { return { text: 'Aucun profil (~/.vibecodeweb/profiles/ vide ou absent).' }; }
+  const out = names.sort().map((n) => {
+    const toml = readTextSafe(path.join(root, n, 'profile.toml'), 4000);
+    const grab = (k) => {
+      const m = new RegExp(`^${k}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`, 'm').exec(toml);
+      return m ? m[1] : '';
+    };
+    return `- ${n}${grab('display_name') ? ` (${grab('display_name')})` : ''}${grab('description') ? ' — ' + grab('description') : ''}`;
+  });
+  return { text: `Profils disponibles (${names.length}) :\n${out.join('\n')}` };
+}
+
+const NATIVE_TOOLS = [
+  {
+    name: 'vcw_sessions_search',
+    description: 'Recherche plein texte dans l\'historique des conversations (data/sessions.json). À utiliser pour retrouver une info discutée précédemment.',
+    inputSchema: { type: 'object', properties: { q: { type: 'string', description: 'texte à rechercher (>= 2 caractères)' } }, required: ['q'] },
+    run: nativeSessionsSearch,
+  },
+  {
+    name: 'vcw_profile_memory',
+    description: 'Lit la mémoire d\'un profil d\'agent (SOUL.md + memory/MEMORY.md + memory/USER.md sous ~/.vibecodeweb/profiles/<nom>/).',
+    inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'nom du profil' } }, required: ['name'] },
+    run: nativeProfileMemory,
+  },
+  {
+    name: 'vcw_profiles_list',
+    description: 'Liste les profils d\'agents disponibles sur ce serveur VibeCodeWeb.',
+    inputSchema: { type: 'object', properties: {} },
+    run: nativeProfilesList,
+  },
+];
+
 /* ================= Substitution {{param}} ================= */
 
 const RE_PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
@@ -281,14 +377,17 @@ async function handleMessage(msg) {
       }
       case 'tools/list': {
         if (!hasId) return;
-        const tools = enabledTools().map((t) => ({
-          name: `vcw_${t.name}`,
-          description: typeof t.description === 'string' ? t.description : '',
-          inputSchema:
-            t.params && typeof t.params === 'object' && !Array.isArray(t.params)
-              ? t.params
-              : { type: 'object', properties: {} },
-        }));
+        const tools = [
+          ...enabledTools().map((t) => ({
+            name: `vcw_${t.name}`,
+            description: typeof t.description === 'string' ? t.description : '',
+            inputSchema:
+              t.params && typeof t.params === 'object' && !Array.isArray(t.params)
+                ? t.params
+                : { type: 'object', properties: {} },
+          })),
+          ...NATIVE_TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+        ];
         send({ jsonrpc: '2.0', id, result: { tools } });
         return;
       }
@@ -300,6 +399,21 @@ async function handleMessage(msg) {
           : {};
         const tool = enabledTools().find((t) => `vcw_${t.name}` === name);
         if (!tool) {
+          // outil natif vcw_* (mémoire / historique) ?
+          const native = NATIVE_TOOLS.find((t) => t.name === name);
+          if (native) {
+            log(`tools/call ${name} (natif)`);
+            const rn = native.run(args) || {};
+            send({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: String(rn.text || '').slice(0, MAX_TEXT) }],
+                ...(rn.isError ? { isError: true } : {}),
+              },
+            });
+            return;
+          }
           send({
             jsonrpc: '2.0',
             id,

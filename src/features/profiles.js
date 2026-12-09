@@ -1,0 +1,512 @@
+/**
+ * src/features/profiles.js — Profils d'agents façon Hermes (auto-chargée par le chargeur).
+ *
+ * Un profil = une home dir dédiée : <homeDir>/profiles/<nom>/  (~/.vibecodeweb/profiles/<nom>/)
+ *   profile.toml   métadonnées (display_name, description, kind, model, approval_policy,
+ *                  mistral_agent_id, skills[], tools[]) — source de vérité éditable
+ *   SOUL.md        personnalité → synchronisée vers ~/.vibe/prompts/<nom>.md (system_prompt_id)
+ *   memory/        MEMORY.md + USER.md → copiés dans context/AGENTS.md (lu par vibe à chaque session)
+ *   skills/        skills.txt = manifeste des skills actifs (les skills vivent dans ~/.vibe/skills)
+ *   context/       workdir de l'agent (home de travail) + AGENTS.md généré
+ *
+ * Synchro vibe (kind vibe|dual) à chaque sauvegarde :
+ *   ~/.vibe/agents/<nom>.toml   (agent_type, display_name, system_prompt_id=<nom>, active_model,
+ *                                enabled_skills, enabled_tools)
+ *   ~/.vibe/prompts/<nom>.md    = SOUL.md (system prompt custom : REMPLACE le prompt harness)
+ *
+ * Routes (toutes wrappées auth+CSRF+audit via le kit mcp.js) :
+ *   GET    /api/profiles                 → { profiles:[…] }
+ *   POST   /api/profiles                 → body {name, displayName?, …} → 201 { profile }
+ *   GET    /api/profiles/:name           → { profile } (détail complet)
+ *   PUT    /api/profiles/:name           → body partiel → 200 { profile } (resynchro vibe)
+ *   DELETE /api/profiles/:name           → body {removeVibeAgent?} → { ok:true }
+ *   POST   /api/profiles/:name/chat      → 201 { session } (session liée au profil)
+ *   GET    /api/profiles/:name/export    → JSON du profil (manifeste exportable)
+ *   POST   /api/profiles/import          → body { profile:{…} } → 201 { profile }
+ *   GET    /api/skills                   → { skills:[{name,description,path,scope}] } (~/.vibe/skills, ~/.agents/skills)
+ *
+ * Sécurité : name ^[A-Za-z0-9_-]{1,64}$ (RE_ID), realpath + contrôle de préfixe, écritures
+ * atomiques tmp+rename mode 0600, aucune exécution de shell string, secrets jamais loggés.
+ */
+
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import {
+  HttpError,
+  RE_ID,
+  wrap,
+  auditCall,
+  sendJson,
+  parseToml,
+  vibeHome,
+} from './mcp.js';
+
+const RE_SKILL_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const RE_MISTRAL_AGENT_ID = /^ag_[A-Za-z0-9_-]+$/;
+const KINDS = ['vibe', 'mistral', 'dual'];
+const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+const MAX = { displayName: 120, description: 500, model: 100, soul: 20000, memory: 20000, user: 8000, skills: 50, tools: 100 };
+
+/* ================= chemins sûrs ================= */
+
+function profilesRoot(ctx) {
+  const root = path.join(ctx.config.homeDir, 'profiles');
+  fs.mkdirSync(root, { recursive: true });
+  return fs.realpathSync(root);
+}
+
+function profileDir(ctx, name) {
+  if (typeof name !== 'string' || !RE_ID.test(name)) {
+    throw new HttpError(400, 'bad_request', 'name invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+  }
+  const root = profilesRoot(ctx);
+  const dir = path.join(root, name);
+  if (!fs.existsSync(dir)) return null;
+  const real = fs.realpathSync(dir);
+  if (real !== root && !real.startsWith(root + path.sep)) {
+    throw new HttpError(403, 'forbidden', 'chemin de profil hors de la racine autorisée');
+  }
+  return real;
+}
+
+function vibeDirs(ctx) {
+  const home = vibeHome();
+  return {
+    agents: path.join(home, '.vibe', 'agents'),
+    prompts: path.join(home, '.vibe', 'prompts'),
+    skills: [path.join(home, '.vibe', 'skills'), path.join(home, '.agents', 'skills')],
+  };
+}
+
+async function writeAtomic(file, content) {
+  const tmp = `${file}.tmp-${randomUUID()}`;
+  await fsp.writeFile(tmp, content, { mode: 0o600 });
+  await fsp.chmod(tmp, 0o600);
+  await fsp.rename(tmp, file);
+}
+
+/* ================= (dé)sérialisation TOML maison ================= */
+
+function tomlStr(s) {
+  return JSON.stringify(String(s)); // chaînes basiques TOML compatibles JSON
+}
+
+function toToml(fields) {
+  const lines = [];
+  for (const [k, v] of Object.entries(fields)) {
+    if (v === undefined || v === null || v === '') continue;
+    if (Array.isArray(v)) lines.push(`${k} = [${v.map(tomlStr).join(', ')}]`);
+    else if (typeof v === 'number' || typeof v === 'boolean') lines.push(`${k} = ${v}`);
+    else lines.push(`${k} = ${tomlStr(v)}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+const PROFILE_KEYS = {
+  display_name: 'displayName',
+  description: 'description',
+  kind: 'kind',
+  model: 'model',
+  approval_policy: 'approvalPolicy',
+  mistral_agent_id: 'mistralAgentId',
+  skills: 'skills',
+  tools: 'tools',
+};
+
+function tomlToProfile(name, doc, dir) {
+  const p = { name, path: dir };
+  for (const [tk, jk] of Object.entries(PROFILE_KEYS)) {
+    if (doc[tk] !== undefined) p[jk] = doc[tk];
+  }
+  p.kind = p.kind || 'vibe';
+  p.skills = Array.isArray(p.skills) ? p.skills.map(String) : [];
+  p.tools = Array.isArray(p.tools) ? p.tools.map(String) : [];
+  return p;
+}
+
+function profileToToml(p) {
+  return toToml({
+    display_name: p.displayName || '',
+    description: p.description || '',
+    kind: p.kind || 'vibe',
+    model: p.model || '',
+    approval_policy: p.approvalPolicy || '',
+    mistral_agent_id: p.mistralAgentId || '',
+    skills: p.skills || [],
+    tools: p.tools || [],
+  });
+}
+
+/* ================= lecture/écriture d'un profil ================= */
+
+function readFileSafe(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch { return ''; }
+}
+
+function readProfile(ctx, name) {
+  const dir = profileDir(ctx, name);
+  if (!dir) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
+  const tomlRaw = readFileSafe(path.join(dir, 'profile.toml'));
+  let doc = {};
+  if (tomlRaw.trim()) {
+    try { doc = parseToml(tomlRaw); } catch { doc = {}; } // profil lisible même si TOML cassé
+  }
+  const p = tomlToProfile(name, doc, dir);
+  p.soul = readFileSafe(path.join(dir, 'SOUL.md'));
+  p.memory = readFileSafe(path.join(dir, 'memory', 'MEMORY.md'));
+  p.user = readFileSafe(path.join(dir, 'memory', 'USER.md'));
+  p.skillsManifest = readFileSafe(path.join(dir, 'skills', 'skills.txt')).split('\n').map((s) => s.trim()).filter(Boolean);
+  const vd = vibeDirs(ctx);
+  p.hasVibeAgent = fs.existsSync(path.join(vd.agents, `${name}.toml`));
+  p.hasVibePrompt = fs.existsSync(path.join(vd.prompts, `${name}.md`));
+  return p;
+}
+
+function listProfiles(ctx) {
+  const root = profilesRoot(ctx);
+  let names = [];
+  try { names = fs.readdirSync(root).filter((n) => RE_ID.test(n) && fs.statSync(path.join(root, n)).isDirectory()); }
+  catch { return []; }
+  return names.sort().map((n) => {
+    try { return readProfile(ctx, n); } catch { return { name: n, path: path.join(root, n), kind: 'vibe', skills: [], tools: [] }; }
+  });
+}
+
+/* ================= synchro vibe (TOML agent + prompt + AGENTS.md) ================= */
+
+function vibeAgentToml(p) {
+  return (
+    `# Agent généré par VibeCodeWeb depuis le profil ~/.vibecodeweb/profiles/${p.name}/profile.toml\n` +
+    `# Éditez le profil dans l'UI (vue Profils), pas ce fichier.\n` +
+    toToml({
+      agent_type: 'agent',
+      display_name: p.displayName || p.name,
+      description: p.description || '',
+      system_prompt_id: p.name,
+      active_model: p.model || '',
+      enabled_skills: p.skills || [],
+      enabled_tools: p.tools || [],
+    })
+  );
+}
+
+function vibePromptMd(p) {
+  const soul = (p.soul || '').trim();
+  if (soul) return soul + '\n';
+  return (
+    `Tu es ${p.displayName || p.name}, un agent spécialisé hébergé dans VibeCodeWeb.\n` +
+    `Réponds en français, de façon concise et sourcée.\n`
+  );
+}
+
+function contextAgentsMd(p) {
+  return (
+    `# Contexte du profil « ${p.displayName || p.name} » — généré par VibeCodeWeb\n\n` +
+    `## Mémoire de l'agent (MEMORY.md)\n\n${(p.memory || '').trim() || '(vide)'}\n\n` +
+    `## Profil utilisateur (USER.md)\n\n${(p.user || '').trim() || '(vide)'}\n`
+  );
+}
+
+async function syncVibe(ctx, p) {
+  if (p.kind === 'mistral') return; // pas d'agent vibe local pour un pur profil mistral
+  const vd = vibeDirs(ctx);
+  fs.mkdirSync(vd.agents, { recursive: true });
+  fs.mkdirSync(vd.prompts, { recursive: true });
+  await writeAtomic(path.join(vd.agents, `${p.name}.toml`), vibeAgentToml(p));
+  await writeAtomic(path.join(vd.prompts, `${p.name}.md`), vibePromptMd(p));
+}
+
+async function removeVibeSync(ctx, name) {
+  const vd = vibeDirs(ctx);
+  for (const f of [path.join(vd.agents, `${name}.toml`), path.join(vd.prompts, `${name}.md`)]) {
+    try { await fsp.unlink(f); } catch { /* absent */ }
+  }
+}
+
+async function writeProfile(ctx, p) {
+  const root = profilesRoot(ctx);
+  const dir = path.join(root, p.name);
+  fs.mkdirSync(path.join(dir, 'memory'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'skills'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
+  await writeAtomic(path.join(dir, 'profile.toml'), profileToToml(p));
+  await writeAtomic(path.join(dir, 'SOUL.md'), p.soul || '');
+  await writeAtomic(path.join(dir, 'memory', 'MEMORY.md'), p.memory || '');
+  await writeAtomic(path.join(dir, 'memory', 'USER.md'), p.user || '');
+  await writeAtomic(path.join(dir, 'skills', 'skills.txt'), (p.skills || []).join('\n') + (p.skills && p.skills.length ? '\n' : ''));
+  await writeAtomic(path.join(dir, 'context', 'AGENTS.md'), contextAgentsMd(p));
+  await syncVibe(ctx, p);
+  return readProfile(ctx, p.name);
+}
+
+/* ================= validation du payload ================= */
+
+function validateProfilePayload(body, { partial = false } = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
+  }
+  const out = {};
+  if (!partial || body.name !== undefined) {
+    if (typeof body.name !== 'string' || !RE_ID.test(body.name)) {
+      throw new HttpError(400, 'bad_request', 'name requis (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    }
+    out.name = body.name;
+  }
+  const strField = (key, max, label) => {
+    if (body[key] === undefined) return;
+    if (body[key] !== null && (typeof body[key] !== 'string' || body[key].length > max)) {
+      throw new HttpError(400, 'bad_request', `${label} invalide (chaîne <= ${max} car.)`);
+    }
+    out[key] = body[key] === null ? '' : body[key].trim();
+  };
+  strField('displayName', MAX.displayName, 'displayName');
+  strField('description', MAX.description, 'description');
+  strField('model', MAX.model, 'model');
+  strField('soul', MAX.soul, 'soul (SOUL.md)');
+  strField('memory', MAX.memory, 'memory (MEMORY.md)');
+  strField('user', MAX.user, 'user (USER.md)');
+  if (body.kind !== undefined) {
+    if (!KINDS.includes(body.kind)) throw new HttpError(400, 'bad_request', `kind invalide (${KINDS.join('|')})`);
+    out.kind = body.kind;
+  }
+  if (body.approvalPolicy !== undefined) {
+    if (body.approvalPolicy !== '' && !APPROVAL_POLICIES.includes(body.approvalPolicy)) {
+      throw new HttpError(400, 'bad_request', `approvalPolicy invalide (${APPROVAL_POLICIES.join('|')})`);
+    }
+    out.approvalPolicy = body.approvalPolicy;
+  }
+  if (body.mistralAgentId !== undefined) {
+    if (body.mistralAgentId !== '' && (typeof body.mistralAgentId !== 'string' || !RE_MISTRAL_AGENT_ID.test(body.mistralAgentId))) {
+      throw new HttpError(400, 'bad_request', 'mistralAgentId invalide (attendu ^ag_[A-Za-z0-9_-]+$)');
+    }
+    out.mistralAgentId = body.mistralAgentId;
+  }
+  for (const [key, re, max, label] of [
+    ['skills', RE_SKILL_NAME, MAX.skills, 'skills'],
+    ['tools', /^[A-Za-z0-9_.-]{1,64}$/, MAX.tools, 'tools'],
+  ]) {
+    if (body[key] === undefined) continue;
+    if (!Array.isArray(body[key]) || body[key].length > max || body[key].some((v) => typeof v !== 'string' || !re.test(v))) {
+      throw new HttpError(400, 'bad_request', `${label} invalide (tableau <= ${max}, entrées ${re})`);
+    }
+    out[key] = body[key].map((s) => s.trim()).filter(Boolean);
+  }
+  return out;
+}
+
+/* ================= skills dispo (~/.vibe/skills, ~/.agents/skills) ================= */
+
+function parseSkillFrontmatter(text) {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  if (!m) return { name: '', description: '' };
+  const fm = m[1];
+  const get = (k) => {
+    const r = new RegExp(`^${k}:\\s*(.+)$`, 'm').exec(fm);
+    return r ? r[1].trim().replace(/^["']|["']$/g, '') : '';
+  };
+  return { name: get('name'), description: get('description') };
+}
+
+function listSkills(ctx) {
+  const vd = vibeDirs(ctx);
+  const out = [];
+  for (const [i, base] of vd.skills.entries()) {
+    let subs = [];
+    try { subs = fs.readdirSync(base).filter((n) => fs.statSync(path.join(base, n)).isDirectory()); } catch { continue; }
+    for (const sub of subs.sort()) {
+      const file = path.join(base, sub, 'SKILL.md');
+      if (!fs.existsSync(file)) continue;
+      const fm = parseSkillFrontmatter(readFileSafe(file));
+      out.push({
+        name: fm.name || sub,
+        description: fm.description,
+        path: path.join(base, sub),
+        scope: i === 0 ? '~/.vibe/skills' : '~/.agents/skills',
+      });
+    }
+  }
+  return out;
+}
+
+/* ================= création de session liée à un profil ================= */
+
+function createSessionForProfile(ctx, p) {
+  const { config, store } = ctx;
+  const now = new Date().toISOString();
+  const session = {
+    id: randomUUID(),
+    title: p.displayName || p.name,
+    workdir: config.homeDir,
+    model: p.model || config.defaultModel,
+    agent: '',
+    approvalPolicy: p.approvalPolicy || config.defaultApproval,
+    kind: 'vibe',
+    mistralAgentId: null,
+    profile: p.name,
+    vibeSessionId: null,
+    createdAt: now,
+    updatedAt: now,
+    activeRunId: null,
+    entries: [],
+  };
+  if (p.kind === 'mistral') {
+    if (!p.mistralAgentId) {
+      throw new HttpError(400, 'bad_request', 'profil mistral sans mistralAgentId : renseignez-le dans le profil');
+    }
+    session.kind = 'mistral';
+    session.mistralAgentId = p.mistralAgentId;
+    session.workdir = config.homeDir;
+  } else {
+    // workdir = home du profil : profiles/<nom>/context (créé auto)
+    const ctxDir = path.join(profilesRoot(ctx), p.name, 'context');
+    fs.mkdirSync(ctxDir, { recursive: true });
+    session.workdir = fs.realpathSync(ctxDir);
+    session.agent = p.name; // agent vibe généré par la synchro
+  }
+  store.insertSession(session);
+  return session;
+}
+
+/* ================= register ================= */
+
+export function register(ctx) {
+  const { app } = ctx;
+
+  // GET /api/profiles
+  app.get('/api/profiles', wrap(ctx, 'GET', '/api/profiles', async (c) => {
+    sendJson(c.res, 200, { profiles: listProfiles(ctx) });
+  }));
+
+  // GET /api/skills (sélecteur de skills de l'UI)
+  app.get('/api/skills', wrap(ctx, 'GET', '/api/skills', async (c) => {
+    sendJson(c.res, 200, { skills: listSkills(ctx) });
+  }));
+
+  // POST /api/profiles
+  app.post('/api/profiles', wrap(ctx, 'POST', '/api/profiles', async (c) => {
+    const { res, body, ip } = c;
+    const v = validateProfilePayload(body);
+    if (profileDir(ctx, v.name)) {
+      throw new HttpError(409, 'conflict', `profil « ${v.name} » existe déjà`);
+    }
+    const p = await writeProfile(ctx, {
+      name: v.name,
+      displayName: v.displayName || v.name,
+      description: v.description || '',
+      kind: v.kind || 'vibe',
+      model: v.model || '',
+      approvalPolicy: v.approvalPolicy || '',
+      mistralAgentId: v.mistralAgentId || '',
+      skills: v.skills || [],
+      tools: v.tools || [],
+      soul: v.soul || '',
+      memory: v.memory || '',
+      user: v.user || '',
+    });
+    auditCall(ctx, ip, 'profile.create', p.name, `kind:${p.kind}`);
+    sendJson(res, 201, { profile: p });
+  }));
+
+  // POST /api/profiles/import (body { profile:{…} } ou profil direct)
+  app.post('/api/profiles/import', wrap(ctx, 'POST', '/api/profiles/import', async (c) => {
+    const { res, body, ip } = c;
+    const raw = body && body.profile && typeof body.profile === 'object' ? body.profile : body;
+    const v = validateProfilePayload(raw);
+    if (profileDir(ctx, v.name)) {
+      throw new HttpError(409, 'conflict', `profil « ${v.name} » existe déjà (supprimez-le avant import)`);
+    }
+    const p = await writeProfile(ctx, {
+      name: v.name,
+      displayName: v.displayName || v.name,
+      description: v.description || '',
+      kind: v.kind || 'vibe',
+      model: v.model || '',
+      approvalPolicy: v.approvalPolicy || '',
+      mistralAgentId: v.mistralAgentId || '',
+      skills: v.skills || [],
+      tools: v.tools || [],
+      soul: v.soul || '',
+      memory: v.memory || '',
+      user: v.user || '',
+    });
+    auditCall(ctx, ip, 'profile.import', p.name, `kind:${p.kind}`);
+    sendJson(res, 201, { profile: p });
+  }));
+
+  // GET /api/profiles/:name
+  app.get('/api/profiles/:name', wrap(ctx, 'GET', '/api/profiles/:name', async (c) => {
+    sendJson(c.res, 200, { profile: readProfile(ctx, c.params.name) });
+  }));
+
+  // PUT /api/profiles/:name (partiel)
+  app.put('/api/profiles/:name', wrap(ctx, 'PUT', '/api/profiles/:name', async (c) => {
+    const { res, body, ip } = c;
+    const name = c.params.name;
+    const current = readProfile(ctx, name); // 404 si absent
+    const v = validateProfilePayload({ ...current, ...body, name }, { partial: true });
+    const p = await writeProfile(ctx, {
+      name,
+      displayName: v.displayName !== undefined ? v.displayName : (current.displayName || name),
+      description: v.description !== undefined ? v.description : (current.description || ''),
+      kind: v.kind || current.kind || 'vibe',
+      model: v.model !== undefined ? v.model : (current.model || ''),
+      approvalPolicy: v.approvalPolicy !== undefined ? v.approvalPolicy : (current.approvalPolicy || ''),
+      mistralAgentId: v.mistralAgentId !== undefined ? v.mistralAgentId : (current.mistralAgentId || ''),
+      skills: v.skills !== undefined ? v.skills : (current.skills || []),
+      tools: v.tools !== undefined ? v.tools : (current.tools || []),
+      soul: v.soul !== undefined ? v.soul : (current.soul || ''),
+      memory: v.memory !== undefined ? v.memory : (current.memory || ''),
+      user: v.user !== undefined ? v.user : (current.user || ''),
+    });
+    auditCall(ctx, ip, 'profile.update', name, Object.keys(v).join(','));
+    sendJson(res, 200, { profile: p });
+  }));
+
+  // DELETE /api/profiles/:name — body { removeVibeAgent?:boolean } supprime aussi le TOML+prompt vibe
+  app.delete('/api/profiles/:name', wrap(ctx, 'DELETE', '/api/profiles/:name', async (c) => {
+    const { res, body, ip } = c;
+    const name = c.params.name;
+    const dir = profileDir(ctx, name);
+    if (!dir) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (body && body.removeVibeAgent === true) await removeVibeSync(ctx, name);
+    auditCall(ctx, ip, 'profile.delete', name, 'ok');
+    sendJson(res, 200, { ok: true });
+  }));
+
+  // POST /api/profiles/:name/chat → session liée au profil
+  app.post('/api/profiles/:name/chat', wrap(ctx, 'POST', '/api/profiles/:name/chat', async (c) => {
+    const { res, ip } = c;
+    const p = readProfile(ctx, c.params.name);
+    const session = createSessionForProfile(ctx, p);
+    auditCall(ctx, ip, 'profile.chat', p.name, `session:${session.id}`);
+    sendJson(res, 201, { session });
+  }));
+
+  // GET /api/profiles/:name/export → manifeste JSON exportable
+  app.get('/api/profiles/:name/export', wrap(ctx, 'GET', '/api/profiles/:name/export', async (c) => {
+    const p = readProfile(ctx, c.params.name);
+    const vd = vibeDirs(ctx);
+    sendJson(c.res, 200, {
+      profile: {
+        name: p.name,
+        displayName: p.displayName || '',
+        description: p.description || '',
+        kind: p.kind,
+        model: p.model || '',
+        approvalPolicy: p.approvalPolicy || '',
+        mistralAgentId: p.mistralAgentId || '',
+        skills: p.skills || p.skillsManifest || [],
+        tools: p.tools || [],
+        soul: p.soul || '',
+        memory: p.memory || '',
+        user: p.user || '',
+      },
+      vibeAgentToml: p.hasVibeAgent ? readFileSafe(path.join(vd.agents, `${p.name}.toml`)) : null,
+      exportedAt: new Date().toISOString(),
+      app: 'vibecodeweb',
+    });
+  }));
+}
