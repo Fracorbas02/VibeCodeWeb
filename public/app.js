@@ -1492,40 +1492,83 @@ function parseMaybeJson(v) {
   try { return JSON.parse(v); } catch { return null; }
 }
 
-// Extrait {path, oldStr, newStr, isWrite} d'une entrée tool d'édition de fichier, sinon null
+// Extrait {path, oldStr, newStr, isWrite} d'une entrée tool d'édition de fichier, sinon null.
+// Sources, par priorité : 1) part ACP {type:'diff', path, oldText?, newText?} dans content ;
+// 2) input/args/arguments (objet ou string JSON, clés snake_case OU camelCase) ;
+// 3) output d'écriture {filePath, content, previousContent?}
 function extractFileDiff(e) {
   if (!e || typeof e !== 'object') return null;
-  let input = e.input !== undefined ? parseMaybeJson(e.input) : null;
-  if ((!input || typeof input !== 'object') && Array.isArray(e.content)) {
+  const pick = (o) => {
+    if (!o || typeof o !== 'object') return null;
+    const path = o.file_path || o.filePath || o.path || o.filename || o.fileName;
+    if (typeof path !== 'string' || !path) return null;
+    const oldV = o.old_string !== undefined ? o.old_string : o.oldString !== undefined ? o.oldString
+      : o.oldText !== undefined ? o.oldText : o.previousContent;
+    const newV = o.new_string !== undefined ? o.new_string : o.newString !== undefined ? o.newString
+      : o.newText !== undefined ? o.newText : o.new_content !== undefined ? o.new_content : o.content;
+    const name = String(e.name || e.toolName || '');
+    const looksEdit = /edit|write|patch|apply|str_replace|replace/i.test(name) ||
+      oldV !== undefined || newV !== undefined;
+    if (!looksEdit) return null;
+    if (typeof newV !== 'string' && typeof oldV !== 'string') return null;
+    return {
+      path,
+      oldStr: typeof oldV === 'string' ? oldV : '',
+      newStr: typeof newV === 'string' ? newV : '',
+      isWrite: oldV === undefined,
+    };
+  };
+  if (Array.isArray(e.content)) {
+    for (const p of e.content) {
+      if (p && p.type === 'diff' && typeof p.path === 'string' && p.path) {
+        return {
+          path: p.path,
+          oldStr: typeof p.oldText === 'string' ? p.oldText : '',
+          newStr: typeof p.newText === 'string' ? p.newText : '',
+          isWrite: p.oldText === undefined,
+        };
+      }
+    }
+    // part content avec arguments_json embarqué
     for (const p of e.content) {
       const aj = p && (p.arguments_json || p.argumentsJson);
-      const x = aj !== undefined ? parseMaybeJson(aj) : null;
-      if (x && typeof x === 'object') { input = x; break; }
+      if (aj !== undefined) {
+        const r = pick(parseMaybeJson(aj));
+        if (r) return r;
+      }
     }
   }
-  if ((!input || typeof input !== 'object')) {
-    const x = parseMaybeJson(e.args !== undefined ? e.args : e.arguments);
-    if (x && typeof x === 'object') input = x;
+  for (const v of [e.input, e.args, e.arguments]) {
+    const r = pick(parseMaybeJson(v));
+    if (r) return r;
   }
-  if (!input || typeof input !== 'object') return null;
-  const path = input.file_path || input.filePath || input.path || input.filename;
-  if (typeof path !== 'string' || !path) return null;
-  const name = String(e.name || e.toolName || '');
-  const looksEdit = /edit|write|patch|apply|str_replace|replace/i.test(name) ||
-    ('old_string' in input) || ('new_string' in input);
-  if (!looksEdit) return null;
-  const oldStr = typeof input.old_string === 'string' ? input.old_string : '';
-  const newStr = typeof input.new_string === 'string' ? input.new_string
-    : typeof input.new_content === 'string' ? input.new_content
-    : typeof input.content === 'string' ? input.content : null;
-  if (newStr === null && !oldStr) return null;
-  return { path, oldStr, newStr: newStr || '', isWrite: !('old_string' in input) };
+  const out = parseMaybeJson(e.output);
+  if (out && typeof out === 'object') {
+    const r = pick(out.result && typeof out.result === 'object' ? out.result : out);
+    if (r) return r;
+    if (typeof out.filePath === 'string' && typeof out.content === 'string') {
+      return {
+        path: out.filePath,
+        oldStr: typeof out.previousContent === 'string' ? out.previousContent : '',
+        newStr: out.content,
+        isWrite: !out.previousContent,
+      };
+    }
+  }
+  return null;
 }
 
 // Mini-diff ligne par ligne (prefix/suffix communs), retourne null si trop gros
 function diffLines(oldStr, newStr, maxLines = 400) {
-  const a = oldStr === '' ? [] : String(oldStr).split('\n');
-  const b = newStr === '' ? [] : String(newStr).split('\n');
+  // split en lignes ; une chaîne vide = 0 ligne, un "\n" final ne crée pas de ligne fantôme
+  const splitLines = (s) => {
+    if (s === '') return [];
+    const ls = String(s).split('\n');
+    if (ls.length && ls[ls.length - 1] === '') ls.pop();
+    return ls;
+  };
+  const a = splitLines(oldStr);
+  const b = splitLines(newStr);
   if (a.length + b.length > 8000) return null;
   let pre = 0;
   while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
