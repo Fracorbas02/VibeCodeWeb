@@ -1,4 +1,6 @@
 // src/core/store.js — persistance atomique (tmp + rename) de data/sessions.json et data/teams.json, chargement au boot
+// Contenu sensible (transcripts, réglages) : fichiers toujours en 0600, y compris au premier
+// chargement (durcit les perms héritées d'une version antérieure du fichier sur disque).
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -8,7 +10,12 @@ export function createStore(dataDir) {
   const teamsFile = path.join(dataDir, 'teams.json');
   const projectsFile = path.join(dataDir, 'projects.json'); // index des projets (dossiers dans <homeDir>/projects)
 
+  function hardenPerms(file) {
+    try { fs.chmodSync(file, 0o600); } catch { /* fichier absent : rien à durcir */ }
+  }
+
   function loadList(file, key) {
+    hardenPerms(file);
     try {
       const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (Array.isArray(raw)) return raw;
@@ -19,14 +26,17 @@ export function createStore(dataDir) {
     }
   }
 
-  // écriture atomique : fichier tmp + rename
+  // écriture atomique : fichier tmp (0600) + rename, puis chmod 0600 sur la cible
   function persist(file, data) {
     const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600); // 0600 même si l'umask est permissif
     fs.renameSync(tmp, file);
+    hardenPerms(file);
   }
 
   function loadObj(file) {
+    hardenPerms(file);
     try {
       const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
       return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};

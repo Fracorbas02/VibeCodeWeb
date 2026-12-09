@@ -5,6 +5,9 @@ import path from 'node:path';
 export function createLogger(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const auditFile = path.join(dataDir, 'audit.log');
+  // contient des IPs + un historique d'actions : jamais lisible par un autre utilisateur du
+  // système (durcit aussi les perms héritées d'un audit.log créé par une version antérieure)
+  try { fs.chmodSync(auditFile, 0o600); } catch { /* fichier absent : créé 0600 ci-dessous */ }
 
   const ts = () => new Date().toISOString();
 
@@ -31,7 +34,7 @@ export function createLogger(dataDir) {
         status: String(status),
       });
       try {
-        fs.appendFileSync(auditFile, line + '\n');
+        fs.appendFileSync(auditFile, line + '\n', { mode: 0o600 });
       } catch (err) {
         console.error(`[${ts()}] ERROR audit write failed: ${err.message}`);
       }
