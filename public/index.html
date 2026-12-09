@@ -30,7 +30,6 @@
     <span class="brand"><span class="brand-mark" aria-hidden="true"></span>VibeCodeWeb</span>
     <nav id="nav">
       <a data-route="#/chat" href="#/chat">Chat</a>
-      <a data-route="#/profiles" href="#/profiles">Profils</a>
       <a data-route="#/teams" href="#/teams">Projets</a>
       <a data-route="#/agents" href="#/agents">Agents</a>
       <a data-route="#/settings" href="#/settings">Réglages</a>
@@ -213,63 +212,7 @@
         </div>
       </section>
 
-      <!-- Vue profils : home dédiée par agent (SOUL.md, mémoire, contexte, skills) -->
-      <section id="view-profiles" class="view" hidden>
-        <h2>Profils d’agents</h2>
-        <p class="dim">Chaque profil a sa home dédiée <code>~/.vibecodeweb/profiles/&lt;nom&gt;/</code> (profile.toml, SOUL.md, memory/, skills/, context/) et resynchronise l’agent vibe <code>~/.vibe/agents/&lt;nom&gt;.toml</code> + <code>~/.vibe/prompts/&lt;nom&gt;.md</code> (system_prompt_id). La mémoire est copiée dans <code>context/AGENTS.md</code>, lu par vibe à chaque session.</p>
-        <div class="btn-row" id="profile-actions">
-          <button type="button" id="profile-new" class="primary">+ Nouveau profil</button>
-          <label class="btn-like" for="profile-import-file">Importer JSON</label>
-          <input type="file" id="profile-import-file" accept="application/json,.json" hidden>
-        </div>
-        <div id="profile-cards" class="card-list"></div>
-        <form id="profile-form" class="panel" hidden>
-          <h3 id="profile-form-title">Nouveau profil</h3>
-          <input type="hidden" id="profile-name-old">
-          <div class="form-grid">
-            <label for="profile-name">Nom (id)</label>
-            <input type="text" id="profile-name" required maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="neo">
-            <label for="profile-display">Nom affiché</label>
-            <input type="text" id="profile-display" maxlength="120" placeholder="Cyber">
-            <label for="profile-description">Description</label>
-            <input type="text" id="profile-description" maxlength="500" placeholder="Expert cybersécurité…">
-            <label for="profile-kind">Type</label>
-            <select id="profile-kind">
-              <option value="vibe">vibe (local, sur le serveur)</option>
-              <option value="mistral">mistral (agent managé Studio)</option>
-              <option value="dual">dual (les deux)</option>
-            </select>
-            <label for="profile-model">Modèle</label>
-            <select id="profile-model"></select>
-            <label for="profile-approval">Approbation</label>
-            <select id="profile-approval"></select>
-            <label for="profile-mistral-id">Agent managé (id)</label>
-            <input type="text" id="profile-mistral-id" maxlength="80" placeholder="ag_… (si kind mistral/dual)">
-            <label for="profile-skills">Skills (depuis ~/.vibe/skills)</label>
-            <div>
-              <div class="btn-row tight">
-                <button type="button" id="profile-skills-all" class="btn-mini">Tout cocher</button>
-                <button type="button" id="profile-skills-none" class="btn-mini">Tout décocher</button>
-              </div>
-              <div id="profile-skills" class="check-row tools-grid skills-grid"></div>
-            </div>
-            <label for="profile-tools">Outils activés (séparés par des espaces)</label>
-            <input type="text" id="profile-tools" maxlength="1000" placeholder="bash read_file web_search">
-            <label for="profile-soul">SOUL.md (personnalité → system prompt)</label>
-            <textarea id="profile-soul" rows="8" spellcheck="false" placeholder="Tu es … (identité en première ligne : le prompt harness est remplacé)"></textarea>
-            <label for="profile-memory">MEMORY.md (mémoire de l’agent)</label>
-            <textarea id="profile-memory" rows="4" spellcheck="false" placeholder="Faits mémorisés par l’agent…"></textarea>
-            <label for="profile-user">USER.md (infos sur l’utilisateur)</label>
-            <textarea id="profile-user" rows="4" spellcheck="false" placeholder="Préférences, contexte utilisateur…"></textarea>
-          </div>
-          <div class="btn-row">
-            <button type="submit" id="profile-save" class="primary">Enregistrer</button>
-            <button type="button" id="profile-cancel">Annuler</button>
-          </div>
-        </form>
-      </section>
-
-      <!-- Vue agents : locaux (vibe) + managés (Mistral) -->
+      <!-- Vue agents : locaux (vibe, profils auto-sync) + managés (Mistral) -->
       <section id="view-agents" class="view" hidden>
         <h2>Agents</h2>
 
@@ -311,6 +254,8 @@
                 </div>
                 <label for="agent-tools-extra">Autres outils (séparés par des espaces)</label>
                 <input type="text" id="agent-tools-extra" maxlength="1000" placeholder="run_typescript, …">
+                <label for="agent-soul">Prompt système (SOUL.md du profil)</label>
+                <textarea id="agent-soul" rows="6" maxlength="20000" spellcheck="false" placeholder="Personnalité de l'agent (sync auto vers ~/.vibe/prompts/<name>.md)…"></textarea>
               </div>
               <p class="dim small" id="agent-profile-note"></p>
               <details class="toml-preview">

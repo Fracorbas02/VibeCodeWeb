@@ -2,10 +2,12 @@
  * src/features/agents.js — Bloc « features » de VibeCodeWeb.
  *
  * CRUD des agents custom Vibe : fichiers TOML dans ~/.vibe/agents/*.toml
- *   - GET    /api/agents        → liste parsée (parseur TOML minimal)
- *   - GET    /api/agents/:name  → { name, toml } (contenu brut)
- *   - PUT    /api/agents/:name  → body { toml } → écrit <name>.toml (mode 0600) → { name }
- *   - DELETE /api/agents/:name  → { ok: true }
+ *   - GET    /api/agents        → liste parsée (parseur TOML minimal) + hasProfile par agent
+ *   - GET    /api/agents/:name  → { name, toml, soul, hasProfile }
+ *   - PUT    /api/agents/:name  → body { toml, soul? } → écrit <name>.toml (mode 0600) → { name, profile }
+ *     Auto-sync : crée/met à jour le profil VibeCodeWeb de l'agent (profiles.js) ;
+ *     un échec de synchro ne fait pas échouer le PUT (TOML déjà écrit, warn loggé).
+ *   - DELETE /api/agents/:name  → { ok: true } (le profil est conservé)
  *
  * Sécurité : name validé ^[A-Za-z0-9_-]{1,64}$, realpath + préfixe pour refuser toute
  * sortie de ~/.vibe/agents (y compris via symlink). Auth/CSRF appliquées par le kit
@@ -26,6 +28,7 @@ import {
   sendJson,
   vibeHome,
 } from './mcp.js';
+import { ensureProfileFromAgent, readProfileSoul, hasProfile } from './profiles.js'; // pas de cycle : profiles.js n'importe pas agents.js
 
 /* ================= Constantes ================= */
 
@@ -100,12 +103,13 @@ export function register(ctx) {
       } catch {
         // fichier illisible ou TOML invalide : on liste quand même (name + file)
       }
+      agent.hasProfile = hasProfile(ctx, name); // auto-sync profil ↔ agent
       agents.push(agent);
     }
     sendJson(c.res, 200, { agents });
   }));
 
-  // GET /api/agents/:name — contenu brut
+  // GET /api/agents/:name — contenu brut + soul du profil synchronisé + hasProfile
   app.get('/api/agents/:name', wrap(ctx, 'GET', '/api/agents/:name', async (c) => {
     const { name } = c.params;
     const { file } = resolveAgentFile(ctx, name);
@@ -115,10 +119,11 @@ export function register(ctx) {
     } catch {
       throw new HttpError(404, 'not_found', `agent « ${name} » introuvable`);
     }
-    sendJson(c.res, 200, { name, toml });
+    sendJson(c.res, 200, { name, toml, soul: readProfileSoul(ctx, name), hasProfile: hasProfile(ctx, name) });
   }));
 
-  // PUT /api/agents/:name — body { toml } → écrit <name>.toml (mode 0600, écriture atomique tmp+rename)
+  // PUT /api/agents/:name — body { toml, soul? } → écrit <name>.toml (mode 0600, écriture atomique tmp+rename)
+  // puis auto-sync du profil VibeCodeWeb (création/mise à jour, synchro vibe incluse)
   app.put('/api/agents/:name', wrap(ctx, 'PUT', '/api/agents/:name', async (c) => {
     const { res, params, body, ip } = c;
     const { name } = params;
@@ -127,8 +132,13 @@ export function register(ctx) {
     if (typeof toml !== 'string' || !toml.trim()) {
       throw new HttpError(400, 'bad_request', 'champ toml requis (chaîne non vide)');
     }
+    const soul = body && body.soul;
+    if (soul !== undefined && soul !== null && (typeof soul !== 'string' || soul.length > 20000)) {
+      throw new HttpError(400, 'bad_request', 'champ soul invalide (chaîne optionnelle <= 20000 car.)');
+    }
+    let doc;
     try {
-      parseToml(toml); // validation syntaxique TOML minimale
+      doc = parseToml(toml); // validation syntaxique TOML minimale
     } catch (e) {
       auditCall(ctx, ip, 'agents.put', name, 'error');
       throw new HttpError(400, 'bad_request', `TOML invalide: ${String(e.message).slice(0, 200)}`);
@@ -143,8 +153,31 @@ export function register(ctx) {
       try { await fsp.unlink(tmp); } catch { /* ignore */ }
       throw new HttpError(500, 'internal', `écriture impossible: ${String(e.message).slice(0, 120)}`);
     }
+    // auto-sync profil ↔ agent : le TOML est écrit, on crée/met à jour le profil (jamais bloquant)
+    const profileExisted = hasProfile(ctx, name);
+    try {
+      await ensureProfileFromAgent(ctx, name, {
+        displayName: typeof doc.display_name === 'string' ? doc.display_name : undefined,
+        description: typeof doc.description === 'string' ? doc.description : undefined,
+        model: typeof doc.active_model === 'string' ? doc.active_model : undefined,
+        approvalPolicy: typeof doc.approval_policy === 'string' ? doc.approval_policy : undefined,
+        skills: Array.isArray(doc.enabled_skills) ? doc.enabled_skills.map(String) : undefined,
+        tools: Array.isArray(doc.enabled_tools) ? doc.enabled_tools.map(String) : undefined,
+        soul: typeof soul === 'string' ? soul : undefined, // undefined → SOUL.md conservé
+      });
+      if (hasProfile(ctx, name)) {
+        auditCall(ctx, ip, 'agent.profile.sync', name, profileExisted ? 'updated' : 'created');
+      }
+    } catch (e) {
+      // le PUT ne doit pas échouer : l'agent TOML est déjà écrit, on loggue juste un warn (pas de secret)
+      try {
+        if (ctx.logger && typeof ctx.logger.warn === 'function') {
+          ctx.logger.warn(`agent.profile.sync ${name}: ${String((e && e.message) || e).slice(0, 150)}`);
+        }
+      } catch { /* ignore */ }
+    }
     auditCall(ctx, ip, 'agents.put', name, 'ok');
-    sendJson(res, 200, { name });
+    sendJson(res, 200, { name, profile: hasProfile(ctx, name) });
   }));
 
   // DELETE /api/agents/:name

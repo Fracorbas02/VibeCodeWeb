@@ -250,6 +250,79 @@ async function writeProfile(ctx, p) {
   return readProfile(ctx, p.name);
 }
 
+/* ================= auto-sync profil ← agent (appelé par agents.js) ================= */
+
+/** Vrai si le profil <name> existe (profiles/<name>/profile.toml présent). */
+export function hasProfile(ctx, name) {
+  if (typeof name !== 'string' || !RE_ID.test(name)) return false;
+  let dir;
+  try { dir = profileDir(ctx, name); } catch { return false; }
+  return !!dir && fs.existsSync(path.join(dir, 'profile.toml'));
+}
+
+/** Contenu de profiles/<name>/SOUL.md ('' si profil absent ou champ invalide). */
+export function readProfileSoul(ctx, name) {
+  if (typeof name !== 'string' || !RE_ID.test(name)) return '';
+  let dir;
+  try { dir = profileDir(ctx, name); } catch { return ''; }
+  if (!dir) return '';
+  return readFileSafe(path.join(dir, 'SOUL.md'));
+}
+
+/**
+ * Crée ou met à jour le profil <name> à partir des champs fournis par l'agent vibe.
+ * fields = { displayName?, description?, model?, approvalPolicy?, skills?, tools?, soul? } (tous optionnels) :
+ *  - profil absent → création (kind 'vibe', displayName = fields.displayName || name, + champs fournis)
+ *    via la logique interne existante (writeProfile + syncVibe) ;
+ *  - profil existant → seuls les champs fournis ( !== undefined ) sont remplacés (readProfile, merge,
+ *    writeProfile) — writeProfile resynchronise déjà le TOML vibe + le prompt (~/.vibe/prompts/<name>.md) ;
+ *  - soul n'est JAMAIS écrasé si fields.soul est undefined (SOUL.md existant conservé).
+ * Retourne le profil résultant (readProfile).
+ */
+export async function ensureProfileFromAgent(ctx, name, fields = {}) {
+  if (typeof name !== 'string' || !RE_ID.test(name)) {
+    throw new HttpError(400, 'bad_request', 'name invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+  }
+  const f = fields && typeof fields === 'object' && !Array.isArray(fields) ? fields : {};
+  if (f.soul !== undefined && (typeof f.soul !== 'string' || f.soul.length > MAX.soul)) {
+    throw new HttpError(400, 'bad_request', `soul invalide (chaîne <= ${MAX.soul} car.)`);
+  }
+  if (!profileDir(ctx, name)) {
+    // création
+    return writeProfile(ctx, {
+      name,
+      displayName: typeof f.displayName === 'string' && f.displayName ? f.displayName : name,
+      description: typeof f.description === 'string' ? f.description : '',
+      kind: 'vibe',
+      model: typeof f.model === 'string' ? f.model : '',
+      approvalPolicy: typeof f.approvalPolicy === 'string' ? f.approvalPolicy : '',
+      mistralAgentId: '',
+      skills: Array.isArray(f.skills) ? f.skills.map(String) : [],
+      tools: Array.isArray(f.tools) ? f.tools.map(String) : [],
+      soul: typeof f.soul === 'string' ? f.soul : '',
+      memory: '',
+      user: '',
+    });
+  }
+  // mise à jour partielle : merge sur le profil courant, champs fournis uniquement
+  const current = readProfile(ctx, name);
+  const pickStr = (v, cur, fallback) => (typeof v === 'string' ? v : (cur !== undefined && cur !== null ? cur : fallback));
+  return writeProfile(ctx, {
+    name,
+    displayName: f.displayName !== undefined ? pickStr(f.displayName, current.displayName, name) : (current.displayName || name),
+    description: f.description !== undefined ? pickStr(f.description, current.description, '') : (current.description || ''),
+    kind: current.kind || 'vibe',
+    model: f.model !== undefined ? pickStr(f.model, current.model, '') : (current.model || ''),
+    approvalPolicy: f.approvalPolicy !== undefined ? pickStr(f.approvalPolicy, current.approvalPolicy, '') : (current.approvalPolicy || ''),
+    mistralAgentId: current.mistralAgentId || '',
+    skills: Array.isArray(f.skills) ? f.skills.map(String) : (current.skills || []),
+    tools: Array.isArray(f.tools) ? f.tools.map(String) : (current.tools || []),
+    soul: f.soul !== undefined ? f.soul : (current.soul || ''), // jamais écrasé si undefined
+    memory: current.memory || '',
+    user: current.user || '',
+  });
+}
+
 /* ================= validation du payload ================= */
 
 function validateProfilePayload(body, { partial = false } = {}) {

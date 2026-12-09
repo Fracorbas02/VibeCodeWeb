@@ -96,7 +96,6 @@ const state = {
   agents: [],            // GET /api/agents (locaux)
   profiles: [],          // GET /api/profiles (profils façon Hermes)
   skills: [],            // GET /api/skills (skills ~/.vibe/skills)
-  currentProfile: null,
   mcp: [],
   tools: [],             // GET /api/tools (outils personnalisés, addendum v4 §13.4)
   teams: [],             // GET /api/teams
@@ -104,6 +103,8 @@ const state = {
   currentProjectId: null,
   currentProject: null,  // détail complet du projet ouvert (GET /api/projects/:id)
   projectMode: null,     // id du projet dans lequel on est « entré » (espace de chat scoping projet), ou null
+  folded: new Set(),     // ids de dossiers de la sidebar PROJETS repliés (par défaut tous repliés sauf projectMode)
+  convProjectId: null,   // projet ciblé par le bouton « + » d'un dossier (modale nouvelle conversation)
   mistralStatus: null,   // GET /api/mistral/status
   mistralAgents: [],     // GET /api/mistral/agents
   connectors: [],        // GET /api/mistral/connectors
@@ -226,6 +227,8 @@ async function onLogout() {
   state.sessions = [];
   state.teams = [];
   state.projectMode = null;
+  state.folded = new Set();
+  state.convProjectId = null;
   closeStream();
   closeTeamStream();
   showLogin();
@@ -335,6 +338,7 @@ async function loadTeams() {
     if (e.status === 401) throw e;
     state.teams = []; // backend sans route /api/teams (v3 non déployé) : liste vide
   }
+  renderProjectSidebar(); // les dossiers PROJETS dépendent aussi des équipes
 }
 
 async function loadMistralStatus() {
@@ -383,10 +387,9 @@ async function bootData() {
 }
 
 /* ---------- routeur de hachage ---------- */
-const ROUTES = ['#/chat', '#/profiles', '#/teams', '#/agents', '#/settings'];
+const ROUTES = ['#/chat', '#/teams', '#/agents', '#/settings'];
 const VIEW_IDS = {
   '#/chat': 'chat-view',
-  '#/profiles': 'view-profiles',
   '#/teams': 'view-teams',
   '#/agents': 'view-agents',
   '#/settings': 'view-settings',
@@ -403,7 +406,6 @@ function route() {
   for (const r of ROUTES) byId(VIEW_IDS[r]).hidden = r !== h;
   const loaders = {
     '#/chat': loadChatView,
-    '#/profiles': loadProfilesView,
     '#/teams': loadTeamsView,
     '#/agents': loadAgentsView,
     '#/settings': loadSettingsView,
@@ -415,6 +417,7 @@ function route() {
 async function loadSessions(selectId) {
   const data = await api('/api/sessions');
   state.sessions = (data && data.sessions) || [];
+  renderProjectSidebar(); // les dossiers PROJETS dépendent des sessions
   let want = selectId || state.currentSessionId;
   if (!want && state.sessions.length) {
     // scoping projet : pré-sélectionner la plus récente DU PROJET (sans forcer si une session
@@ -442,13 +445,13 @@ function renderSessionList() {
   const sorted = [...state.sessions].sort((a, b) =>
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   const visible = sorted.filter((s) => {
-    if (state.projectMode && s.projectId !== state.projectMode) return false; // scoping projet
+    // les conversations de projet restent dans leur dossier de la sidebar PROJETS :
+    // #session-list = conversations SANS projet + celles du projectMode courant
+    if (s.projectId && s.projectId !== state.projectMode) return false;
     return !q || String(s.title || '').toLowerCase().includes(q) || String(s.id).includes(q);
   });
   if (!visible.length) {
-    const msg = state.projectMode
-      ? 'Aucune conversation dans ce projet.'
-      : (state.sessions.length ? 'Aucun résultat.' : 'Aucune session.');
+    const msg = state.sessions.length ? 'Aucun résultat.' : 'Aucune session.';
     ul.appendChild(el('li', 'empty', msg));
     return;
   }
@@ -462,7 +465,6 @@ function renderSessionList() {
     meta.appendChild(el('span', 's-date', fmtRel(s.updatedAt || s.createdAt)));
     if (s.kind === 'mistral') meta.appendChild(el('span', 'badge mistral', 'mistral · ' + (s.mistralAgentId || '')));
     if (s.activeRunId) meta.appendChild(el('span', 'badge run', '● run en cours'));
-    if (s.projectId && !state.projectMode) meta.appendChild(el('span', 'badge project', '📁 ' + projectNameOf(s.projectId)));
     btn.appendChild(meta);
     li.appendChild(btn);
     const del = el('button', 'del', '✕');
@@ -503,7 +505,7 @@ function renderAgentRail() {
     items.push({ kind: 'mistral', agentId: a.id, label: a.name || a.id });
   }
   if (!items.length) {
-    ul.appendChild(el('li', 'empty', 'Aucun agent — créez un profil (vue Profils) ou un agent (vue Agents).'));
+    ul.appendChild(el('li', 'empty', 'Aucun agent — créez-en un dans la vue Agents.'));
     return;
   }
   for (const it of items) {
@@ -610,6 +612,7 @@ async function onNewSession() {
 // Entre dans le projet : l'UI chat devient scoping projet (liste filtrée, badge, bouton renommé).
 async function enterProjectChat(id) {
   state.projectMode = id;
+  state.folded.delete(id); // déplier le dossier du projet courant
   renderProjectSidebar();
   updateNewSessionBtn();
   renderSessionList();
@@ -621,6 +624,7 @@ async function enterProjectChat(id) {
 // Quitte le scoping projet : retour à la liste de toutes les conversations.
 function exitProjectMode() {
   state.projectMode = null;
+  state.folded.clear(); // tous les dossiers replient (règle par défaut : repliés hors projectMode)
   renderProjectSidebar();
   updateNewSessionBtn();
   renderSessionList();
@@ -642,7 +646,8 @@ function goToProjectSettings(id) {
 function openConvModal() {
   const modal = byId('conv-modal');
   if (!modal) return;
-  const p = (state.projects || []).find((x) => x.id === state.projectMode) || state.currentProject || {};
+  const pid = state.convProjectId || state.projectMode; // « + » d'un dossier > scoping courant
+  const p = (state.projects || []).find((x) => x.id === pid) || state.currentProject || {};
   const members = (Array.isArray(p.members) && p.members.length)
     ? p.members
     : (state.profiles || []).map((x) => x.name);
@@ -674,7 +679,7 @@ function onConvTypeChange() {
 
 async function onConvSubmit(ev) {
   ev.preventDefault();
-  const id = state.projectMode;
+  const id = state.convProjectId || state.projectMode;
   if (!id) return;
   const checked = document.querySelector('input[name="conv-type"]:checked');
   const type = (checked && checked.value) || 'default';
@@ -686,6 +691,7 @@ async function onConvSubmit(ev) {
     const data = await api('/api/projects/' + encodeURIComponent(id) + '/conversations',
       { method: 'POST', body });
     closeConvModal();
+    state.convProjectId = null; // consommé : retour au scoping projectMode
     if (data && data.session) {
       await loadSessions(data.session.id);
       if (state.currentSessionId !== data.session.id) await selectSession(data.session.id);
@@ -1883,7 +1889,9 @@ function memberLabel(m, idx) {
   return m.label || m.name || m.agent || m.agentId || ('Membre ' + (idx + 1));
 }
 
-// Sidebar « PROJETS » : liste des projets, cliquables → on entre dans le projet (espace de chat).
+// Sidebar « PROJETS » : les projets sont des DOSSIERS dépliables ; chaque dossier contient
+// les conversations du projet (tag « chat ») et ses équipes (tag « équipe »), triées par
+// updatedAt desc. Par défaut tous les dossiers sont repliés, sauf celui du projectMode courant.
 function renderProjectSidebar() {
   const ul = byId('project-list');
   if (!ul) return;
@@ -1892,25 +1900,97 @@ function renderProjectSidebar() {
     ul.appendChild(el('li', 'empty', 'Aucun projet.'));
     return;
   }
-  for (const p of [...state.projects].sort((a, b) =>
-    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))) {
-    const li = el('li');
-    const btn = el('button', 'session-item project-item' + (p.id === state.projectMode ? ' active' : ''));
-    btn.type = 'button';
-    btn.dataset.id = p.id;
-    btn.title = 'Ouvrir « ' + p.name + ' » (espace de chat du projet)';
-    btn.appendChild(el('span', 's-title', p.name));
-    const meta = el('span', 's-meta');
-    meta.appendChild(el('span', 's-date', (p.members || []).length + ' membre(s)'));
-    btn.appendChild(meta);
-    li.appendChild(btn);
+  const byDate = (a, b) =>
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''));
+  for (const p of [...state.projects].sort(byDate)) {
+    const isFolded = state.folded.has(p.id) || p.id !== state.projectMode; // défaut : replié hors projectMode
+    // enfants du dossier : sessions (chat) + équipes du projet, triées par updatedAt desc
+    const children = [
+      ...state.sessions
+        .filter((s) => s.projectId === p.id)
+        .map((s) => ({ kind: 'session', id: s.id, title: s.title || 'Conversation sans titre', ts: s.updatedAt || s.createdAt })),
+      ...state.teams
+        .filter((t) => t.projectId === p.id)
+        .map((t) => ({ kind: 'team', id: t.id, title: t.name || 'Équipe', ts: t.updatedAt || t.createdAt })),
+    ].sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+    const li = el('li', 'folder');
+    const head = el('button', 'session-item folder-head' + (p.id === state.projectMode ? ' active' : ''));
+    head.type = 'button';
+    head.dataset.id = p.id;
+    head.dataset.action = 'toggle-or-open';
+    head.title = (p.id === state.projectMode ? 'Replier « ' : 'Ouvrir « ') + p.name + ' » (espace de chat du projet)';
+    head.appendChild(el('span', 'fold-chev', isFolded ? '▸' : '▾'));
+    head.appendChild(el('span', 's-title', '📁 ' + p.name));
+    head.appendChild(el('span', 's-date', children.length + ' conv.'));
+    const nw = el('button', 'folder-new', '+');
+    nw.type = 'button';
+    nw.dataset.action = 'new-conv';
+    nw.dataset.id = p.id;
+    nw.title = 'Nouvelle conversation dans « ' + p.name + ' »';
+    head.appendChild(nw);
+    li.appendChild(head);
+    const kids = el('ul', 'folder-children');
+    kids.hidden = isFolded;
+    if (!children.length) {
+      kids.appendChild(el('li', 'empty', 'Aucune conversation.'));
+    }
+    for (const c of children) {
+      const cli = el('li');
+      const btn = el('button', 'session-item child' + (c.kind === 'session' && c.id === state.currentSessionId ? ' active' : ''));
+      btn.type = 'button';
+      btn.dataset.kind = c.kind;
+      btn.dataset.id = c.id;
+      btn.appendChild(el('span', 's-title', c.title));
+      btn.appendChild(el('span', 'badge ' + (c.kind === 'team' ? 'conv-team' : 'conv-chat'), c.kind === 'team' ? 'équipe' : 'chat'));
+      btn.appendChild(el('span', 's-date', fmtRel(c.ts)));
+      cli.appendChild(btn);
+      kids.appendChild(cli);
+    }
+    li.appendChild(kids);
     ul.appendChild(li);
   }
 }
 
 function onProjectSidebarClick(ev) {
-  const item = ev.target.closest('button.project-item');
-  if (item) enterProjectChat(item.dataset.id);
+  // « + » d'un dossier : nouvelle conversation ciblée sur ce projet (sans y entrer)
+  const newBtn = ev.target.closest('button.folder-new');
+  if (newBtn) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    state.convProjectId = newBtn.dataset.id;
+    openConvModal();
+    return;
+  }
+  // enfant d'un dossier : chat → enterProjectChat + selectSession ; équipe → openTeam
+  const child = ev.target.closest('button.session-item.child');
+  if (child) {
+    const folder = child.closest('li.folder');
+    const head = folder && folder.querySelector('.folder-head');
+    const pid = (head && head.dataset.id)
+      || (state.sessions.find((s) => s.id === child.dataset.id) || {}).projectId
+      || (state.teams.find((t) => t.id === child.dataset.id) || {}).projectId
+      || null;
+    if (child.dataset.kind === 'team') { openTeam(child.dataset.id); return; }
+    const sid = child.dataset.id;
+    (async () => {
+      if (pid && state.projectMode !== pid) await enterProjectChat(pid);
+      await selectSession(sid);
+      renderSessionList();
+    })();
+    return;
+  }
+  // en-tête de dossier : projectMode===pid → simple toggle du pli ; sinon on entre + déplie
+  const head = ev.target.closest('button.folder-head');
+  if (head) {
+    const pid = head.dataset.id;
+    if (state.projectMode === pid) {
+      if (state.folded.has(pid)) state.folded.delete(pid);
+      else state.folded.add(pid);
+      renderProjectSidebar();
+    } else {
+      enterProjectChat(pid); // déplie le dossier (folded.delete) + scoping projet
+    }
+  }
 }
 
 async function deleteTeam(id) {
@@ -2172,7 +2252,7 @@ function fillProjectMembers(boxId, selected = []) {
   box.replaceChildren();
   const profiles = state.profiles || [];
   if (!profiles.length) {
-    box.appendChild(el('p', 'empty', 'Aucun profil — créez d’abord un profil (vue Profils).'));
+    box.appendChild(el('p', 'empty', 'Aucun profil — créez d’abord un agent (vue Agents, profil auto-sync).'));
     return;
   }
   const sel = new Set(selected || []);
@@ -2261,6 +2341,7 @@ async function openProject(id) {
     const sd = await api('/api/sessions');
     state.sessions = (sd && sd.sessions) || [];
     renderSessionList();
+    renderProjectSidebar();
   } catch { /* 401 géré par api() */ }
   renderProjectConvList();
   showProjectDetailView();
@@ -2392,7 +2473,7 @@ function renderAgentContextNote() {
   p.appendChild(el('code', null, home + '/profiles/<nom>/'));
   p.appendChild(document.createTextNode(', TOML généré dans '));
   p.appendChild(el('code', null, '~/.vibe/agents/<nom>.toml'));
-  p.appendChild(document.createTextNode('. Modifiez-les ici en champs simples ; pour la personnalité (SOUL.md) et la mémoire, voir la vue Profils.'));
+  p.appendChild(document.createTextNode('. Modifiez-les ici en champs simples, dont la personnalité (SOUL.md) via le champ « Prompt système » (sync auto vers ~/.vibe/prompts/<nom>.md).'));
 }
 
 async function loadAgentsView() {
@@ -2538,6 +2619,7 @@ function collectAgentForm() {
     approvalPolicy: byId('agent-approval').value,
     skills: Array.from(byId('agent-skills').querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value),
     tools: [...new Set([...checked, ...extra])],
+    soul: byId('agent-soul').value, // SOUL.md → sync auto vers ~/.vibe/prompts/<name>.md (backend)
   };
 }
 
@@ -2554,6 +2636,7 @@ function fillAgentForm(f) {
   renderAgentTools(f.tools || []);
   const known = new Set(AGENT_TOOL_CHOICES);
   byId('agent-tools-extra').value = (f.tools || []).filter((t) => !known.has(t)).join(' ');
+  byId('agent-soul').value = f.soul || ''; // vide à la création → SOUL par défaut côté serveur
   byId('agent-toml-preview').textContent = buildAgentToml({ ...f, name: f.name || byId('agent-name').value.trim() });
 }
 
@@ -2567,12 +2650,12 @@ async function onAgentListClick(ev) {
     if (prof) {
       const d = await api('/api/profiles/' + encodeURIComponent(name));
       const p = d.profile;
-      fillAgentForm({ name, displayName: p.displayName, description: p.description, model: p.model, approvalPolicy: p.approvalPolicy, skills: p.skills, tools: p.tools });
-      byId('agent-profile-note').textContent = 'Géré par le profil « ' + name + ' » (home ~/.vibecodeweb/profiles/' + name + '/). Enregistrement → met à jour le profil + le TOML vibe.';
+      fillAgentForm({ name, displayName: p.displayName, description: p.description, model: p.model, approvalPolicy: p.approvalPolicy, skills: p.skills, tools: p.tools, soul: p.soul });
+      byId('agent-profile-note').textContent = 'Géré par le profil « ' + name + ' » (home ~/.vibecodeweb/profiles/' + name + '/). Enregistrement → met à jour le profil + le TOML vibe + le SOUL.md.';
     } else {
-      const d = await api('/api/agents/' + encodeURIComponent(name));
-      fillAgentForm({ name: d.name, ...parseAgentTomlLight(d.toml || '') });
-      byId('agent-profile-note').textContent = 'Agent TOML simple. Enregistrement → réécrit ~/.vibe/agents/' + name + '.toml. Pour une home + mémoire dédiées, créez un profil (vue Profils).';
+      const d = await api('/api/agents/' + encodeURIComponent(name)); // GET → { name, toml, soul, hasProfile }
+      fillAgentForm({ name: d.name, soul: d.soul, ...parseAgentTomlLight(d.toml || '') });
+      byId('agent-profile-note').textContent = 'Agent TOML simple. Enregistrement → réécrit ~/.vibe/agents/' + name + '.toml (le champ SOUL sync ~/.vibe/prompts/' + name + '.md).';
     }
     renderAgentList();
   } catch (e) {
@@ -2604,18 +2687,22 @@ async function onAgentSave() {
     if (prof) {
       await api('/api/profiles/' + encodeURIComponent(f.name), {
         method: 'PUT',
-        body: { displayName: f.displayName, description: f.description, model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools },
+        body: { displayName: f.displayName, description: f.description, model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools, soul: f.soul },
       });
-      banner('Profil « ' + f.name + ' » mis à jour (TOML vibe resynchronisé).', false);
+      banner('Profil « ' + f.name + ' » mis à jour (TOML vibe + SOUL.md resynchronisés).', false);
     } else if (isNew) {
       await api('/api/profiles', {
         method: 'POST',
-        body: { name: f.name, displayName: f.displayName || f.name, description: f.description, kind: 'vibe', model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools },
+        body: { name: f.name, displayName: f.displayName || f.name, description: f.description, kind: 'vibe', model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools, soul: f.soul },
       });
       banner('Agent « ' + f.name + ' » créé comme profil.', false);
     } else {
-      await api('/api/agents/' + encodeURIComponent(f.name), { method: 'PUT', body: { toml: buildAgentToml(f) } });
-      banner('Agent « ' + f.name + ' » enregistré (TOML).', false);
+      // PUT /api/agents/:name accepte { toml, soul? } et auto-sync le profil (SOUL.md → ~/.vibe/prompts/<name>.md)
+      await api('/api/agents/' + encodeURIComponent(f.name), {
+        method: 'PUT',
+        body: { toml: buildAgentToml(f), soul: byId('agent-soul').value },
+      });
+      banner('Agent « ' + f.name + ' » enregistré (TOML + SOUL.md).', false);
     }
     state.currentAgent = f.name;
     await loadAgents();
@@ -2675,171 +2762,6 @@ async function loadSkills() {
   state.skills = (data && data.skills) || [];
 }
 
-function renderProfileSkills() {
-  const box = byId('profile-skills');
-  if (!box) return;
-  box.replaceChildren();
-  for (const s of state.skills || []) {
-    const lab = el('label', 'check');
-    const cb = el('input');
-    cb.type = 'checkbox';
-    cb.value = s.name;
-    lab.appendChild(cb);
-    lab.appendChild(document.createTextNode(s.name));
-    lab.title = (s.description || '') + ' — ' + s.path;
-    box.appendChild(lab);
-  }
-}
-
-function fillProfileFormSelects() {
-  fillModelSelect(byId('profile-model'), false);
-  fillApprovalSelect(byId('profile-approval'));
-  renderProfileSkills();
-}
-
-function renderProfileCards() {
-  const box = byId('profile-cards');
-  if (!box) return;
-  box.replaceChildren();
-  const profiles = state.profiles || [];
-  if (!profiles.length) {
-    box.appendChild(el('p', 'empty', 'Aucun profil — créez-en un avec « + Nouveau profil ».'));
-    return;
-  }
-  for (const p of profiles) {
-    const card = el('div', 'card');
-    const head = el('div', 'card-head');
-    head.appendChild(el('strong', null, p.displayName || p.name));
-    head.appendChild(el('span', 'badge ' + (p.kind === 'mistral' ? 'mistral' : 'vibe'), p.kind));
-    if (p.model) head.appendChild(el('span', 'badge model', p.model));
-    const btns = el('div', 'btn-row');
-    const chat = el('button', 'primary', 'Discuter');
-    chat.type = 'button';
-    chat.dataset.action = 'chat';
-    chat.dataset.name = p.name;
-    const edit = el('button', null, 'Éditer');
-    edit.type = 'button';
-    edit.dataset.action = 'edit';
-    edit.dataset.name = p.name;
-    const exp = el('button', null, 'Exporter');
-    exp.type = 'button';
-    exp.dataset.action = 'export';
-    exp.dataset.name = p.name;
-    const del = el('button', 'danger', 'Supprimer');
-    del.type = 'button';
-    del.dataset.action = 'delete';
-    del.dataset.name = p.name;
-    btns.appendChild(chat); btns.appendChild(edit); btns.appendChild(exp); btns.appendChild(del);
-    head.appendChild(btns);
-    card.appendChild(head);
-    if (p.description) card.appendChild(el('p', 'dim', p.description));
-    const lines = [];
-    lines.push('home : ~/.vibecodeweb/profiles/' + p.name + '/');
-    if (p.hasVibeAgent) lines.push('agent vibe : ~/.vibe/agents/' + p.name + '.toml (system_prompt_id=' + p.name + ')');
-    if (Array.isArray(p.skills) && p.skills.length) lines.push('skills : ' + p.skills.join(', '));
-    if (p.mistralAgentId) lines.push('agent managé : ' + p.mistralAgentId);
-    card.appendChild(el('pre', 'kv', lines.join('\n')));
-    box.appendChild(card);
-  }
-}
-
-function profileFormReset() {
-  const f = byId('profile-form');
-  if (!f) return;
-  f.reset();
-  byId('profile-name-old').value = '';
-  byId('profile-name').disabled = false;
-  byId('profile-form-title').textContent = 'Nouveau profil';
-  fillProfileFormSelects();
-  f.hidden = true;
-}
-
-function onProfileNew() {
-  profileFormReset();
-  byId('profile-form').hidden = false;
-  byId('profile-name').focus();
-}
-
-function editProfile(name) {
-  const p = (state.profiles || []).find((x) => x.name === name);
-  if (!p) return;
-  state.currentProfile = name;
-  profileFormReset();
-  byId('profile-name-old').value = p.name;
-  byId('profile-name').value = p.name;
-  byId('profile-name').disabled = true; // pas de renommage : PUT sur le même nom
-  byId('profile-form-title').textContent = 'Éditer le profil « ' + p.name + ' »';
-  byId('profile-display').value = p.displayName || '';
-  byId('profile-description').value = p.description || '';
-  byId('profile-kind').value = p.kind || 'vibe';
-  byId('profile-model').value = p.model || (modelList()[0] || '');
-  byId('profile-approval').value = p.approvalPolicy || ((state.meta && state.meta.defaultApprovalPolicy) || 'smart-approve');
-  byId('profile-mistral-id').value = p.mistralAgentId || '';
-  byId('profile-tools').value = Array.isArray(p.tools) ? p.tools.join(' ') : '';
-  byId('profile-soul').value = p.soul || '';
-  byId('profile-memory').value = p.memory || '';
-  byId('profile-user').value = p.user || '';
-  for (const cb of Array.from(byId('profile-skills').querySelectorAll('input[type="checkbox"]'))) {
-    cb.checked = (p.skills || []).includes(cb.value);
-  }
-  byId('profile-form').hidden = false;
-}
-
-async function onProfileSubmit(ev) {
-  ev.preventDefault();
-  const oldName = byId('profile-name-old').value;
-  const name = byId('profile-name').value.trim();
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
-    banner('Nom invalide (1 à 64 caractères : lettres, chiffres, _ , -).', true);
-    return;
-  }
-  const body = {
-    name,
-    displayName: byId('profile-display').value.trim(),
-    description: byId('profile-description').value.trim(),
-    kind: byId('profile-kind').value,
-    model: byId('profile-model').value,
-    approvalPolicy: byId('profile-approval').value,
-    mistralAgentId: byId('profile-mistral-id').value.trim(),
-    skills: Array.from(byId('profile-skills').querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value),
-    tools: byId('profile-tools').value.trim().split(/\s+/).filter(Boolean),
-    soul: byId('profile-soul').value,
-    memory: byId('profile-memory').value,
-    user: byId('profile-user').value,
-  };
-  try {
-    if (oldName) {
-      await api('/api/profiles/' + encodeURIComponent(oldName), { method: 'PUT', body });
-      banner('Profil « ' + oldName + ' » mis à jour (agent vibe resynchronisé).', false);
-    } else {
-      await api('/api/profiles', { method: 'POST', body });
-      banner('Profil « ' + name + ' » créé (agent vibe généré).', false);
-    }
-    profileFormReset();
-    await loadProfiles();
-    try { await loadAgents(); } catch { /* 401 géré */ }
-    if (byId('project-members')) fillProjectMembers('project-members');
-  } catch (e) {
-    if (e.status !== 401) banner(e.message, true);
-  }
-}
-
-async function deleteProfile(name) {
-  if (!confirm('Supprimer le profil « ' + name + ' » et sa home (~/.vibecodeweb/profiles/' + name + '/) ?')) return;
-  const rmVibe = confirm('Supprimer aussi l’agent vibe généré (~/.vibe/agents/' + name + '.toml et ~/.vibe/prompts/' + name + '.md) ?');
-  try {
-    await api('/api/profiles/' + encodeURIComponent(name), { method: 'DELETE', body: { removeVibeAgent: rmVibe } });
-    banner('Profil supprimé.', false);
-    if (state.currentProfile === name) state.currentProfile = null;
-    await loadProfiles();
-    try { await loadAgents(); } catch { /* 401 géré */ }
-    renderProfileCards();
-    if (byId('project-members')) fillProjectMembers('project-members');
-  } catch (e) {
-    if (e.status !== 401) banner(e.message, true);
-  }
-}
-
 async function chatWithProfile(name, forceNew) {
   try {
     let data;
@@ -2860,61 +2782,6 @@ async function chatWithProfile(name, forceNew) {
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
-}
-
-async function exportProfile(name) {
-  try {
-    const res = await fetch('/api/profiles/' + encodeURIComponent(name) + '/export', { credentials: 'same-origin' });
-    if (res.status === 401) { showLogin(); return; }
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const blob = await res.blob();
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'profil-' + name + '.json';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    banner('Profil « ' + name + ' » exporté (JSON).', false);
-  } catch (e) {
-    banner('Export : ' + e.message, true);
-  }
-}
-
-async function onProfileImportFile(ev) {
-  const input = ev.target;
-  const file = input.files && input.files[0];
-  input.value = '';
-  if (!file) return;
-  let parsed;
-  try { parsed = JSON.parse(await file.text()); } catch { banner('Fichier JSON invalide.', true); return; }
-  const prof = parsed && parsed.profile && typeof parsed.profile === 'object' ? parsed.profile : parsed;
-  if (!prof || !prof.name) { banner('Format attendu : { "profile": { "name": …, … } }.', true); return; }
-  try {
-    await api('/api/profiles/import', { method: 'POST', body: { profile: prof } });
-    banner('Profil « ' + prof.name + ' » importé.', false);
-    await loadProfiles();
-    renderProfileCards();
-  } catch (e) {
-    if (e.status !== 401) banner('Import : ' + e.message, true);
-  }
-}
-
-function onProfileCardsClick(ev) {
-  const b = ev.target.closest('button[data-action]');
-  if (!b) return;
-  const name = b.dataset.name;
-  if (b.dataset.action === 'chat') chatWithProfile(name, false);
-  else if (b.dataset.action === 'edit') editProfile(name);
-  else if (b.dataset.action === 'export') exportProfile(name);
-  else if (b.dataset.action === 'delete') deleteProfile(name);
-}
-
-async function loadProfilesView() {
-  try { await loadProfiles(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
-  try { await loadSkills(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
-  fillProfileFormSelects();
-  renderProfileCards();
 }
 
 /* ----- agents managés Mistral (§12.4) ----- */
@@ -3581,14 +3448,6 @@ function wireEvents() {
   if (convBackdrop) convBackdrop.addEventListener('click', closeConvModal);
   const convCancel = byId('conv-cancel');
   if (convCancel) convCancel.addEventListener('click', closeConvModal);
-  // profils
-  byId('profile-new').addEventListener('click', onProfileNew);
-  byId('profile-cancel').addEventListener('click', profileFormReset);
-  byId('profile-form').addEventListener('submit', onProfileSubmit);
-  byId('profile-cards').addEventListener('click', onProfileCardsClick);
-  byId('profile-import-file').addEventListener('change', onProfileImportFile);
-  byId('profile-skills-all').addEventListener('click', () => setChecks('profile-skills', true));
-  byId('profile-skills-none').addEventListener('click', () => setChecks('profile-skills', false));
   byId('agent-list').addEventListener('click', onAgentListClick);
   byId('agent-new').addEventListener('click', onAgentNew);
   byId('agent-save').addEventListener('click', onAgentSave);
