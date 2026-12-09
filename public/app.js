@@ -121,6 +121,8 @@ const state = {
   subs: [],              // subagents de la session courante [{id,title,running,…}]
   subEntries: new Map(), // subId -> Map<entryId, {type,text|name,…}> (lecture seule, dédup par id)
   subPanelOpen: false,
+  subExpanded: new Set(), // subIds dépliés (détail visible)
+  subKnown: new Set(),    // subIds déjà vus (auto-dépli si running à l'apparition)
 };
 let selectToken = 0;
 
@@ -648,6 +650,8 @@ async function selectSession(id) {
   state.subs = [];
   state.subEntries = new Map();
   state.subPanelOpen = false;
+  state.subExpanded = new Set();
+  state.subKnown = new Set();
   byId('subagent-panel').hidden = true;
   renderSubagentBar();
   loadSubagents();
@@ -726,6 +730,12 @@ function openStream(id) {
     let d = null;
     try { d = JSON.parse(ev.data); } catch { return; }
     state.subs = (d && d.subs) || [];
+    for (const s of state.subs) {
+      if (!state.subKnown.has(s.id)) {
+        state.subKnown.add(s.id);
+        if (s.running) state.subExpanded.add(s.id); // déplié en live tant qu'il tourne
+      }
+    }
     renderSubagentBar();
     if (state.subPanelOpen) renderSubagentPanel();
   });
@@ -779,23 +789,40 @@ function renderSubagentPanel() {
   if (!panel) return;
   panel.replaceChildren();
   for (const sub of state.subs || []) {
-    const card = el('div', 'subagent-card');
-    const head = el('div', 'subagent-head');
-    head.appendChild(el('strong', null, sub.title || 'sous-agent'));
+    const expanded = state.subExpanded.has(sub.id);
+    const card = el('div', 'subagent-card' + (expanded ? ' open' : ''));
+    // en-tête cliquable : mission (preview) + statut + id → replie/déplie le détail
+    const head = el('button', 'subagent-head');
+    head.type = 'button';
+    head.title = 'Déplier / replier le détail';
+    head.addEventListener('click', () => onSubagentCardToggle(sub.id));
+    head.appendChild(el('span', 'sa-title', sub.title || 'sous-agent'));
     head.appendChild(el('span', 'badge ' + (sub.running ? 'run' : 'ok'), sub.running ? 'en cours' : 'terminé'));
-    head.appendChild(el('span', 'sa-id', String(sub.id || '').slice(0, 8)));
-    if (sub.workdir) head.appendChild(el('span', 'sa-id', sub.workdir));
+    head.appendChild(el('span', 'sa-id', String(sub.id || '').slice(0, 12)));
+    head.appendChild(el('span', 'sa-chev', expanded ? '▾' : '▸'));
     card.appendChild(head);
+    if (sub.workdir) card.appendChild(el('div', 'sa-workdir', sub.workdir));
     const entries = subEntriesOf(sub);
     if (entries.length) {
-      const box = el('div', 'subagent-entries');
-      for (const e of entries.slice(-60)) {
-        box.appendChild(el('div', 'se ' + (e.type || 'assistant'), subEntryLine(e)));
+      if (expanded) {
+        const box = el('div', 'subagent-entries');
+        for (const e of entries.slice(-80)) {
+          box.appendChild(el('div', 'se ' + (e.type || 'assistant'), subEntryLine(e)));
+        }
+        card.appendChild(box);
+        box.scrollTop = box.scrollHeight;
+      } else {
+        card.appendChild(el('div', 'sa-last', 'Dernière action : ' + subEntryLine(entries[entries.length - 1])));
       }
-      card.appendChild(box);
     }
     panel.appendChild(card);
   }
+}
+
+function onSubagentCardToggle(subId) {
+  if (state.subExpanded.has(subId)) state.subExpanded.delete(subId);
+  else state.subExpanded.add(subId);
+  if (state.subPanelOpen) renderSubagentPanel();
 }
 
 function onSubagentToggle() {
@@ -807,12 +834,23 @@ function onSubagentToggle() {
 
 async function loadSubagents() {
   const id = state.currentSessionId;
-  if (!id) { state.subs = []; state.subEntries = new Map(); renderSubagentBar(); return; }
+  if (!id) {
+    state.subs = [];
+    state.subEntries = new Map();
+    state.subExpanded = new Set();
+    state.subKnown = new Set();
+    renderSubagentBar();
+    return;
+  }
   try {
     const d = await api('/api/sessions/' + encodeURIComponent(id) + '/subagents');
     state.subs = (d && d.subs) || [];
     state.subEntries = new Map();
+    state.subKnown = new Set();
+    state.subExpanded = new Set();
     for (const sub of state.subs) {
+      state.subKnown.add(sub.id);
+      if (sub.running) state.subExpanded.add(sub.id);
       if (Array.isArray(sub.entries)) for (const e of sub.entries) subEntryPut(sub.id, e);
     }
     renderSubagentBar();
