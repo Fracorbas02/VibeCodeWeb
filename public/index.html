@@ -101,26 +101,84 @@
 
       <!-- Vue projets (équipes multi-agents autour d'un objectif) -->
       <section id="view-teams" class="view" hidden>
-        <div id="team-list-view">
-          <h2>Projets multi-agents</h2>
-          <div id="team-cards" class="card-list"></div>
-          <form id="team-form" class="panel">
+        <div id="project-list-view">
+          <h2>Projets</h2>
+          <p class="dim small">Un projet = un dossier (<code>~/.vibecodeweb/projects/&lt;id&gt;/</code>) avec contexte (AGENTS.md, TODO.md, DONE.md) et prompts. Les agents qui y travaillent héritent de ce contexte (workdir = dossier du projet).</p>
+          <div id="project-cards" class="card-list"></div>
+          <form id="project-form" class="panel">
             <h3>Nouveau projet</h3>
             <div class="form-grid">
-              <label for="team-name">Nom</label>
-              <input type="text" id="team-name" required maxlength="80" placeholder="projet-recherche">
-              <label for="team-task">Objectif du projet</label>
-              <textarea id="team-task" rows="3" required maxlength="4000" placeholder="Décrivez l’objectif à atteindre collectivement…"></textarea>
-              <label for="team-deliverable">Livrable attendu</label>
-              <textarea id="team-deliverable" rows="2" maxlength="2000" placeholder="Rapport, code, maquette, décision… (optionnel)"></textarea>
-              <label for="team-members">Membres</label>
-              <div id="team-members" class="member-picker"></div>
-              <label for="team-maxrounds">Tours max (1–20)</label>
-              <input type="number" id="team-maxrounds" min="1" max="20" value="6">
+              <label for="project-name">Nom</label>
+              <input type="text" id="project-name" required maxlength="80" placeholder="Recherche RAG">
+              <label for="project-description">Description</label>
+              <input type="text" id="project-description" maxlength="500" placeholder="De quoi s'agit-il ? (optionnel)">
+              <label for="project-objective">Objectif</label>
+              <textarea id="project-objective" rows="3" maxlength="4000" placeholder="Objectif à atteindre…"></textarea>
+              <label for="project-deliverable">Livrable attendu</label>
+              <textarea id="project-deliverable" rows="2" maxlength="2000" placeholder="Rapport, code, décision… (optionnel)"></textarea>
+              <label for="project-members">Membres (profils)</label>
+              <div id="project-members" class="member-picker"></div>
+              <label for="project-default-profile">Profil par défaut du projet</label>
+              <select id="project-default-profile"></select>
+            </div>
+            <div class="btn-row"><button type="submit" id="project-create" class="primary">Créer le projet</button></div>
+          </form>
+        </div>
+
+        <!-- Vue détail d'un projet : édition du contexte + liste des prompts -->
+        <div id="project-view" hidden>
+          <div class="team-head">
+            <button type="button" id="project-back">← Projets</button>
+            <div class="team-head-info">
+              <h2 id="project-view-title">Projet</h2>
+              <p id="project-view-desc" class="dim"></p>
             </div>
             <div class="btn-row">
-              <button type="submit" id="team-create" class="primary">Créer le projet</button>
+              <button type="button" id="project-save" class="primary">Enregistrer</button>
+              <button type="button" id="project-delete" class="danger">Supprimer</button>
             </div>
+          </div>
+          <div class="panel">
+            <div class="form-grid">
+              <label for="project-edit-name">Nom</label>
+              <input type="text" id="project-edit-name" required maxlength="80">
+              <label for="project-edit-description">Description</label>
+              <input type="text" id="project-edit-description" maxlength="500">
+              <label for="project-edit-objective">Objectif</label>
+              <textarea id="project-edit-objective" rows="3" maxlength="4000"></textarea>
+              <label for="project-edit-deliverable">Livrable attendu</label>
+              <textarea id="project-edit-deliverable" rows="2" maxlength="2000"></textarea>
+              <label for="project-edit-members">Membres (profils)</label>
+              <div id="project-edit-members" class="member-picker"></div>
+              <label for="project-edit-default-profile">Profil par défaut du projet</label>
+              <select id="project-edit-default-profile"></select>
+              <label for="project-ctx-agents">AGENTS.md (contexte du projet)</label>
+              <textarea id="project-ctx-agents" rows="8" maxlength="20000" spellcheck="false"></textarea>
+              <label for="project-ctx-todo">TODO.md (à faire)</label>
+              <textarea id="project-ctx-todo" rows="5" maxlength="20000" spellcheck="false"></textarea>
+              <label for="project-ctx-done">DONE.md (fait)</label>
+              <textarea id="project-ctx-done" rows="5" maxlength="20000" spellcheck="false"></textarea>
+            </div>
+          </div>
+          <h3>Prompts du projet</h3>
+          <div id="prompt-list" class="card-list"></div>
+          <form id="prompt-form" class="panel">
+            <h4>Nouveau prompt</h4>
+            <div class="form-grid">
+              <label for="prompt-name">Nom</label>
+              <input type="text" id="prompt-name" required maxlength="80" placeholder="Mise en place">
+              <label for="prompt-type">Type de conversation</label>
+              <select id="prompt-type">
+                <option value="default">Par défaut — profil par défaut du projet</option>
+                <option value="agent">Agent spécifique</option>
+                <option value="team">Équipe — tous les membres du projet</option>
+              </select>
+              <label for="prompt-agent" id="prompt-agent-label" hidden>Agent</label>
+              <select id="prompt-agent" hidden></select>
+              <label for="prompt-content">Contenu du prompt</label>
+              <textarea id="prompt-content" rows="5" maxlength="20000" required placeholder="Ce texte pré-remplira le composer à l'ouverture du chat…"></textarea>
+            </div>
+            <div class="btn-row"><button type="submit" class="primary">Ajouter le prompt</button></div>
           </form>
         </div>
 
@@ -298,6 +356,8 @@
             <select id="set-model"></select>
             <label for="set-agent">Agent par défaut</label>
             <select id="set-agent"></select>
+            <label for="set-profile">Profil par défaut (si aucun agent choisi)</label>
+            <select id="set-profile"></select>
             <label for="set-approval">Politique d’approbation</label>
             <select id="set-approval"></select>
           </div>

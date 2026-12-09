@@ -100,6 +100,9 @@ const state = {
   mcp: [],
   tools: [],             // GET /api/tools (outils personnalisés, addendum v4 §13.4)
   teams: [],             // GET /api/teams
+  projects: [],          // GET /api/projects
+  currentProjectId: null,
+  currentProject: null,  // détail complet du projet ouvert (GET /api/projects/:id)
   mistralStatus: null,   // GET /api/mistral/status
   mistralAgents: [],     // GET /api/mistral/agents
   connectors: [],        // GET /api/mistral/connectors
@@ -319,6 +322,7 @@ async function refreshSettings() {
   }
   updateModelBadge();
   fillAllSelects();
+  fillProfileSelects(['set-profile'], (state.settings && state.settings.defaultProfile) || '');
 }
 
 async function loadTeams() {
@@ -363,6 +367,7 @@ async function bootData() {
   try { await loadAgents(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
   try { await refreshSettings(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
   try { await loadTeams(); } catch { /* 401 géré par api() */ }
+  try { await loadProjects(); } catch { /* 401 géré par api() */ }
   try { await loadMistralStatus(); } catch { /* idem */ }
   try { await loadMistralAgentsQuiet(); } catch { /* 401 géré par api() */ }
   try { await loadProfiles(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
@@ -1611,6 +1616,7 @@ function renderTeamSidebar() {
 
 function renderTeamCards() {
   const box = byId('team-cards');
+  if (!box) return; // bloc supprimé du HTML (remplacé par la liste des projets)
   box.replaceChildren();
   if (!state.teams.length) {
     box.appendChild(el('p', 'empty', 'Aucun projet pour l’instant — créez-en un ci-dessous.'));
@@ -1643,6 +1649,7 @@ function renderTeamCards() {
 
 function fillTeamMembers() {
   const box = byId('team-members');
+  if (!box) return; // bloc supprimé du HTML (remplacé par le sélecteur de membres des projets)
   box.replaceChildren();
   const items = [];
   for (const a of state.agents) items.push({ kind: 'vibe', agent: a.name, label: a.displayName ? a.displayName + ' (' + a.name + ')' : a.name });
@@ -1725,12 +1732,24 @@ function onTeamListClick(ev) {
 }
 
 function showTeamListView() {
+  // la « liste » de la vue Projets est désormais la liste des projets ;
+  // #team-view ne sert plus que pour les runs des prompts « équipe ».
+  byId('project-list-view').hidden = false;
+  byId('project-view').hidden = true;
   byId('team-view').hidden = true;
-  byId('team-list-view').hidden = false;
 }
 function showTeamDetailView() {
-  byId('team-list-view').hidden = true;
+  byId('project-list-view').hidden = true;
+  byId('project-view').hidden = true;
   byId('team-view').hidden = false;
+}
+function showProjectListView() {
+  showTeamListView();
+}
+function showProjectDetailView() {
+  byId('project-list-view').hidden = true;
+  byId('project-view').hidden = false;
+  byId('team-view').hidden = true;
 }
 
 async function openTeam(id) {
@@ -1870,14 +1889,344 @@ async function loadTeamsView() {
     await loadTeams();
     try { await loadMistralAgentsQuiet(); } catch { /* 401 géré par api() */ }
     renderTeamSidebar();
-    renderTeamCards();
-    fillTeamMembers();
+    await loadProjects();
+    renderProjectCards();
+    fillProjectMembers('project-members', []);
+    fillProfileSelects(['project-default-profile', 'set-profile'], (state.settings && state.settings.defaultProfile) || '');
     if (state.currentTeamId) {
       const stillThere = state.teams.some((t) => t.id === state.currentTeamId);
       if (stillThere) { await openTeam(state.currentTeamId); return; }
       state.currentTeamId = null;
+      closeTeamStream();
     }
-    showTeamListView();
+    if (state.currentProjectId) {
+      const stillThere = state.projects.some((p) => p.id === state.currentProjectId);
+      if (stillThere) { await openProject(state.currentProjectId); return; }
+      state.currentProjectId = null;
+      state.currentProject = null;
+    }
+    showProjectListView();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- projets (dossiers ~/.vibecodeweb/projects/<id>/ : contexte + prompts) ---------- */
+
+async function loadProjects() {
+  try {
+    const data = await api('/api/projects');
+    state.projects = (data && data.projects) || [];
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.projects = [];
+  }
+}
+
+function renderProjectCards() {
+  const box = byId('project-cards');
+  if (!box) return;
+  box.replaceChildren();
+  if (!state.projects.length) {
+    box.appendChild(el('p', 'empty', 'Aucun projet pour l’instant — créez-en un ci-dessous.'));
+    return;
+  }
+  for (const p of [...state.projects].sort((a, b) =>
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))) {
+    const card = el('div', 'card project-card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, p.name));
+    if (p.objective) head.appendChild(el('span', 'dim', truncate(p.objective, 100)));
+    head.appendChild(el('span', 'dim small',
+      (p.members || []).length + ' membre(s) · ' + (p.promptCount || 0) + ' prompt(s)'));
+    const btns = el('div', 'btn-row');
+    const open = el('button', 'primary', 'Ouvrir');
+    open.type = 'button';
+    open.dataset.action = 'open';
+    open.dataset.id = p.id;
+    const del = el('button', 'danger', 'Supprimer');
+    del.type = 'button';
+    del.dataset.action = 'delete';
+    del.dataset.id = p.id;
+    btns.appendChild(open);
+    btns.appendChild(del);
+    head.appendChild(btns);
+    card.appendChild(head);
+    if (p.description) card.appendChild(el('p', 'dim', truncate(p.description, 200)));
+    card.appendChild(el('div', 'dim small',
+      'créé ' + fmtRel(p.createdAt) + ' · modifié ' + fmtRel(p.updatedAt || p.createdAt)));
+    box.appendChild(card);
+  }
+}
+
+function onProjectListClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  if (b.dataset.action === 'open') openProject(b.dataset.id);
+  else if (b.dataset.action === 'delete') deleteProject(b.dataset.id);
+}
+
+function fillProjectMembers(boxId, selected = []) {
+  const box = byId(boxId);
+  if (!box) return;
+  box.replaceChildren();
+  const profiles = state.profiles || [];
+  if (!profiles.length) {
+    box.appendChild(el('p', 'empty', 'Aucun profil — créez d’abord un profil (vue Profils).'));
+    return;
+  }
+  const sel = new Set(selected || []);
+  for (const p of profiles) {
+    const lab = el('label', 'check');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.dataset.agent = p.name;
+    cb.checked = sel.has(p.name);
+    lab.appendChild(cb);
+    lab.appendChild(document.createTextNode((p.displayName ? p.displayName + ' (' + p.name + ')' : p.name)));
+    box.appendChild(lab);
+  }
+}
+
+function checkedProfileMembers(boxId) {
+  const box = byId(boxId);
+  if (!box) return [];
+  return Array.from(box.querySelectorAll('input[type="checkbox"][data-agent]:checked'))
+    .map((cb) => cb.dataset.agent);
+}
+
+// Remplit les <select> de profils ('' = « Aucun » + un option par profil de state.profiles).
+function fillProfileSelects(selectIds, current = '') {
+  const opts = [{ value: '', label: 'Aucun' }];
+  for (const p of state.profiles || []) {
+    opts.push({ value: p.name, label: p.displayName || p.name });
+  }
+  for (const id of selectIds || []) {
+    const sel = byId(id);
+    if (sel) fillSelect(sel, opts, current || '');
+  }
+}
+
+async function onProjectSubmit(ev) {
+  ev.preventDefault();
+  const name = byId('project-name').value.trim();
+  if (!name) { banner('Le nom du projet est requis.', true); return; }
+  const body = {
+    name,
+    description: byId('project-description').value.trim(),
+    objective: byId('project-objective').value.trim(),
+    deliverable: byId('project-deliverable').value.trim(),
+    members: checkedProfileMembers('project-members'),
+    defaultProfile: byId('project-default-profile').value,
+  };
+  try {
+    const data = await api('/api/projects', { method: 'POST', body });
+    ev.target.reset();
+    fillProjectMembers('project-members', []);
+    await loadProjects();
+    renderProjectCards();
+    banner('Projet créé.', false);
+    const p = data && data.project;
+    if (p && p.id) openProject(p.id);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function openProject(id) {
+  let data;
+  try {
+    data = await api('/api/projects/' + encodeURIComponent(id));
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+    return;
+  }
+  const p = (data && data.project) || {};
+  state.currentProjectId = id;
+  state.currentProject = p;
+  byId('project-view-title').textContent = p.name || 'Projet';
+  byId('project-view-desc').textContent = p.description || '';
+  byId('project-edit-name').value = p.name || '';
+  byId('project-edit-description').value = p.description || '';
+  byId('project-edit-objective').value = p.objective || '';
+  byId('project-edit-deliverable').value = p.deliverable || '';
+  fillProjectMembers('project-edit-members', p.members || []);
+  fillProfileSelects(['project-edit-default-profile'], p.defaultProfile || '');
+  byId('project-ctx-agents').value = p.agentsMd || '';
+  byId('project-ctx-todo').value = p.todo || '';
+  byId('project-ctx-done').value = p.done || '';
+  fillPromptAgentSelect();
+  onPromptTypeChange();
+  renderPromptList();
+  showProjectDetailView();
+}
+
+async function onProjectSave() {
+  const id = state.currentProjectId;
+  if (!id) return;
+  const name = byId('project-edit-name').value.trim();
+  if (!name) { banner('Le nom du projet est requis.', true); return; }
+  const body = {
+    name,
+    description: byId('project-edit-description').value.trim(),
+    objective: byId('project-edit-objective').value.trim(),
+    deliverable: byId('project-edit-deliverable').value.trim(),
+    members: checkedProfileMembers('project-edit-members'),
+    defaultProfile: byId('project-edit-default-profile').value,
+    agentsMd: byId('project-ctx-agents').value,
+    todo: byId('project-ctx-todo').value,
+    done: byId('project-ctx-done').value,
+  };
+  try {
+    await api('/api/projects/' + encodeURIComponent(id), { method: 'PUT', body });
+    banner('Projet enregistré.', false);
+    await loadProjects();
+    renderProjectCards();
+    openProject(id); // re-charger le détail
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function deleteProject(id) {
+  if (!confirm('Supprimer ce projet, son dossier et ses prompts ?')) return;
+  try {
+    await api('/api/projects/' + encodeURIComponent(id), { method: 'DELETE' });
+    if (state.currentProjectId === id) {
+      state.currentProjectId = null;
+      state.currentProject = null;
+      showProjectListView();
+    }
+    await loadProjects();
+    renderProjectCards();
+    banner('Projet supprimé.', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+function renderPromptList() {
+  const box = byId('prompt-list');
+  if (!box) return;
+  box.replaceChildren();
+  const project = state.currentProject || {};
+  const prompts = project.prompts || [];
+  if (!prompts.length) {
+    box.appendChild(el('p', 'empty', 'Aucun prompt pour ce projet — ajoutez-en un ci-dessous.'));
+    return;
+  }
+  for (const pr of prompts) {
+    const card = el('div', 'card prompt-card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, pr.name));
+    let badgeCls, badgeTxt;
+    if (pr.type === 'agent') { badgeCls = 'badge pt-agent'; badgeTxt = 'Agent : ' + (pr.agent || ''); }
+    else if (pr.type === 'team') { badgeCls = 'badge pt-team'; badgeTxt = 'Équipe'; }
+    else { badgeCls = 'badge pt-default'; badgeTxt = 'Par défaut'; }
+    head.appendChild(el('span', badgeCls, badgeTxt));
+    head.appendChild(el('span', 'dim', truncate(pr.content || '', 120)));
+    const btns = el('div', 'btn-row');
+    const open = el('button', 'primary', 'Ouvrir');
+    open.type = 'button';
+    open.dataset.action = 'open';
+    open.dataset.id = pr.id;
+    const del = el('button', 'danger', 'Supprimer');
+    del.type = 'button';
+    del.dataset.action = 'delete';
+    del.dataset.id = pr.id;
+    btns.appendChild(open);
+    btns.appendChild(del);
+    head.appendChild(btns);
+    card.appendChild(head);
+    box.appendChild(card);
+  }
+}
+
+function onPromptListClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  if (b.dataset.action === 'open') openPrompt(b.dataset.id);
+  else if (b.dataset.action === 'delete') deletePrompt(b.dataset.id);
+}
+
+function onPromptTypeChange() {
+  const typeSel = byId('prompt-type');
+  if (!typeSel) return;
+  const isAgent = typeSel.value === 'agent';
+  byId('prompt-agent-label').hidden = !isAgent;
+  byId('prompt-agent').hidden = !isAgent;
+}
+
+function fillPromptAgentSelect() {
+  const sel = byId('prompt-agent');
+  if (!sel) return;
+  const project = state.currentProject || {};
+  const members = (Array.isArray(project.members) && project.members.length)
+    ? project.members
+    : (state.profiles || []).map((p) => p.name);
+  const opts = members.map((m) => {
+    const prof = (state.profiles || []).find((x) => x.name === m);
+    return { value: m, label: (prof && prof.displayName) || m };
+  });
+  fillSelect(sel, opts, sel.value || (opts[0] && opts[0].value) || '');
+}
+
+async function onPromptSubmit(ev) {
+  ev.preventDefault();
+  const id = state.currentProjectId;
+  if (!id) return;
+  const name = byId('prompt-name').value.trim();
+  const type = byId('prompt-type').value;
+  const content = byId('prompt-content').value;
+  if (!name) { banner('Le nom du prompt est requis.', true); return; }
+  if (!content.trim()) { banner('Le contenu du prompt est requis.', true); return; }
+  const body = { name, type, content };
+  if (type === 'agent') body.agent = byId('prompt-agent').value;
+  try {
+    await api('/api/projects/' + encodeURIComponent(id) + '/prompts', { method: 'POST', body });
+    ev.target.reset();
+    onPromptTypeChange();
+    banner('Prompt ajouté.', false);
+    openProject(id); // re-charger le détail (liste des prompts)
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function deletePrompt(pid) {
+  const id = state.currentProjectId;
+  if (!id || !pid) return;
+  if (!confirm('Supprimer ce prompt ?')) return;
+  try {
+    await api('/api/projects/' + encodeURIComponent(id) + '/prompts/' + encodeURIComponent(pid),
+      { method: 'DELETE' });
+    banner('Prompt supprimé.', false);
+    openProject(id); // re-charger
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function openPrompt(pid) {
+  const project = state.currentProject || {};
+  const prompt = (project.prompts || []).find((x) => x.id === pid);
+  const id = state.currentProjectId;
+  if (!prompt || !id) return;
+  try {
+    const data = await api('/api/projects/' + encodeURIComponent(id) + '/prompts/' + encodeURIComponent(pid) + '/chat',
+      { method: 'POST', body: {} });
+    if (data && data.session) {
+      await loadSessions(data.session.id);
+      if (location.hash !== '#/chat') location.hash = '#/chat';
+      else route();
+      const input = byId('composer-input');
+      input.value = prompt.content || '';
+      autoResize(); // textarea du composer : autoresize si dispo
+      banner('Chat ouvert — prompt « ' + prompt.name + ' » pré-rempli dans le composer.', false);
+    } else if (data && data.team) {
+      if (location.hash !== '#/teams') location.hash = '#/teams';
+      openTeam(data.team.id);
+    }
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -2174,6 +2523,9 @@ async function loadProfiles() {
   const data = await api('/api/profiles');
   state.profiles = (data && data.profiles) || [];
   renderAgentRail();
+  // couvre l'ordre de chargement : les sélecteurs de profils (projets + réglages)
+  fillProfileSelects(['project-default-profile', 'project-edit-default-profile', 'set-profile'],
+    (state.settings && state.settings.defaultProfile) || '');
 }
 
 async function loadSkills() {
@@ -2197,7 +2549,7 @@ function renderProfileSkills() {
   }
 }
 
-function fillProfileSelects() {
+function fillProfileFormSelects() {
   fillModelSelect(byId('profile-model'), false);
   fillApprovalSelect(byId('profile-approval'));
   renderProfileSkills();
@@ -2256,7 +2608,7 @@ function profileFormReset() {
   byId('profile-name-old').value = '';
   byId('profile-name').disabled = false;
   byId('profile-form-title').textContent = 'Nouveau profil';
-  fillProfileSelects();
+  fillProfileFormSelects();
   f.hidden = true;
 }
 
@@ -2419,7 +2771,7 @@ function onProfileCardsClick(ev) {
 async function loadProfilesView() {
   try { await loadProfiles(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
   try { await loadSkills(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
-  fillProfileSelects();
+  fillProfileFormSelects();
   renderProfileCards();
 }
 
@@ -2568,6 +2920,7 @@ async function onSettingsSubmit(ev) {
   ev.preventDefault();
   const body = {
     defaultAgent: byId('set-agent').value,
+    defaultProfile: byId('set-profile').value, // '' = aucun profil par défaut
     defaultApprovalPolicy: byId('set-approval').value,
   };
   const model = byId('set-model').value;
@@ -3048,11 +3401,34 @@ function wireEvents() {
   // délégation : Copier des blocs de code + lignes de pensée (déplier / × dismiss) §13.1/§13.2
   byId('chat-log').addEventListener('click', onChatLogClick);
   byId('team-transcript').addEventListener('click', onChatLogClick);
-  byId('team-form').addEventListener('submit', onTeamSubmit);
+  // #team-form a disparu du HTML (remplacé par #project-form) : liaison gardée si présent
+  const teamForm = byId('team-form');
+  if (teamForm) teamForm.addEventListener('submit', onTeamSubmit);
   byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderTeamSidebar(); });
   byId('team-run-btn').addEventListener('click', onTeamRun);
   byId('team-stop-btn').addEventListener('click', onTeamStop);
   byId('team-delete-btn').addEventListener('click', () => { if (state.currentTeamId) deleteTeam(state.currentTeamId); });
+  // projets (liste + détail + prompts)
+  const projectForm = byId('project-form');
+  if (projectForm) projectForm.addEventListener('submit', onProjectSubmit);
+  const projectBack = byId('project-back');
+  if (projectBack) projectBack.addEventListener('click', () => {
+    state.currentProjectId = null;
+    state.currentProject = null;
+    showProjectListView();
+  });
+  const projectSave = byId('project-save');
+  if (projectSave) projectSave.addEventListener('click', onProjectSave);
+  const projectDeleteBtn = byId('project-delete');
+  if (projectDeleteBtn) projectDeleteBtn.addEventListener('click', () => { if (state.currentProjectId) deleteProject(state.currentProjectId); });
+  const projectCards = byId('project-cards');
+  if (projectCards) projectCards.addEventListener('click', onProjectListClick);
+  const promptForm = byId('prompt-form');
+  if (promptForm) promptForm.addEventListener('submit', onPromptSubmit);
+  const promptType = byId('prompt-type');
+  if (promptType) promptType.addEventListener('change', onPromptTypeChange);
+  const promptList = byId('prompt-list');
+  if (promptList) promptList.addEventListener('click', onPromptListClick);
   // profils
   byId('profile-new').addEventListener('click', onProfileNew);
   byId('profile-cancel').addEventListener('click', profileFormReset);

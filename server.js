@@ -52,6 +52,8 @@ function effectiveDefaults() {
     defaultModel: s.defaultModel || config.defaultModel,
     defaultAgent: s.defaultAgent !== undefined ? s.defaultAgent : config.defaultAgent,
     defaultApprovalPolicy: s.defaultApprovalPolicy || config.defaultApproval,
+    // profil par défaut de l'utilisateur : pris en compte quand aucun agent/profil n'est précisé
+    defaultProfile: typeof s.defaultProfile === 'string' ? s.defaultProfile : '',
   };
 }
 
@@ -180,6 +182,19 @@ api('PUT', '/api/settings', ({ res, body, ip }) => {
     }
     patch.defaultApprovalPolicy = body.defaultApprovalPolicy;
   }
+  if (body.defaultProfile !== undefined) {
+    if (typeof body.defaultProfile !== 'string') {
+      return httpError(res, 400, 'bad_request', 'defaultProfile doit être une chaîne (vide = aucun)');
+    }
+    const p = body.defaultProfile.trim();
+    if (p && !ID_RE.test(p)) {
+      return httpError(res, 400, 'bad_request', 'defaultProfile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    }
+    if (p && !fs.existsSync(path.join(config.homeDir, 'profiles', p, 'profile.toml'))) {
+      return httpError(res, 400, 'bad_request', `defaultProfile « ${p} » : profil inconnu`);
+    }
+    patch.defaultProfile = p;
+  }
   store.saveSettings(patch);
   audit(ip, 'settings.update', Object.keys(patch).join(','), 'ok');
   sendJson(res, 200, effectiveDefaults());
@@ -202,6 +217,9 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
   let mistralAgentId = null;
   let agentName = ''; // addendum v4 §13.3
   let profileName = ''; // profil lié : workdir = <homeDir>/profiles/<profile>/context
+  let projectId = ''; // projet lié : workdir = <homeDir>/projects/<id> (AGENTS.md du projet injecté)
+  let promptId = '';
+  let mode = '';
   let w;
   if (kind === 'mistral') {
     // §12.4 — session mistral : workdir forcé à homeDir, agentId validé ^ag_[A-Za-z0-9_-]+$
@@ -235,19 +253,33 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
     } else {
     agentName =
       typeof body.agent === 'string' && body.agent.trim() ? body.agent.trim() : eff.defaultAgent || '';
+    // profil par défaut de l'utilisateur quand aucun agent n'est précisé
+    if (!agentName && eff.defaultProfile) agentName = eff.defaultProfile;
     if (agentName) {
-      // addendum v4 §13.3 — contexte isolé par agent : workdir = <homeDir>/agents/<agent>
-      // (créé auto, realpath, puis checkWorkdir — homeDir est dans allowedDirs donc OK)
       if (!ID_RE.test(agentName)) {
         return httpError(res, 400, 'bad_request', 'agent invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
       }
-      const agentDir = path.join(config.homeDir, 'agents', agentName);
-      try {
-        fs.mkdirSync(agentDir, { recursive: true });
-      } catch (err) {
-        return httpError(res, 500, 'internal', `création du workdir agent impossible: ${err.message}`);
+      if (fs.existsSync(path.join(config.homeDir, 'profiles', agentName, 'profile.toml'))) {
+        // agent adossé à un profil → workdir = contexte du profil + lien profile
+        profileName = agentName;
+        const ctxDir = path.join(config.homeDir, 'profiles', profileName, 'context');
+        try {
+          fs.mkdirSync(ctxDir, { recursive: true });
+        } catch (err) {
+          return httpError(res, 500, 'internal', `création du contexte profil impossible: ${err.message}`);
+        }
+        w = checkWorkdir(ctxDir);
+      } else {
+        // addendum v4 §13.3 — contexte isolé par agent : workdir = <homeDir>/agents/<agent>
+        // (créé auto, realpath, puis checkWorkdir — homeDir est dans allowedDirs donc OK)
+        const agentDir = path.join(config.homeDir, 'agents', agentName);
+        try {
+          fs.mkdirSync(agentDir, { recursive: true });
+        } catch (err) {
+          return httpError(res, 500, 'internal', `création du workdir agent impossible: ${err.message}`);
+        }
+        w = checkWorkdir(agentDir);
       }
-      w = checkWorkdir(agentDir);
       if (w.error) return httpError(res, 400, 'bad_request', w.error);
     } else {
       // addendum §11.2 — workdir optionnel, défaut = homeDir dédiée (~/.vibecodeweb)
@@ -256,6 +288,23 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
         : { real: config.homeDir };
       if (w.error) return httpError(res, 400, 'bad_request', w.error);
     }
+    }
+    // projet lié (optionnel) : workdir = dossier du projet → son AGENTS.md est lu par vibe
+    if (kind === 'vibe' && typeof body.projectId === 'string' && body.projectId.trim()) {
+      projectId = body.projectId.trim();
+      if (!ID_RE.test(projectId)) {
+        return httpError(res, 400, 'bad_request', 'projectId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+      }
+      if (typeof store.getProject !== 'function' || !store.getProject(projectId)) {
+        return httpError(res, 400, 'bad_request', `projet « ${projectId} » inconnu`);
+      }
+      w = checkWorkdir(path.join(config.homeDir, 'projects', projectId));
+      if (w.error) return httpError(res, 400, 'bad_request', w.error);
+      if (typeof body.promptId === 'string' && ID_RE.test(body.promptId.trim())) promptId = body.promptId.trim();
+      if (body.mode !== undefined && !['default', 'agent', 'team'].includes(body.mode)) {
+        return httpError(res, 400, 'bad_request', "mode invalide (attendu 'default' | 'agent' | 'team')");
+      }
+      mode = body.mode || '';
     }
   }
   if (body.approvalPolicy !== undefined && !APPROVAL_POLICIES.includes(body.approvalPolicy)) {
@@ -274,6 +323,9 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
       typeof body.model === 'string' && body.model.trim() ? body.model.trim() : eff.defaultModel,
     agent: kind === 'mistral' ? '' : agentName, // addendum v4 §13.3 (workdir = <homeDir>/agents/<agentName> si non vide)
     profile: kind === 'vibe' ? profileName || null : null, // profil lié (workdir = profiles/<profile>/context)
+    projectId: kind === 'vibe' ? projectId || null : null, // projet lié (workdir = projects/<projectId>)
+    promptId: kind === 'vibe' ? promptId || null : null,
+    mode: kind === 'vibe' ? mode || null : null,
     approvalPolicy: body.approvalPolicy || eff.defaultApprovalPolicy,
     // addendum v3 §12.4
     kind,

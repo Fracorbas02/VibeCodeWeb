@@ -971,3 +971,10 @@ table.audit tr:last-child td { border-bottom: none; }
   #team-transcript { height: calc(100vh - 320px); }
   .side-list .del { opacity: 1; }
 }
+
+/* ---------- projets : badges de type de prompt + contexte markdown ---------- */
+.badge.pt-default { color: var(--ok); border-color: var(--ok-border); background: rgba(126,226,168,.07); }
+.badge.pt-agent { color: #8fd3ff; border-color: #274a66; background: rgba(143,211,255,.08); }
+.badge.pt-team { color: #ffc48f; border-color: #6b4a1e; background: rgba(255,130,5,.12); }
+#project-view .panel { margin-bottom: 18px; }
+textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }

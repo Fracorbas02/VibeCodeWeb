@@ -6,6 +6,7 @@ export function createStore(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const sessionsFile = path.join(dataDir, 'sessions.json');
   const teamsFile = path.join(dataDir, 'teams.json');
+  const projectsFile = path.join(dataDir, 'projects.json'); // index des projets (dossiers dans <homeDir>/projects)
 
   function loadList(file, key) {
     try {
@@ -50,6 +51,7 @@ export function createStore(dataDir) {
   const sessions = loadList(sessionsFile, 'sessions');
   // addendum v3 §12.5 — équipes multi-agents persistées dans data/teams.json
   const teams = loadList(teamsFile, 'teams');
+  const projects = loadList(projectsFile, 'projects');
   // addendum v2 §11.4 — réglages globaux persistés (data/settings.json)
   const settingsFile = path.join(dataDir, 'settings.json');
   const settings = loadObj(settingsFile);
@@ -81,6 +83,18 @@ export function createStore(dataDir) {
     deleteTeam(id) {
       const ok = removeById(teams, id);
       if (ok) persist(teamsFile, teams);
+      return ok;
+    },
+    // projects (dossiers <homeDir>/projects/<id>/ + index data/projects.json)
+    listProjects: () => projects,
+    getProject: (id) => projects.find((p) => p && p.id === id) || null,
+    saveProject(p) {
+      upsert(projects, p);
+      persist(projectsFile, projects);
+    },
+    deleteProject(id) {
+      const ok = removeById(projects, id);
+      if (ok) persist(projectsFile, projects);
       return ok;
     },
     // settings (addendum §11.4)

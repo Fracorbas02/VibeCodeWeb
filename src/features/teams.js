@@ -240,7 +240,12 @@ function formatTranscript(team) {
 }
 
 export function buildPrompt(team, label) {
+  // contexte du projet (AGENTS.md du dossier projet) injecté en tête de prompt
+  const ctxBlock = typeof team.projectContext === 'string' && team.projectContext.trim()
+    ? `Contexte du projet « ${team.projectName || 'projet'} » (AGENTS.md) :\n${team.projectContext}\n\n`
+    : '';
   return (
+    ctxBlock +
     `Objectif du projet : ${team.task}\n` +
     (team.deliverable ? `Livrable attendu : ${team.deliverable}\n` : '') +
     `\nTranscript :\n${formatTranscript(team)}\n\n` +
@@ -422,6 +427,12 @@ export function register(ctx) {
     const runId = randomUUID();
     const run = { stopRequested: false, child: null };
     runs.set(runId, run);
+    // projet lié : refresh du contexte (AGENTS.md) depuis le disque avant l'orchestration
+    if (team.projectId && RE_ID.test(team.projectId)) {
+      try {
+        team.projectContext = fs.readFileSync(path.join(config.homeDir, 'projects', team.projectId, 'AGENTS.md'), 'utf8');
+      } catch { /* projet supprimé : on garde le snapshot en mémoire */ }
+    }
     team.status = 'running';
     team.activeRunId = runId;
     team.updatedAt = new Date().toISOString();
