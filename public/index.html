@@ -54,7 +54,7 @@
           <ul id="agent-rail" class="side-list"></ul>
         </section>
         <section class="side-section projects">
-          <div class="side-head"><span class="side-title">Projets</span></div>
+          <div class="side-head"><span class="side-title">Projets</span><button type="button" id="project-add-btn" class="side-add" title="Nouveau projet">+</button></div>
           <ul id="project-list" class="side-list"></ul>
         </section>
         <section class="side-section grow">
@@ -152,29 +152,11 @@
       <section id="view-teams" class="view" hidden>
         <div id="project-list-view">
           <h2>Projets</h2>
-          <p class="dim small">Un projet = un dossier (<code>~/.vibecodeweb/projects/&lt;id&gt;/</code>) avec contexte (AGENTS.md, TODO.md, DONE.md). « Ouvrir » entre dans l’espace de chat du projet ; les agents qui y travaillent héritent de ce contexte (workdir = dossier du projet).</p>
+          <p class="dim small">Un projet = un dossier (<code>~/.vibecodeweb/projects/&lt;id&gt;/</code>) avec contexte (AGENTS.md, TODO.md, DONE.md). « Ouvrir » ouvre la page du projet (discussions, contexte, fichiers) ; « Réglages » ouvre directement l’onglet contexte. Pour discuter avec les agents du projet : « Entrer dans le chat du projet » sur la page, ou le dossier du projet dans la sidebar (mode Chat) — le workdir des conversations du projet est ce dossier, ils héritent donc de son contexte.</p>
           <div id="project-cards" class="card-list"></div>
-          <form id="project-form" class="panel">
-            <h3>Nouveau projet</h3>
-            <div class="form-grid">
-              <label for="project-name">Nom</label>
-              <input type="text" id="project-name" required maxlength="80" placeholder="Recherche RAG">
-              <label for="project-description">Description</label>
-              <input type="text" id="project-description" maxlength="500" placeholder="De quoi s'agit-il ? (optionnel)">
-              <label for="project-objective">Objectif</label>
-              <textarea id="project-objective" rows="3" maxlength="4000" placeholder="Objectif à atteindre…"></textarea>
-              <label for="project-deliverable">Livrable attendu</label>
-              <textarea id="project-deliverable" rows="2" maxlength="2000" placeholder="Rapport, code, décision… (optionnel)"></textarea>
-              <label for="project-members">Membres (profils)</label>
-              <div id="project-members" class="member-picker"></div>
-              <label for="project-default-profile">Profil par défaut du projet</label>
-              <select id="project-default-profile"></select>
-            </div>
-            <div class="btn-row"><button type="submit" id="project-create" class="primary">Créer le projet</button></div>
-          </form>
         </div>
 
-        <!-- Vue détail d'un projet : réglages (contexte, membres, profil par défaut) + conversations -->
+        <!-- Vue détail d'un projet : onglets Discussions / Contexte / Fichiers -->
         <div id="project-view" hidden>
           <div class="team-head">
             <button type="button" id="project-back">← Projets</button>
@@ -187,30 +169,53 @@
               <button type="button" id="project-delete" class="danger">Supprimer</button>
             </div>
           </div>
-          <div class="panel">
-            <div class="form-grid">
-              <label for="project-edit-name">Nom</label>
-              <input type="text" id="project-edit-name" required maxlength="80">
-              <label for="project-edit-description">Description</label>
-              <input type="text" id="project-edit-description" maxlength="500">
-              <label for="project-edit-objective">Objectif</label>
-              <textarea id="project-edit-objective" rows="3" maxlength="4000"></textarea>
-              <label for="project-edit-deliverable">Livrable attendu</label>
-              <textarea id="project-edit-deliverable" rows="2" maxlength="2000"></textarea>
-              <label for="project-edit-members">Membres (profils)</label>
-              <div id="project-edit-members" class="member-picker"></div>
-              <label for="project-edit-default-profile">Profil par défaut du projet</label>
-              <select id="project-edit-default-profile"></select>
-              <label for="project-ctx-agents">AGENTS.md (contexte du projet)</label>
-              <textarea id="project-ctx-agents" rows="8" maxlength="20000" spellcheck="false"></textarea>
-              <label for="project-ctx-todo">TODO.md (à faire)</label>
-              <textarea id="project-ctx-todo" rows="5" maxlength="20000" spellcheck="false"></textarea>
-              <label for="project-ctx-done">DONE.md (fait)</label>
-              <textarea id="project-ctx-done" rows="5" maxlength="20000" spellcheck="false"></textarea>
-            </div>
+          <div id="project-tabs" class="project-tabs" role="tablist" aria-label="Sections du projet">
+            <button type="button" class="active" data-tab="convs" role="tab" aria-selected="true">Discussions</button>
+            <button type="button" data-tab="context" role="tab" aria-selected="false">Contexte</button>
+            <button type="button" data-tab="files" role="tab" aria-selected="false">Fichiers</button>
           </div>
-          <h3>Conversations du projet</h3>
-          <div id="project-conv-list" class="card-list"></div>
+          <section id="project-tab-convs" class="project-tab" role="tabpanel">
+            <div class="btn-row">
+              <button type="button" id="project-enter-chat" class="primary">Entrer dans le chat du projet</button>
+            </div>
+            <h3>Conversations du projet</h3>
+            <div id="project-conv-list" class="card-list"></div>
+          </section>
+          <section id="project-tab-context" class="project-tab" role="tabpanel" hidden>
+            <div class="panel">
+              <div class="form-grid">
+                <label for="project-edit-name">Nom</label>
+                <input type="text" id="project-edit-name" required maxlength="80">
+                <label for="project-edit-description">Description</label>
+                <input type="text" id="project-edit-description" maxlength="500">
+                <label for="project-edit-objective">Objectif</label>
+                <textarea id="project-edit-objective" rows="3" maxlength="4000"></textarea>
+                <label for="project-edit-deliverable">Livrable attendu</label>
+                <textarea id="project-edit-deliverable" rows="2" maxlength="2000"></textarea>
+                <label for="project-edit-members">Membres (profils)</label>
+                <div id="project-edit-members" class="member-picker"></div>
+                <label for="project-edit-default-profile">Profil par défaut du projet</label>
+                <select id="project-edit-default-profile"></select>
+                <label for="project-ctx-agents">AGENTS.md (contexte du projet)</label>
+                <textarea id="project-ctx-agents" rows="8" maxlength="20000" spellcheck="false"></textarea>
+                <label for="project-ctx-todo">TODO.md (à faire)</label>
+                <textarea id="project-ctx-todo" rows="5" maxlength="20000" spellcheck="false"></textarea>
+                <label for="project-ctx-done">DONE.md (fait)</label>
+                <textarea id="project-ctx-done" rows="5" maxlength="20000" spellcheck="false"></textarea>
+              </div>
+            </div>
+          </section>
+          <section id="project-tab-files" class="project-tab" role="tabpanel" hidden>
+            <div class="panel">
+              <p class="dim small">Fichiers du dossier du projet — c’est le workdir des conversations du projet, donc vibe y a accès (read_file…) dans chaque prompt.</p>
+              <label for="project-file-upload">Ajouter des fichiers texte (≤ 400 Ko chacun)</label>
+              <input type="file" id="project-file-upload" multiple accept="text/*,.txt,.md,.markdown,.json,.js,.mjs,.cjs,.ts,.css,.html,.htm,.py,.toml,.yaml,.yml,.csv,.xml,.sh,.log,.ini,.cfg,.env.example">
+              <h3>Fichiers du projet</h3>
+              <div id="project-file-list" class="file-list"></div>
+              <label for="project-file-preview">Prévisualisation</label>
+              <pre id="project-file-preview" class="file-preview" hidden></pre>
+            </div>
+          </section>
         </div>
 
         <!-- Vue détail d'une équipe : transcript live façon chat de groupe -->
@@ -230,6 +235,7 @@
             </div>
           </div>
           <div id="team-members-view" class="badge-row"></div>
+          <div id="team-typing" class="dim" hidden></div>
           <div id="team-transcript" aria-live="polite"></div>
           <form id="team-composer">
             <div class="composer-pill">
@@ -459,6 +465,38 @@
         <div id="audit-list-full"></div>
       </section>
     </main>
+  </div>
+
+  <!-- modale « Nouveau projet » : placée ici, APRÈS #layout (sœur des vues), donc visible
+       quel que soit le hash — le mode de la sidebar est indépendant du hash. Ouverte depuis
+       le « + » (#project-add-btn) de la section Projets de la sidebar. Le form#project-form
+       (ids inchangés) y est déplacé depuis #project-list-view. -->
+  <div id="project-modal" hidden>
+    <div id="project-modal-backdrop"></div>
+    <div id="project-modal-card" role="dialog" aria-modal="true" aria-label="Nouveau projet">
+      <div id="project-modal-head">
+        <div id="project-modal-title">Nouveau projet</div>
+        <button type="button" id="project-modal-close" title="Fermer (Échap)">×</button>
+      </div>
+      <form id="project-form" class="panel">
+        <h3>Nouveau projet</h3>
+        <div class="form-grid">
+          <label for="project-name">Nom</label>
+          <input type="text" id="project-name" required maxlength="80" placeholder="Recherche RAG">
+          <label for="project-description">Description</label>
+          <input type="text" id="project-description" maxlength="500" placeholder="De quoi s'agit-il ? (optionnel)">
+          <label for="project-objective">Objectif</label>
+          <textarea id="project-objective" rows="3" maxlength="4000" placeholder="Objectif à atteindre…"></textarea>
+          <label for="project-deliverable">Livrable attendu</label>
+          <textarea id="project-deliverable" rows="2" maxlength="2000" placeholder="Rapport, code, décision… (optionnel)"></textarea>
+          <label for="project-members">Membres (profils)</label>
+          <div id="project-members" class="member-picker"></div>
+          <label for="project-default-profile">Profil par défaut du projet</label>
+          <select id="project-default-profile"></select>
+        </div>
+        <div class="btn-row"><button type="submit" id="project-create" class="primary">Créer le projet</button></div>
+      </form>
+    </div>
   </div>
 </div>
 

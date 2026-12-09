@@ -9,17 +9,31 @@
  *   - DELETE /api/teams/:id       → { ok:true } (stoppe un run actif)
  *   - POST   /api/teams/:id/run   → 202 { runId } (409 si déjà running)
  *   - POST   /api/teams/:id/stop  → { ok:true } (flag + SIGTERM du process courant)
- *   - GET    /api/teams/:id/stream → SSE : hello {teamId}, team-entry {ts,memberIndex,label,text,partial?},
+ *   - GET    /api/teams/:id/stream → SSE : hello {teamId},
+ *                                   team-entry {ts,memberIndex,label,text,mentions?:string[]},
+ *                                   team-member-start {runId,memberIndex,label} (juste avant l'appel),
+ *                                   team-member-end   {runId,memberIndex,label,ok} (juste après, même en cas d'erreur),
  *                                   status {runId,state:"running"|"done"|"stopped"|"error"} + heartbeat 25 s
  *
  * Team = { id, name, task, members:[{kind:'vibe',agent,model?,approvalPolicy?,vibeSessionId?}
  *                               | {kind:'mistral',agentId,name}],
  *           maxRounds, status:'idle'|'running'|'done'|'stopped'|'error',
- *           transcript:[{ts,memberIndex,label,text}], activeRunId, createdAt, updatedAt }
+ *           transcript:[{ts,memberIndex,label,text,mentions?:string[]}],
+ *           pendingMentions?: string[],   // handles @ des derniers messages humains (init de la file au prochain run)
+ *           activeRunId, createdAt, updatedAt }
  *
- * Orchestration : boucle for round in 1..maxRounds, chaque membre dans l'ordre reçoit
- *   prompt = "Tâche commune : <task>\n\nTranscript :\n<label: texte…>\n\nTu es <label>, membre de
- *             l'équipe. Contribue à la tâche. Si la tâche est terminée, termine ta réponse par [TERMINÉ]."
+ * Orchestration (addendum v6 §15.2 — conversation vivante) : boucle de tours, chaque parole d'un
+ *   membre = 1 tour, maxRounds = nb max de tours AU TOTAL. File mentionQueue (memberIndex) :
+ *   si non vide → le premier membre de la file parle ; sinon round-robin (membre suivant).
+ *   Après chaque entrée ajoutée au transcript (agent ou humain via POST /:id/messages), on scanne
+ *   son texte (@handle, regex /@([A-Za-z0-9_-]{1,64})/g) et on pousse les memberIndex correspondants
+ *   dans la file (dedup, ordre d'apparition). POST /:id/messages stocke aussi les handles dans
+ *   team.pendingMentions (persisté) pour initialiser la file au prochain run.
+ *   Chaque membre reçoit :
+ *   prompt = "Tâche commune : <task>\n\nTranscript :\n<label: texte…>\n\nMembres du projet :
+ *             @neo (neo), … Pour adresser la parole à un membre, écris @handle dans ta réponse…\n\n
+ *             Tu es <label>, membre de l'équipe. Contribue à la tâche. Si la tâche est terminée,
+ *             termine ta réponse par [TERMINÉ]."
  *   - membre vibe    → spawn `vibe --workdir <homeDir>/agents/<a> --agent <a> [-p prompt]
  *                       [--resume sid] --output streaming --max-turns 5
  *                       --approval-policy <p> [--model m]`
@@ -163,6 +177,35 @@ function memberLabel(member) {
   return member.kind === 'mistral' ? member.name || member.agentId : member.agent;
 }
 
+/* ================= Mentions @handle (addendum v6 §15.2) ================= */
+
+const RE_MENTION = /@([A-Za-z0-9_-]{1,64})/g;
+
+// handle d'un membre : vibe → member.agent ; mistral → member.name || member.agentId
+function memberHandle(member) {
+  return member.kind === 'vibe' ? member.agent : (member.name || member.agentId);
+}
+
+// handles trouvés dans un texte, dans l'ordre d'apparition, dédupliqués
+function scanHandles(text) {
+  const out = [];
+  if (typeof text !== 'string' || !text) return out;
+  for (const m of text.matchAll(RE_MENTION)) {
+    if (!out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
+}
+
+// memberIndex des membres dont le handle apparaît dans le texte (dedup, ordre d'apparition)
+function scanMentionIndexes(team, text) {
+  const out = [];
+  for (const h of scanHandles(text)) {
+    const i = team.members.findIndex((mem) => memberHandle(mem) === h);
+    if (i >= 0 && !out.includes(i)) out.push(i);
+  }
+  return out;
+}
+
 /* ================= Hub SSE équipes (hello {teamId}, team-entry, status, heartbeat) ================= */
 
 function createTeamHub(logger) {
@@ -245,11 +288,16 @@ export function buildPrompt(team, label) {
   const ctxBlock = typeof team.projectContext === 'string' && team.projectContext.trim()
     ? `Contexte du projet « ${team.projectName || 'projet'} » (AGENTS.md) :\n${team.projectContext}\n\n`
     : '';
+  // addendum v6 §15.2 : liste des handles des membres pour le mécanisme de mentions @handle
+  const membersLine = (team.members || [])
+    .map((m) => `@${memberHandle(m)} (${memberLabel(m)})`)
+    .join(', ');
   return (
     ctxBlock +
     `Objectif du projet : ${team.task}\n` +
     (team.deliverable ? `Livrable attendu : ${team.deliverable}\n` : '') +
     `\nTranscript :\n${formatTranscript(team)}\n\n` +
+    `Membres du projet : ${membersLine}. Pour adresser la parole à un membre, écris @handle dans ta réponse ; ce membre répondra juste après.\n\n` +
     `Tu es ${label}, membre du projet. Contribue à l'objectif. ` +
     `Si le projet est terminé, termine ta réponse par [TERMINÉ].`
   );
@@ -397,36 +445,67 @@ export function register(ctx) {
     return r.text || '';
   }
 
-  /* ---------- Boucle d'orchestration §12.5 ---------- */
+  /* ---------- Boucle d'orchestration §12.5 + §15.2 (mentions, tours) ----------
+   * Chaque parole d'un membre = 1 tour ; maxRounds = nb max de tours AU TOTAL.
+   * File mentionQueue (memberIndex, sur l'objet run) : si non vide, le premier membre de la
+   * file prend la parole ; sinon round-robin (membre suivant). Après chaque entrée ajoutée au
+   * transcript, on scanne ses @handle et on pousse les memberIndex dans la file (dedup, ordre
+   * d'apparition). team.pendingMentions (handles des messages humains, persisté) initialise
+   * la file au démarrage du run. */
   async function orchestrate(team, runId, run, ip) {
-    for (let round = 1; round <= team.maxRounds; round++) {
-      for (let i = 0; i < team.members.length; i++) {
-        if (run.stopRequested) return 'stopped';
-        const member = team.members[i];
-        const label = memberLabel(member);
-        const prompt = buildPrompt(team, label);
-        let text;
+    const mentionQueue = run.mentionQueue;
+    // init de la file depuis team.pendingMentions (messages humains reçus hors run)
+    if (Array.isArray(team.pendingMentions) && team.pendingMentions.length) {
+      for (const h of team.pendingMentions) {
+        const i = team.members.findIndex((mem) => memberHandle(mem) === h);
+        if (i >= 0 && !mentionQueue.includes(i)) mentionQueue.push(i);
+      }
+      team.pendingMentions = [];
+      team.updatedAt = new Date().toISOString();
+      store.saveTeam(team);
+    }
+    let rr = 0; // index round-robin (membre suivant)
+    for (let turn = 0; turn < team.maxRounds; turn++) {
+      if (run.stopRequested) return 'stopped';
+      const i = mentionQueue.length ? mentionQueue.shift() : (rr++ % team.members.length);
+      const member = team.members[i];
+      const label = memberLabel(member);
+      const prompt = buildPrompt(team, label);
+      hub.broadcast(team.id, 'team-member-start', { runId, memberIndex: i, label });
+      let text;
+      let ok = true;
+      try {
         if (member.kind === 'vibe') {
           text = await runVibeMember(team, member, prompt, run, runId, i);
         } else {
           text = await runMistralMember(member, prompt);
         }
-        if (run.stopRequested) return 'stopped';
-        const entry = { ts: new Date().toISOString(), memberIndex: i, label, text };
-        team.transcript.push(entry);
-        team.updatedAt = new Date().toISOString();
-        store.saveTeam(team); // persist à chaque étape
-        hub.broadcast(team.id, 'team-entry', entry);
-        auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `len:${text.length}`);
-        if (text.includes(TERM_MARKER)) return 'done'; // [TERMINÉ] → done
+      } catch (err) {
+        ok = false;
+        hub.broadcast(team.id, 'team-member-end', { runId, memberIndex: i, label, ok }); // émis même en cas d'erreur
+        throw err;
       }
+      hub.broadcast(team.id, 'team-member-end', { runId, memberIndex: i, label, ok });
+      if (run.stopRequested) return 'stopped';
+      const mentions = scanHandles(text); // handles trouvés dans la réponse → champ mentions
+      const entry = { ts: new Date().toISOString(), memberIndex: i, label, text, ...(mentions.length ? { mentions } : {}) };
+      team.transcript.push(entry);
+      team.updatedAt = new Date().toISOString();
+      store.saveTeam(team); // persist à chaque étape
+      hub.broadcast(team.id, 'team-entry', entry);
+      // la réponse mentionne peut-être un membre → il parlera en priorité au prochain tour
+      for (const mi of scanMentionIndexes(team, text)) {
+        if (!mentionQueue.includes(mi)) mentionQueue.push(mi);
+      }
+      auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `len:${text.length}`);
+      if (text.includes(TERM_MARKER)) return 'done'; // [TERMINÉ] → done
     }
     return 'done'; // maxRounds atteint
   }
 
   function startTeamRun(team, ip) {
     const runId = randomUUID();
-    const run = { stopRequested: false, child: null };
+    const run = { stopRequested: false, child: null, mentionQueue: [] }; // §15.2 : file de memberIndex
     runs.set(runId, run);
     // projet lié : refresh du contexte (AGENTS.md) depuis le disque avant l'orchestration
     if (team.projectId && RE_ID.test(team.projectId)) {
@@ -486,6 +565,7 @@ export function register(ctx) {
       maxRounds: v.maxRounds,
       status: 'idle',
       transcript: [],
+      pendingMentions: [], // §15.2 : handles @ des messages humains en attente (init de la file au prochain run)
       activeRunId: null,
       createdAt: now,
       updatedAt: now,
@@ -551,18 +631,36 @@ export function register(ctx) {
     if (text.length > MAX_MESSAGE_LEN) {
       throw new HttpError(400, 'bad_request', `text trop long (> ${MAX_MESSAGE_LEN} car.)`);
     }
-    const entry = { ts: new Date().toISOString(), memberIndex: -1, label: 'Vous', text: text.trim() };
+    const trimmed = text.trim();
+    const mentions = scanHandles(trimmed); // handles @ trouvés dans le message humain (§15.2)
+    const entry = { ts: new Date().toISOString(), memberIndex: -1, label: 'Vous', text: trimmed, ...(mentions.length ? { mentions } : {}) };
+    // §15.2 : les mentions du message humain alimentent la file de parole — directement dans
+    // la file du run actif s'il y en a un, sinon dans team.pendingMentions (persisté) qui
+    // initialisera la file au prochain run (drainée + vidée au début d'orchestrate).
+    const mentionIdxs = scanMentionIndexes(team, trimmed);
+    if (hasActiveRun(team)) {
+      const run = runs.get(team.activeRunId);
+      if (run) {
+        for (const mi of mentionIdxs) {
+          if (!run.mentionQueue.includes(mi)) run.mentionQueue.push(mi);
+        }
+      }
+    } else if (mentions.length) {
+      const pm = Array.isArray(team.pendingMentions) ? team.pendingMentions : [];
+      for (const h of mentions) if (!pm.includes(h)) pm.push(h);
+      team.pendingMentions = pm;
+    }
     team.transcript.push(entry);
     team.updatedAt = new Date().toISOString();
     store.saveTeam(team);
     hub.broadcast(team.id, 'team-entry', entry);
-    auditCall(ctx, ip, 'team.message', team.id, `len:${entry.text.length}`);
+    auditCall(ctx, ip, 'team.message', team.id, `len:${entry.text.length}`); // jamais de contenu
     let runId = null;
     if (!hasActiveRun(team)) runId = startTeamRun(team, ip);
     sendJson(res, 202, { ok: true, started: Boolean(runId), runId });
   }));
 
-  // GET /api/teams/:id/stream → SSE hello/team-entry/status + heartbeat
+  // GET /api/teams/:id/stream → SSE hello/team-entry/team-member-start/team-member-end/status + heartbeat
   app.get('/api/teams/:id/stream', wrap(ctx, 'GET', '/api/teams/:id/stream', async (c) => {
     const { res, params } = c;
     const team = getTeamOrError(params, res);
@@ -576,5 +674,8 @@ export const __test = {
   buildPrompt,
   formatTranscript,
   memberLabel,
+  memberHandle,
+  scanHandles,
+  scanMentionIndexes,
   entryText,
 };

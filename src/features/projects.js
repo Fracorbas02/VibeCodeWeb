@@ -25,6 +25,10 @@
  *   DELETE /api/projects/:id                          → { ok:true } (dossier supprimé, teams liées supprimées)
  *   POST   /api/projects/:id/conversations            → 201 { session, firstMessage? } (default/agent)
  *                                                  ou 201 { team, firstMessage? }     (team)
+ *   GET    /api/projects/:id/files                    → { files:[{name,size,mtime,reserved}] } (récursif ≤6)
+ *   POST   /api/projects/:id/files  body {name,content} → 200 { file:{name,size,mtime} } (atomique 0600)
+ *   GET    /api/projects/:id/file?path=<rel>          → { name, size, content } (prévisualisation)
+ *   DELETE /api/projects/:id/file?path=<rel>          → { ok:true } (project.json interdit)
  *
  * Sécurité : id = RE_ID, realpath + contrôle de préfixe sous <homeDir>/projects, écritures
  * atomiques tmp+rename mode 0600, membres/defaultProfile/agent = profils existants uniquement,
@@ -286,6 +290,104 @@ function createTeamForConversation(ctx, project, conv) {
   return team;
 }
 
+/* ================= fichiers du dossier projet (onglet « fichiers » de la page projet) ================= */
+
+const RE_FILE_SEGMENT = /^[A-Za-z0-9_.-]{1,80}$/;
+const RESERVED_FILES = new Set(['AGENTS.md', 'TODO.md', 'DONE.md', 'project.json']);
+const MAX_FILE_WRITE_DEPTH = 4;    // POST /files : profondeur <= 4 segments
+const MAX_FILE_IO_DEPTH = 6;       // liste récursive <= 6, GET/DELETE file <= 6
+const MAX_FILE_CONTENT = 400_000;  // caractères (upload)
+const MAX_FILE_PREVIEW = 1_000_000; // octets (prévisualisation GET file)
+const RE_TMP_FILE = /\.tmp-[0-9a-f-]{36}$/; // fichiers temporaires writeAtomic
+
+// Valide un chemin relatif POSIX : segments sûrs, pas de « .. », profondeur max.
+function validateRelFilePath(name, maxDepth, label = 'name') {
+  if (typeof name !== 'string' || !name.length || name.length > 512) {
+    throw new HttpError(400, 'bad_request', `${label} invalide (chemin relatif requis, <= 512 car.)`);
+  }
+  if (name.startsWith('/') || name.includes('\\') || name.includes('\0')) {
+    throw new HttpError(400, 'bad_request', `${label} invalide (chemin relatif POSIX attendu)`);
+  }
+  const segments = name.split('/');
+  if (segments.length > maxDepth) {
+    throw new HttpError(400, 'bad_request', `${label} trop profond (max ${maxDepth} niveaux)`);
+  }
+  for (const seg of segments) {
+    if (seg === '..' || !RE_FILE_SEGMENT.test(seg)) {
+      throw new HttpError(400, 'bad_request', `${label} invalide (segments ^[A-Za-z0-9_.-]{1,80}$, « .. » interdit)`);
+    }
+  }
+  return segments;
+}
+
+// realpath de l'ancêtre existant le plus proche de p, puis remontée des segments manquants.
+function realpathClosest(p) {
+  let cur = p;
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const real = fs.realpathSync(cur);
+  return tail.length ? path.join(real, ...tail) : real;
+}
+
+// Projet existant + realpath de son dossier (404 sinon).
+function requireProjectDir(ctx, id) {
+  const index = getProjectOrError(ctx, id);
+  const dir = projectDir(ctx, index.id);
+  if (!dir) throw new HttpError(404, 'not_found', `dossier du projet « ${index.id} » introuvable`);
+  return { index, dir };
+}
+
+// Résout un chemin relatif sous le dossier projet : realpath du parent strictement contenu
+// dans le realpath du dossier, et si la cible existe, son realpath aussi (anti-lien symbolique).
+function resolveProjectFile(ctx, id, name, maxDepth) {
+  const { index, dir } = requireProjectDir(ctx, id);
+  validateRelFilePath(name, maxDepth);
+  const abs = path.resolve(dir, name);
+  const parentReal = realpathClosest(path.dirname(abs));
+  if (parentReal !== dir && !parentReal.startsWith(dir + path.sep)) {
+    throw new HttpError(403, 'forbidden', 'chemin hors du dossier du projet');
+  }
+  if (fs.existsSync(abs)) {
+    const targetReal = fs.realpathSync(abs);
+    if (!targetReal.startsWith(dir + path.sep)) {
+      throw new HttpError(403, 'forbidden', 'cible hors du dossier du projet (lien symbolique)');
+    }
+  }
+  return { index, dir, abs };
+}
+
+// Liste récursive (profondeur <= MAX_FILE_IO_DEPTH) des fichiers réguliers.
+// Les liens symboliques ne sont ni suivis ni listés (withFileTypes = lstat).
+function listProjectFilesRecursive(dirAbs, relBase, depth, out) {
+  if (depth > MAX_FILE_IO_DEPTH) return;
+  let entries;
+  try { entries = fs.readdirSync(dirAbs, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    if (e.name.includes('\0') || RE_TMP_FILE.test(e.name)) continue;
+    const rel = relBase ? relBase + '/' + e.name : e.name;
+    const abs = path.join(dirAbs, e.name);
+    if (e.isDirectory()) {
+      listProjectFilesRecursive(abs, rel, depth + 1, out);
+    } else if (e.isFile()) {
+      let st;
+      try { st = fs.statSync(abs); } catch { continue; }
+      out.push({ name: rel, size: st.size, mtime: st.mtime.toISOString(), reserved: RESERVED_FILES.has(rel) });
+    }
+  }
+}
+
+function statRegularFile(abs) {
+  let st;
+  try { st = fs.statSync(abs); } catch { throw new HttpError(404, 'not_found', 'fichier introuvable'); }
+  if (!st.isFile()) throw new HttpError(400, 'bad_request', 'pas un fichier régulier');
+  return st;
+}
+
 /* ================= register ================= */
 
 export function register(ctx) {
@@ -388,6 +490,69 @@ export function register(ctx) {
     const session = createSessionForConversation(ctx, index, v);
     auditCall(ctx, ip, 'project.conversation', `${index.id}`, `session:${session.id}:${v.type}`);
     sendJson(res, 201, { session, ...(v.firstMessage ? { firstMessage: v.firstMessage } : {}) });
+  }));
+
+  // GET /api/projects/:id/files → { files:[{name,size,mtime,reserved}] } (récursif, profondeur <= 6, trié)
+  app.get('/api/projects/:id/files', wrap(ctx, 'GET', '/api/projects/:id/files', async (c) => {
+    const { dir } = requireProjectDir(ctx, c.params.id);
+    const out = [];
+    listProjectFilesRecursive(dir, '', 1, out);
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    sendJson(c.res, 200, { files: out });
+  }));
+
+  // POST /api/projects/:id/files body {name, content} → 200 { file:{name,size,mtime} } (atomique 0600)
+  app.post('/api/projects/:id/files', wrap(ctx, 'POST', '/api/projects/:id/files', async (c) => {
+    const { res, body, ip } = c;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
+    }
+    const { name, content } = body;
+    if (name === 'project.json') {
+      throw new HttpError(400, 'bad_request', 'project.json est réservé (édition via PUT /api/projects/:id uniquement)');
+    }
+    if (typeof content !== 'string' || content.length > MAX_FILE_CONTENT) {
+      throw new HttpError(400, 'bad_request', `content invalide (chaîne <= ${MAX_FILE_CONTENT} caractères)`);
+    }
+    const { index, abs } = resolveProjectFile(ctx, c.params.id, name, MAX_FILE_WRITE_DEPTH);
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    await writeAtomic(abs, content);
+    const st = statRegularFile(abs);
+    // audit : name + taille, JAMAIS le contenu
+    auditCall(ctx, ip, 'project.file.upload', `${index.id}:${name}`, `${st.size}b`);
+    sendJson(res, 200, { file: { name, size: st.size, mtime: st.mtime.toISOString() } });
+  }));
+
+  // GET /api/projects/:id/file?path=<rel> → { name, size, content } (size > 1 Mo → 400 file_too_large)
+  app.get('/api/projects/:id/file', wrap(ctx, 'GET', '/api/projects/:id/file', async (c) => {
+    const rel = c.query.path;
+    if (typeof rel !== 'string' || !rel) {
+      throw new HttpError(400, 'bad_request', 'query « path » requise (chemin relatif du fichier)');
+    }
+    const { abs } = resolveProjectFile(ctx, c.params.id, rel, MAX_FILE_IO_DEPTH);
+    const st = statRegularFile(abs);
+    if (st.size > MAX_FILE_PREVIEW) {
+      throw new HttpError(400, 'file_too_large', `fichier trop gros pour la prévisualisation (> ${MAX_FILE_PREVIEW} octets)`);
+    }
+    const content = fs.readFileSync(abs, 'utf8');
+    sendJson(c.res, 200, { name: rel, size: st.size, content });
+  }));
+
+  // DELETE /api/projects/:id/file?path=<rel> → { ok:true } (project.json interdit → 400)
+  app.delete('/api/projects/:id/file', wrap(ctx, 'DELETE', '/api/projects/:id/file', async (c) => {
+    const { res, ip } = c;
+    const rel = c.query.path;
+    if (typeof rel !== 'string' || !rel) {
+      throw new HttpError(400, 'bad_request', 'query « path » requise (chemin relatif du fichier)');
+    }
+    if (rel === 'project.json') {
+      throw new HttpError(400, 'bad_request', 'project.json ne peut pas être supprimé');
+    }
+    const { index, abs } = resolveProjectFile(ctx, c.params.id, rel, MAX_FILE_IO_DEPTH);
+    statRegularFile(abs);
+    fs.rmSync(abs, { force: true });
+    auditCall(ctx, ip, 'project.file.delete', `${index.id}:${rel}`, 'ok');
+    sendJson(res, 200, { ok: true });
   }));
 }
 

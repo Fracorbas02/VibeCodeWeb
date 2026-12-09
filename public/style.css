@@ -432,6 +432,29 @@ button.danger:hover { background: rgba(255, 107, 94, 0.16); }
 .badge.conv-chat { color: #8fd3ff; border-color: #274a66; background: rgba(143, 211, 255, 0.08); }
 .badge.conv-team { color: var(--warn); border-color: var(--warn-border); background: rgba(242, 179, 77, 0.12); }
 
+/* bouton « + » d'un en-tête de section de la sidebar (section Projets) — rond 20px, comme .folder-new */
+.side-add {
+  margin-left: auto;
+  border: 1px solid var(--border);
+  background: none;
+  color: var(--fg-dim);
+  border-radius: 6px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  cursor: pointer;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  flex: 0 0 auto;
+}
+.side-add:hover { color: var(--fg); border-color: var(--fg-dim); }
+#project-add-btn { flex: 0 0 auto; }
+/* en mode Bots, plus de création de projet depuis la sidebar */
+#sidebar.mode-bots #project-add-btn { display: none; }
+
 /* ---------- zone principale ---------- */
 #content { flex: 1; min-width: 0; position: relative; }
 .view { height: 100%; overflow-y: auto; padding: 22px 28px; }
@@ -849,6 +872,43 @@ button.subagent-head {
 #subagent-modal-body .se { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-dim); }
 #subagent-modal-body .md { font-size: 13px; }
 
+/* ---------- modale « Nouveau projet » (même pattern que #conv-modal / #subagent-modal) ---------- */
+#project-modal { position: fixed; inset: 0; z-index: 61; display: flex; align-items: center; justify-content: center; }
+#project-modal[hidden] { display: none; }
+#project-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
+#project-modal-card {
+  position: relative;
+  width: min(560px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 24px 64px rgba(2, 4, 10, 0.55);
+  overflow: hidden;
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
+}
+#project-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+#project-modal-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
+#project-modal-close {
+  flex: 0 0 auto;
+  width: 28px; height: 28px;
+  background: none; border: 1px solid var(--border); border-radius: 50%;
+  color: var(--fg-dim); cursor: pointer; font-size: 14px; line-height: 1;
+}
+#project-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
+/* le form#project-form déplacé dans la modale garde sa classe .panel : neutralisée ici pour
+   que le formulaire remplisse la carte (même esprit que #conv-form dans #conv-modal-card) */
+#project-modal #project-form.panel {
+  background: none;
+  border: none;
+  padding: 12px 14px 14px;
+  margin-bottom: 0;
+  max-width: none;
+  overflow-y: auto;
+}
+
 /* ---------- composer : barre fine à coin coupé, centrée sous la colonne de chat ---------- */
 #composer {
   flex: 0 0 auto;
@@ -1082,6 +1142,31 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
 .avatar.member-0, .avatar.member-1, .avatar.member-2, .avatar.member-3,
 .avatar.member-4, .avatar.member-5, .avatar.member-6, .avatar.member-7 { width: 0; height: 0; overflow: hidden; }
 
+/* ---------- salles d'équipe vivantes (addendum v6 §15.2) ---------- */
+/* rangée dédiée des membres sous le .team-head : badges cliquables (clic → @handle dans le composer) */
+#team-members-view { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+#team-members-view .badge { cursor: pointer; }
+#team-members-view .badge:hover { border-color: var(--accent); color: var(--accent); }
+/* badge d'un membre en train de répondre (team-member-start/end → classe .working, texte ⟳) */
+.badge.working {
+  color: var(--warn);
+  border-color: var(--warn-border);
+  background: rgba(242, 179, 77, 0.1);
+  animation: blink 1.2s infinite; /* même blink que .st-running */
+}
+/* mentions @handle rendues dans le markdown (INLINE_RE §15.2) */
+.mention {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 6px;
+  padding: 0 4px;
+  font-weight: 600;
+}
+/* indicateur « <label> écrit… » au-dessus du transcript */
+#team-typing { font-size: 12.5px; margin: 0 0 8px 2px; animation: blink 1.2s infinite; }
+/* le titre de la salle ne déborde plus sur les boutons (membres sur leur propre rangée) */
+.team-head-info h2 { overflow-wrap: anywhere; }
+
 /* ---------- vue agents ---------- */
 .agents-layout { display: grid; grid-template-columns: 280px 1fr; gap: 16px; align-items: start; }
 .agents-side { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
@@ -1098,6 +1183,41 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
 .toml-preview pre { max-height: 240px; overflow: auto; margin-top: 8px; }
 #mistral-status { margin: 0 0 12px; font-size: 13px; }
 #mistral-form { border-top: 1px solid var(--border-soft); margin-top: 16px; padding-top: 14px; }
+
+/* ---------- page projet : onglets Discussions / Contexte / Fichiers ---------- */
+.project-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border-soft); margin: 14px 0 16px; flex-wrap: wrap; }
+.project-tabs button {
+  background: transparent; border: none; border-bottom: 2px solid transparent;
+  margin-bottom: -1px; padding: 8px 14px; min-height: 34px; border-radius: 8px 8px 0 0;
+  font-weight: 700; font-size: 13.5px; color: var(--fg-dim);
+}
+.project-tabs button:hover { background: var(--bg-soft); border-color: transparent; color: var(--fg); }
+.project-tabs button.active { color: var(--accent); border-bottom-color: var(--accent); background: transparent; }
+.project-tab[hidden] { display: none !important; } /* [hidden] gagne toujours sur display (cf. règle globale) */
+.project-tab { min-width: 0; }
+#project-tab-convs > .btn-row { margin: 0 0 12px; }
+#project-tab-files .panel { display: flex; flex-direction: column; gap: 10px; }
+#project-file-upload { font-size: 13px; color: var(--fg-dim); max-width: 100%; }
+#project-file-upload::file-selector-button {
+  margin-right: 10px; padding: 6px 12px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--bg-panel); color: var(--fg); font-size: 12.5px;
+}
+#project-file-upload::file-selector-button:hover { border-color: var(--fg-faint); }
+#project-file-list, .file-list {
+  display: flex; flex-direction: column; max-height: 380px; overflow-y: auto;
+  border: 1px solid var(--border-soft); border-radius: var(--radius-lg); background: var(--bg-inset);
+}
+.file-list .empty { margin: 0; padding: 10px 14px; }
+.file-row { display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-bottom: 1px solid var(--border-soft); }
+.file-row:last-child { border-bottom: none; }
+.file-row .file-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12.5px; }
+.file-row .file-meta { flex: 0 0 auto; white-space: nowrap; }
+.file-row .btn-row { margin: 0; flex: 0 0 auto; }
+#project-file-preview, .file-preview {
+  margin: 0; padding: 12px 14px; max-height: 420px; overflow: auto;
+  background: var(--bg-inset); border: 1px solid var(--border-soft); border-radius: var(--radius-lg);
+  font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+}
 
 /* ---------- réglages : lien vers Agents, outils personnalisés vcw_* ---------- */
 .settings-shortcut { margin-bottom: 18px; }

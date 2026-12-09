@@ -336,3 +336,126 @@ Contexte : vibe 3.x ne charge PLUS les tools Python de `~/.vibe/tools/` (dépré
 - frontend-v5 : node --check ; grep croisés ids/classes (`byId`, `$$`) contre `index.html` ; serveur
   réel : statiques 200 (CSS/JS/polices) ; routes `#/chat #/bots(via sidebar) #/teams #/agents
   #/settings #/audit` navigables.
+
+## 15. Addendum v6 — « + » projet dans la sidebar, salles d'équipe vivantes (mentions), page projet (discussions / contexte / fichiers)
+
+Trois blocs en parallèle, **périmètres de fichiers disjoints** (voir §15.3). Lire ce §15 en entier
+avant de commencer. Règles communes §1/§5 inchangées (zéro dépendance, vanilla, un seul `innerHTML`
+dans `renderMarkdown`, `textContent` partout ailleurs, délégation `data-action`, audit des mutations,
+realpath + contrôle de préfixe, écritures atomiques 0600, jamais de secret loggué).
+
+### 15.1 Bloc A — sidebar « + » projet + modale « Nouveau projet » (point 1)
+
+Objectifs :
+- Ajouter un bouton **« + »** (`#project-add-btn`, classe `side-add`) dans le `.side-head` de la
+  section **Projets** de la sidebar (`public/index.html`, `<aside id="sidebar">`), à côté du
+  `<span class="side-title">Projets</span>`. Clic → ouvre une **modale « Nouveau projet »**
+  `#project-modal` (pattern identique à `#conv-modal` : backdrop cliquable, bouton close,
+  fermeture Échap, `role="dialog" aria-modal="true"`).
+- La modale `#project-modal` est placée dans `#app`, **après `#layout`** (frère des vues, donc
+  visible quel que soit le hash — le mode sidebar est indépendant du hash). Le `form#project-form`
+  (avec TOUS ses champs actuels : `#project-name`, `#project-description`, `#project-objective`,
+  `#project-deliverable`, `#project-members`, `#project-default-profile`, `#project-create`) est
+  **déplacé** de `#project-list-view` vers `#project-modal-card`. Les ids ne changent pas → le
+  listener existant `#project-form submit → onProjectSubmit` continue de fonctionner.
+- **En mode Bots, plus de création de projet** : le bouton `#project-add-btn` est masqué par CSS
+  (`#sidebar.mode-bots #project-add-btn { display:none }`), et `#/teams` (page principale du mode
+  Bots) n'affiche plus aucun formulaire de création de projet (il est dans la modale, ouverte
+  uniquement depuis le mode Chat). La liste des projets (`#project-cards`) reste visible en mode Bots.
+- Fonctions : `openProjectModal()` / `closeProjectModal()` (function declarations, section
+  sidebar d'app.js ~391–731). `closeProjectModal()` doit être appelable depuis le bloc C.
+- Le bloc C fera appel à `closeProjectModal()` dans `onProjectSubmit` après succès.
+
+### 15.2 Bloc B — salles d'équipe vivantes : membres hors du titre, indicateur de travail, mentions @agent (point 2)
+
+Backend (`src/features/teams.js`, périmètre exclusif du bloc B) :
+- **Nouveaux événements SSE** sur `GET /api/teams/:id/stream` :
+  - `team-member-start` → `{ runId, memberIndex, label }` émis juste avant d'appeler un membre ;
+  - `team-member-end` → `{ runId, memberIndex, label, ok }` émis juste après sa réponse.
+  - `team-entry` gagne un champ optionnel `mentions: string[]` (handles trouvés dans le texte).
+- **Mentions** : handle d'un membre = `kind==='vibe' ? member.agent : (member.name || member.agentId)`.
+  Regex `/@([A-Za-z0-9_-]{1,64})/g` sur chaque nouveau message (agent ou humain). Quand un message
+  mentionne `@handle` d'un membre, ce membre **parle ensuite en priorité** (file `mentionQueue`
+  de memberIndex, dédupliquée, ordre d'apparition). Sinon, round-robin classique. Chaque parole
+  d'un membre = 1 tour ; `maxRounds` = nb max de tours au total. `[TERMINÉ]` → done (inchangé).
+  `POST /api/teams/:id/messages` avec un `@handle` → la file est initialisée avec ces mentions au
+  prochain run (l'entrée « Vous » reste `memberIndex:-1`).
+- `buildPrompt` inclut la liste des handles : `Membres : @neo (neo), @trinity (trinity). Pour
+  adresser la parole à un membre, écris @handle dans ta réponse ; il répondra juste après.`
+- Audit inchangé (jamais le contenu des messages).
+
+Frontend (app.js section équipes ~1958–2323 + section markdown ~1134–1403 ; index.html `#team-view`
+uniquement) :
+- **Membres hors du titre** : `#team-members-view` reste une rangée dédiée SOUS le `.team-head`,
+  mais le header doit rester compact : corriger le débordement du titre (`.team-head-info h2` :
+  `overflow-wrap:anywhere`, ellipsis si besoin). Les badges membres portent `data-member-index="i"`.
+- **Indicateur de travail** : sur `team-member-start`, le badge du membre gagne la classe `working`
+  (⟳ animé) ; sur `team-member-end`, on la retire. Un indicateur « <label> écrit… » peut être ajouté
+  en tête du transcript (`#team-typing`).
+- **Mentions rendues** : dans `renderInlineHtml` (section markdown), ajouter EN DERNIER dans
+  `INLINE_RE` l'alternative `(?<![A-Za-z0-9_@])@([A-Za-z0-9_-]{1,64})` → `<span class="mention">@x</span>`
+  (ne pas casser les tests VCW-MD existants). Clic sur un badge membre → insère `@handle ` dans
+  `#team-composer-input` (optionnel mais souhaité).
+- Le composer équipe (`#team-composer`) existe déjà — l'utilisateur peut tagger `@agent` directement.
+
+### 15.3 Bloc C — page projet : discussions, instructions (contexte), fichiers (point 3)
+
+Backend (`src/features/projects.js`, périmètre exclusif du bloc C) — nouvelles routes :
+- `GET /api/projects/:id/files` → `200 { files:[{ name, size, mtime, reserved }] }` : liste
+  **récursive** (profondeur ≤ 6) des fichiers réguliers du dossier projet, `name` = chemin relatif
+  POSIX depuis la racine du projet, trié. `reserved:true` pour `AGENTS.md`, `TODO.md`, `DONE.md`,
+  `project.json`.
+- `POST /api/projects/:id/files` body `{ name, content }` → crée/écrase un fichier texte.
+  Validations : `name` chemin relatif, chaque segment `^[A-Za-z0-9_.-]{1,80}$`, pas de `..`,
+  profondeur ≤ 4, realpath (du parent) strictement sous le realpath du dossier projet,
+  `name !== 'project.json'`, `content` string ≤ 400 000 car. Écriture atomique 0600 (`writeAtomic`).
+  → `200 { file:{ name, size, mtime } }`. Audit `project.file.upload` (name + taille, jamais le contenu).
+- `GET /api/projects/:id/file?path=<rel>` → `200 { name, size, content }` (prévisualisation ;
+  si size > 1 000 000 → 400 `file_too_large`). realpath check identique.
+- `DELETE /api/projects/:id/file?path=<rel>` → `200 { ok:true }` ; interdit pour `project.json`
+  (400). Audit `project.file.delete`.
+- Toutes ces routes passent par le kit `wrap` (auth + CSRF + audit) comme les autres.
+
+Frontend (app.js section projets ~2323–2594 ; index.html `#project-view` + en-tête de
+`#project-list-view` SANS toucher au `form#project-form` géré par le bloc A) :
+- **Onglets dans `#project-view`** : `#project-tabs` avec 3 boutons `data-tab="convs|context|files"`
+  et 3 panneaux `#project-tab-convs` (contient `#project-conv-list` existant, enrichi), 
+  `#project-tab-context` (le panel d'édition existant : champs + `#project-ctx-agents/todo/done` =
+  instructions du projet = AGENTS.md du dossier), `#project-tab-files` (nouveau).
+- **3.1 Discussions** : le bouton « Ouvrir » d'une carte projet (`renderProjectCards`, data-action
+  `open`) appelle désormais `openProject(id)` (la page du projet, onglet convs) au lieu de
+  `enterProjectChat`. Un bouton « Entrer dans le chat du projet » (`#project-enter-chat`) appelle
+  `enterProjectChat(id)`. La sidebar (dossiers dépliables → `enterProjectChat`) reste inchangée.
+- **3.3 Fichiers** : panneau `#project-tab-files` avec input file `#project-file-upload` (multiple,
+  fichiers texte ≤ 400 Ko, lus via `FileReader.readAsText` puis `POST /api/projects/:id/files`
+  `{name: file.name, content}`), liste `#project-file-list` (`GET .../files`, boutons prévisualiser
+  → `GET .../file?path=` dans `#project-file-preview`, supprimer → `DELETE .../file?path=`).
+  Rafraîchir la liste après chaque opération. Les fichiers uploadés vivent dans le dossier du projet
+  = workdir des sessions du projet → accessibles à vibe (read_file…) dans chaque prompt.
+
+### 15.4 Périmètres de fichiers (disjoints — ne sortir sous aucun prétexte)
+
+| Bloc | Fichiers / zones exactes |
+|---|---|
+| A sidebar-projets | `public/index.html` : `<aside id="sidebar">` + retrait du `form#project-form` de `#project-list-view` + ajout de `#project-modal` après `#layout` dans `#app`. `public/app.js` : lignes ~391–731 (routeur/sidebar/modale conv) + `wireEvents()` (~3537–3673, RÉSERVÉ à A) uniquement. `public/style.css` : insérer avant `/* ---------- zone principale ---------- */` (`.side-add`, `#project-add-btn`, règle mode-bots) et avant `/* ---------- composer` (styles `#project-modal`). |
+| B teams-chat | `src/features/teams.js` (tout). `public/app.js` : section markdown ~1134–1403 + section équipes ~1958–2323 uniquement (listeners top-level dans cette section, JAMAIS dans `wireEvents`). `public/index.html` : `#team-view` uniquement. `public/style.css` : insérer avant `/* ---------- vue agents ---------- */`. |
+| C projets-page | `src/features/projects.js` (tout). `public/app.js` : section projets ~2323–2594 uniquement (listeners top-level dans cette section). `public/index.html` : en-tête de `#project-list-view` (`h2`, `p`, `#project-cards` — PAS le `form#project-form`) + `#project-view` tout entier. `public/style.css` : insérer avant `/* ---------- réglages : lien vers Agents`. |
+
+Règles de non-conflit : chaque bloc pose ses `addEventListener` en top-level de SA section d'app.js
+(le module est exécuté après le DOM, comme `wireEvents`) ; seul le bloc A édite `wireEvents()`.
+Ne jamais renommer un id/classe existant (grep croisé exigé). `state` (lignes ~92–133) est en
+lecture seule pour B et C : gardez votre état local dans une `const` de votre section.
+
+### 15.5 Vérification exigée de chaque bloc
+
+- `node --check` sur chaque JS modifié. Grep croisés `byId('…')` / `$$('…')` / `data-action` /
+  `dataset.` d'app.js contre les ids/classes de index.html et style.css.
+- Bloc B : démarrer le serveur (token de test) et vérifier via `curl` : création d'équipe,
+  `POST /:id/messages` avec `@handle`, `curl -N /api/teams/:id/stream` pendant un run → présence
+  de `team-member-start` / `team-member-end` / `team-entry` avec `mentions`.
+- Bloc C : `curl` `GET /api/projects`, `POST /api/projects`, `GET /:id/files`, `POST /:id/files`
+  (upload), `GET /:id/file?path=…`, `DELETE /:id/file?path=…` (vérifier 400 sur `..` et sur
+  `project.json`), `PUT /:id` inchangé.
+- Bloc A : statiques 200, grep des ids de la modale, règle CSS mode-bots présente.
+- Aucun secret loggué ; audit présent sur chaque mutation ; `X-Requested-With` toujours requis
+  (déjà géré par `wrap`/`api`).

@@ -755,6 +755,30 @@ function closeConvModal() {
   if (modal) modal.hidden = true;
 }
 
+/* ---------- modale « Nouveau projet » (bouton « + » de la section Projets de la sidebar) ----------
+ * #project-modal est placée dans #app APRÈS #layout (sœur des vues) : visible quel que soit
+ * le hash. Le form#project-form y a été déplacé (ids inchangés) ; son submit reste câblé sur
+ * onProjectSubmit dans wireEvents(). closeProjectModal() est aussi appelable depuis le bloc C
+ * (onProjectSubmit, après succès). */
+function openProjectModal() {
+  const modal = byId('project-modal');
+  if (!modal) return;
+  const form = byId('project-form');
+  if (form) form.reset();
+  if (typeof fillProjectMembers === 'function') fillProjectMembers('project-members', []);
+  if (typeof fillProfileSelects === 'function') {
+    fillProfileSelects(['project-default-profile'], (state.settings && state.settings.defaultProfile) || '');
+  }
+  modal.hidden = false;
+  const name = byId('project-name');
+  if (name) name.focus();
+}
+
+function closeProjectModal() {
+  const modal = byId('project-modal');
+  if (modal) modal.hidden = true;
+}
+
 function onConvTypeChange() {
   const checked = document.querySelector('input[name="conv-type"]:checked');
   const isAgent = !!checked && checked.value === 'agent';
@@ -1187,9 +1211,12 @@ function highlightCode(escapedCode) {
 
 /* Rendu inline sur texte DÉJÀ échappé. Ordre des alternatives = priorité §13.1 :
  * code spans d'abord, puis images, liens (la RegExp exige ^https?://), **gras**, __gras__,
- * *italique*, _italique_ (hors mot), ~~barré~~. Les contenus gras/italique/barré sont
- * rendus en inline RÉCURSIVEMENT (jamais rééchappés) : `**gras + `code`**` fonctionne. */
-const INLINE_RE = /(`[^`\n]+`)|(!\[[^\]\n]*\]\((https?:\/\/[^\s)]+)\))|(\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\))|(\*\*([^\n]+?)\*\*)|(__([^\n]+?)__)|(\*([^*\n]+?)\*)|((?<![A-Za-z0-9_])_([^_\n]+?)_(?![A-Za-z0-9_]))|(~~([^\n]+?)~~)/g;
+ * *italique*, _italique_ (hors mot), ~~barré~~, et EN DERNIER les mentions @handle (§15.2 :
+ * lookbehind pour ne pas matcher l'@ d'un email a@b — les alternatives précédentes, situées
+ * plus à gauche, consomment déjà les code spans/liens qui pourraient contenir un @).
+ * Les contenus gras/italique/barré sont rendus en inline RÉCURSIVEMENT (jamais rééchappés) :
+ * `**gras + `code`**` fonctionne. */
+const INLINE_RE = /(`[^`\n]+`)|(!\[[^\]\n]*\]\((https?:\/\/[^\s)]+)\))|(\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\))|(\*\*([^\n]+?)\*\*)|(__([^\n]+?)__)|(\*([^*\n]+?)\*)|((?<![A-Za-z0-9_])_([^_\n]+?)_(?![A-Za-z0-9_]))|(~~([^\n]+?)~~)|(?<![A-Za-z0-9_@])@([A-Za-z0-9_-]{1,64})/g;
 
 function renderInlineHtml(s) {
   let out = '';
@@ -1215,6 +1242,10 @@ function renderInlineHtml(s) {
       out += '<em>' + renderInlineHtml(m[14]) + '</em>';
     } else if (m[15] !== undefined) {
       out += '<del>' + renderInlineHtml(m[16]) + '</del>';
+    } else if (m[17] !== undefined) {
+      // mention @handle (§15.2) — EN DERNIER dans INLINE_RE ; m[17] ne contient que
+      // [A-Za-z0-9_-] (texte déjà échappé) donc injection impossible ici.
+      out += '<span class="mention">@' + m[17] + '</span>';
     }
     last = m.index + m[0].length;
     if (m[0].length === 0) re.lastIndex++;
@@ -1973,6 +2004,11 @@ function memberLabel(m, idx) {
   return m.label || m.name || m.agent || m.agentId || ('Membre ' + (idx + 1));
 }
 
+// handle @ d'un membre (miroir du backend §15.2) : kind 'vibe' → agent ; 'mistral' → name || agentId
+function teamMemberHandle(m) {
+  return m.kind === 'vibe' ? m.agent : (m.name || m.agentId);
+}
+
 // Sidebar « PROJETS » : les projets sont des DOSSIERS dépliables ; chaque dossier contient
 // les conversations du projet (tag « chat ») et ses équipes (tag « équipe »), triées par
 // updatedAt desc. Par défaut tous les dossiers sont repliés, sauf celui du projectMode courant.
@@ -2151,8 +2187,14 @@ async function openTeam(id) {
   const mv = byId('team-members-view');
   mv.replaceChildren();
   (t.members || []).forEach((m, i) => {
-    mv.appendChild(el('span', 'badge member-' + (i % 8), memberLabel(m, i)));
+    // badge membre cliquable (§15.2) : data-member-index + data-handle="@…" (clic → @handle dans le composer)
+    const b = el('span', 'badge member-' + (i % 8), memberLabel(m, i));
+    b.dataset.memberIndex = String(i);
+    b.dataset.handle = '@' + teamMemberHandle(m);
+    b.title = 'Cliquer pour mentionner @' + teamMemberHandle(m);
+    mv.appendChild(b);
   });
+  clearTeamWorking(); // reset de l'indicateur « écrit… » et des badges working à l'ouverture
   const tr = byId('team-transcript');
   tr.replaceChildren();
   state.teamKeys = new Set();
@@ -2203,6 +2245,48 @@ function renderTeamEntry(te) {
   tr.scrollTop = tr.scrollHeight;
 }
 
+/* ---------- indicateur de travail membre + « écrit… » (addendum v6 §15.2) ----------
+ * team-member-start → badge du membre en .working (texte ⟳) + #team-typing « <label> écrit… » ;
+ * team-member-end → on retire tout. État tenu en local (dataset.label) : state reste read-only. */
+function setTeamMemberWorking(memberIndex, on, label) {
+  const mv = byId('team-members-view');
+  if (mv && typeof memberIndex === 'number' && memberIndex >= 0) {
+    const b = mv.querySelector('.badge[data-member-index="' + memberIndex + '"]');
+    if (b) {
+      if (on) {
+        if (b.dataset.label === undefined) b.dataset.label = b.textContent;
+        b.classList.add('working');
+        b.textContent = '⟳';
+      } else {
+        b.classList.remove('working');
+        if (b.dataset.label !== undefined) { b.textContent = b.dataset.label; delete b.dataset.label; }
+      }
+    }
+  }
+  const tt = byId('team-typing');
+  if (tt) {
+    if (on) {
+      tt.textContent = (label || 'Un membre') + ' écrit…';
+      tt.hidden = false;
+    } else {
+      tt.hidden = true;
+      tt.textContent = '';
+    }
+  }
+}
+
+function clearTeamWorking() {
+  const mv = byId('team-members-view');
+  if (mv) {
+    for (const b of mv.querySelectorAll('.badge.working')) {
+      b.classList.remove('working');
+      if (b.dataset.label !== undefined) { b.textContent = b.dataset.label; delete b.dataset.label; }
+    }
+  }
+  const tt = byId('team-typing');
+  if (tt) { tt.hidden = true; tt.textContent = ''; }
+}
+
 function closeTeamStream() {
   if (state.teamEs) {
     try { state.teamEs.close(); } catch { /* ignore */ }
@@ -2218,7 +2302,17 @@ function openTeamStream(id) {
   es.addEventListener('team-entry', (ev) => {
     let te = null;
     try { te = JSON.parse(ev.data); } catch { return; }
-    renderTeamEntry(te);
+    renderTeamEntry(te); // les @handle du texte sont rendus .mention par renderMarkdown (§15.2)
+  });
+  es.addEventListener('team-member-start', (ev) => {
+    let d = null;
+    try { d = JSON.parse(ev.data); } catch { return; }
+    setTeamMemberWorking(d && d.memberIndex, true, d && d.label);
+  });
+  es.addEventListener('team-member-end', (ev) => {
+    let d = null;
+    try { d = JSON.parse(ev.data); } catch { return; }
+    setTeamMemberWorking(d && d.memberIndex, false);
   });
   es.addEventListener('status', (ev) => {
     let st = null;
@@ -2227,6 +2321,7 @@ function openTeamStream(id) {
     setTeamStatusBadge(st.state);
     updateTeamRunButtons(st.state);
     if (st.state !== 'running') {
+      clearTeamWorking(); // plus aucun membre ne travaille
       refreshTeamQuiet();
       loadTeams().then(() => { renderProjectSidebar(); }).catch(() => {});
       if (st.state === 'error') banner('Exécution du projet terminée en erreur.', true);
@@ -2292,6 +2387,18 @@ function onTeamComposerKeydown(ev) {
   }
 }
 
+/* Clic sur un badge membre de #team-members-view (§15.2, délégation top-level de cette section) :
+ * insère « @handle » dans #team-composer-input et rend le focus au composer. */
+byId('team-members-view').addEventListener('click', (ev) => {
+  const b = ev.target.closest('.badge[data-handle]');
+  if (!b) return;
+  const input = byId('team-composer-input');
+  if (!input || !b.dataset.handle) return;
+  const v = input.value;
+  input.value = (v && !/\s$/.test(v) ? v + ' ' : v) + b.dataset.handle + ' ';
+  input.focus();
+});
+
 async function loadTeamsView() {
   try {
     await loadTeams();
@@ -2337,7 +2444,7 @@ function renderProjectCards() {
   if (!box) return;
   box.replaceChildren();
   if (!state.projects.length) {
-    box.appendChild(el('p', 'empty', 'Aucun projet pour l’instant — créez-en un ci-dessous.'));
+    box.appendChild(el('p', 'empty', 'Aucun projet pour l’instant — créez-en un via le « + » de la sidebar (mode Chat).'));
     return;
   }
   for (const p of [...state.projects].sort((a, b) =>
@@ -2352,12 +2459,12 @@ function renderProjectCards() {
     open.type = 'button';
     open.dataset.action = 'open';
     open.dataset.id = p.id;
-    open.title = 'Entrer dans le projet (espace de chat)';
+    open.title = 'Ouvrir la page du projet (discussions, contexte, fichiers)';
     const settings = el('button', null, 'Réglages');
     settings.type = 'button';
     settings.dataset.action = 'settings';
     settings.dataset.id = p.id;
-    settings.title = 'Réglages du projet (contexte, membres, conversations…)';
+    settings.title = 'Ouvrir la page du projet directement sur l’onglet contexte (AGENTS.md, membres…)';
     const del = el('button', 'danger', 'Supprimer');
     del.type = 'button';
     del.dataset.action = 'delete';
@@ -2377,8 +2484,8 @@ function renderProjectCards() {
 function onProjectListClick(ev) {
   const b = ev.target.closest('button[data-action]');
   if (!b) return;
-  if (b.dataset.action === 'open') enterProjectChat(b.dataset.id);      // entrer dans le projet (chat)
-  else if (b.dataset.action === 'settings') openProject(b.dataset.id);  // page de réglages du projet
+  if (b.dataset.action === 'open') openProject(b.dataset.id);                 // page du projet (onglet discussions)
+  else if (b.dataset.action === 'settings') openProject(b.dataset.id, 'context'); // page du projet, onglet contexte
   else if (b.dataset.action === 'delete') deleteProject(b.dataset.id);
 }
 
@@ -2438,6 +2545,7 @@ async function onProjectSubmit(ev) {
   try {
     const data = await api('/api/projects', { method: 'POST', body });
     ev.target.reset();
+    if (typeof closeProjectModal === 'function') closeProjectModal(); // modale « Nouveau projet » (bloc A)
     fillProjectMembers('project-members', []);
     await loadProjects();
     renderProjectCards();
@@ -2450,7 +2558,7 @@ async function onProjectSubmit(ev) {
   }
 }
 
-async function openProject(id) {
+async function openProject(id, tab = 'convs') {
   let data;
   try {
     data = await api('/api/projects/' + encodeURIComponent(id));
@@ -2480,6 +2588,8 @@ async function openProject(id) {
     renderProjectSidebar();
   } catch { /* 401 géré par api() */ }
   renderProjectConvList();
+  switchProjectTab(tab); // onglet demandé ('convs' par défaut)
+  try { await loadProjectFiles(); } catch { /* 401 géré par api() */ }
   showProjectDetailView();
 }
 
@@ -2559,6 +2669,9 @@ function renderProjectConvList() {
     else if (s.mode === 'team') { badgeCls = 'badge pt-team'; badgeTxt = 'équipe'; }
     head.appendChild(el('span', badgeCls, badgeTxt));
     head.appendChild(el('span', 'dim small', fmtRel(s.updatedAt || s.createdAt)));
+    if (Array.isArray(s.entries) && s.entries.length) {
+      head.appendChild(el('span', 'dim small', s.entries.length + ' msg'));
+    }
     const btns = el('div', 'btn-row');
     const open = el('button', 'primary', 'Ouvrir');
     open.type = 'button';
@@ -2579,6 +2692,8 @@ function renderProjectConvList() {
     head.appendChild(el('span', 'badge pt-team', 'équipe'));
     head.appendChild(el('span', 'badge st-' + (t.status || 'idle'), TEAM_STATUS_LABEL[t.status] || t.status || 'idle'));
     head.appendChild(el('span', 'dim small', fmtRel(t.updatedAt || t.createdAt)));
+    const tr = Array.isArray(t.transcript) ? t.transcript : [];
+    if (tr.length) head.appendChild(el('span', 'dim small', tr.length + ' msg'));
     const btns = el('div', 'btn-row');
     const open = el('button', 'primary', 'Ouvrir');
     open.type = 'button';
@@ -2586,10 +2701,178 @@ function renderProjectConvList() {
     btns.appendChild(open);
     head.appendChild(btns);
     card.appendChild(head);
-    card.appendChild(el('p', 'dim', truncate(t.task || '', 160)));
+    // dernier message du transcript si dispo, sinon la tâche de l'équipe
+    const last = tr.length ? tr[tr.length - 1] : null;
+    const line = last && typeof last.text === 'string'
+      ? ((last.label ? last.label + ' : ' : '') + last.text)
+      : (t.task || '');
+    card.appendChild(el('p', 'dim', truncate(line, 160)));
     box.appendChild(card);
   }
 }
+
+/* ---------- page projet : onglets (discussions / contexte / fichiers) + fichiers du dossier ---------- */
+
+const PROJECT_TABS = { convs: 'project-tab-convs', context: 'project-tab-context', files: 'project-tab-files' };
+const MAX_PROJECT_UPLOAD_BYTES = 400 * 1024; // 400 Ko, comme le backend (POST /files)
+
+// Bascule d'onglet de la page projet ('convs' par défaut).
+function switchProjectTab(tab) {
+  const wanted = Object.prototype.hasOwnProperty.call(PROJECT_TABS, tab) ? tab : 'convs';
+  const bar = byId('project-tabs');
+  if (bar) {
+    for (const b of bar.querySelectorAll('button[data-tab]')) {
+      const on = b.dataset.tab === wanted;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+  }
+  for (const [key, panelId] of Object.entries(PROJECT_TABS)) {
+    const panel = byId(panelId);
+    if (panel) panel.hidden = key !== wanted;
+  }
+  if (wanted === 'files') loadProjectFiles();
+}
+
+function onProjectTabsClick(ev) {
+  const b = ev.target.closest('button[data-tab]');
+  if (b && b.dataset.tab) switchProjectTab(b.dataset.tab);
+}
+
+function fmtSize(n) {
+  if (typeof n !== 'number' || !isFinite(n) || n < 0) return '';
+  if (n < 1024) return n + ' o';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' Ko';
+  return (n / (1024 * 1024)).toFixed(2) + ' Mo';
+}
+
+function readFileAsText(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(r.error || new Error('lecture du fichier impossible'));
+    r.readAsText(file);
+  });
+}
+
+// GET /api/projects/:id/files → rend la liste dans #project-file-list.
+async function loadProjectFiles() {
+  const box = byId('project-file-list');
+  if (!box) return;
+  const id = state.currentProjectId;
+  if (!id) { box.replaceChildren(); return; }
+  try {
+    const data = await api('/api/projects/' + encodeURIComponent(id) + '/files');
+    renderProjectFileList((data && data.files) || []);
+  } catch (e) {
+    if (e.status === 401) throw e;
+    box.replaceChildren();
+    box.appendChild(el('p', 'empty', 'Fichiers indisponibles : ' + e.message));
+  }
+}
+
+function renderProjectFileList(files) {
+  const box = byId('project-file-list');
+  if (!box) return;
+  box.replaceChildren();
+  if (!files.length) {
+    box.appendChild(el('p', 'empty', 'Aucun fichier dans ce projet pour l’instant.'));
+    return;
+  }
+  for (const f of files) {
+    const row = el('div', 'file-row');
+    row.appendChild(el('span', 'file-name', f.name));
+    row.appendChild(el('span', 'dim small file-meta',
+      fmtSize(f.size) + (f.reserved ? ' · réservé' : '') + (f.mtime ? ' · ' + fmtRel(f.mtime) : '')));
+    const btns = el('span', 'btn-row tight');
+    const prev = el('button', 'btn-mini', 'Prévisualiser');
+    prev.type = 'button';
+    prev.dataset.action = 'preview';
+    prev.dataset.name = f.name;
+    const del = el('button', 'btn-mini danger', 'Supprimer');
+    del.type = 'button';
+    del.dataset.action = 'delete';
+    del.dataset.name = f.name;
+    if (f.name === 'project.json') { del.disabled = true; del.title = 'project.json est réservé (interdit à la suppression)'; }
+    btns.appendChild(prev);
+    btns.appendChild(del);
+    row.appendChild(btns);
+    box.appendChild(row);
+  }
+}
+
+// Upload : chaque fichier sélectionné (≤ 400 Ko, texte) → POST /api/projects/:id/files.
+async function onProjectFileUpload(ev) {
+  const input = ev.target;
+  const id = state.currentProjectId;
+  const files = Array.from(input.files || []);
+  input.value = ''; // permet de re-sélectionner le même fichier
+  if (!id || !files.length) return;
+  for (const f of files) {
+    if (f.size > MAX_PROJECT_UPLOAD_BYTES) {
+      banner('« ' + f.name + ' » trop volumineux (max 400 Ko).', true);
+      continue;
+    }
+    try {
+      const content = await readFileAsText(f);
+      await api('/api/projects/' + encodeURIComponent(id) + '/files', {
+        method: 'POST',
+        body: { name: f.name, content },
+      });
+      banner('Fichier « ' + f.name + ' » uploadé.', false);
+    } catch (e) {
+      if (e.status === 401) throw e;
+      banner('Échec de l’upload de « ' + f.name + ' » : ' + e.message, true);
+    }
+  }
+  await loadProjectFiles();
+}
+
+// Délégation : prévisualiser (GET file?path=) / supprimer (DELETE file?path=).
+async function onProjectFileListClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  const id = state.currentProjectId;
+  const name = b.dataset.name;
+  if (!id || !name) return;
+  const url = '/api/projects/' + encodeURIComponent(id) + '/file?path=' + encodeURIComponent(name);
+  if (b.dataset.action === 'preview') {
+    try {
+      const data = await api(url);
+      const pre = byId('project-file-preview');
+      if (pre) {
+        pre.textContent = (data && data.content) || '';
+        pre.dataset.for = name;
+        pre.hidden = false;
+      }
+    } catch (e) {
+      if (e.status !== 401) banner(e.message, true);
+    }
+  } else if (b.dataset.action === 'delete') {
+    if (!confirm('Supprimer « ' + name + ' » du projet ?')) return;
+    try {
+      await api(url, { method: 'DELETE' });
+      banner('Fichier « ' + name + ' » supprimé.', false);
+      const pre = byId('project-file-preview');
+      if (pre && pre.dataset.for === name) { pre.textContent = ''; pre.hidden = true; delete pre.dataset.for; }
+      await loadProjectFiles();
+    } catch (e) {
+      if (e.status !== 401) banner(e.message, true);
+    }
+  }
+}
+
+// Listeners top-level de CETTE section (jamais dans wireEvents — contrat §15.4)
+const projectTabsBar = byId('project-tabs');
+if (projectTabsBar) projectTabsBar.addEventListener('click', onProjectTabsClick);
+const projectEnterChatBtn = byId('project-enter-chat');
+if (projectEnterChatBtn) projectEnterChatBtn.addEventListener('click', () => {
+  if (state.currentProjectId) enterProjectChat(state.currentProjectId);
+});
+const projectFileUploadInput = byId('project-file-upload');
+if (projectFileUploadInput) projectFileUploadInput.addEventListener('change', onProjectFileUpload);
+const projectFileListBox = byId('project-file-list');
+if (projectFileListBox) projectFileListBox.addEventListener('click', onProjectFileListClick);
 
 /* ---------- vue agents : formulaire structuré (les agents locaux = des profils) ---------- */
 const AGENT_TOOL_CHOICES = [
@@ -3587,6 +3870,8 @@ function wireEvents() {
     if (state.subModalId) closeSubagentModal();
     const convModal = byId('conv-modal');
     if (convModal && !convModal.hidden) closeConvModal();
+    const projectModal = byId('project-modal');
+    if (projectModal && !projectModal.hidden) closeProjectModal();
   });
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
@@ -3631,6 +3916,14 @@ function wireEvents() {
   if (convBackdrop) convBackdrop.addEventListener('click', closeConvModal);
   const convCancel = byId('conv-cancel');
   if (convCancel) convCancel.addEventListener('click', closeConvModal);
+  // modale « Nouveau projet » (bouton « + » de la section Projets de la sidebar) — le submit
+  // de #project-form reste câblé plus haut sur onProjectSubmit (géré par le bloc C)
+  const projectAddBtn = byId('project-add-btn');
+  if (projectAddBtn) projectAddBtn.addEventListener('click', openProjectModal);
+  const projectModalClose = byId('project-modal-close');
+  if (projectModalClose) projectModalClose.addEventListener('click', closeProjectModal);
+  const projectModalBackdrop = byId('project-modal-backdrop');
+  if (projectModalBackdrop) projectModalBackdrop.addEventListener('click', closeProjectModal);
   byId('agent-list').addEventListener('click', onAgentListClick);
   byId('agent-new').addEventListener('click', onAgentNew);
   byId('agent-save').addEventListener('click', onAgentSave);
