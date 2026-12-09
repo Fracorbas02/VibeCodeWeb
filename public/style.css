@@ -36,7 +36,11 @@
   --warn: #ffd479;
   --radius: 14px;
   --chat-w: 800px;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", monospace;
+  /* texte : système d'abord, emoji/symboles en fallback pour les glyphes (📁 🔧 ▸ ⚙…) */
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
+  /* glyphes purs (▸ ▾ + ⚙ ✎ …) : polices de symboles en priorité */
+  --font-sym: "Noto Sans Symbols 2", "Segoe UI Symbol", "Apple Symbols", "DejaVu Sans", sans-serif;
   --member-hues: 265;
 }
 
@@ -50,7 +54,11 @@ html, body {
   height: 100%;
   background: var(--bg);
   color: var(--fg);
-  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font: 14px/1.5 var(--font);
+}
+/* icônes/glyphes : pile symboles dédiée */
+.thought-icon, .fold-chev, .sa-chev, .folder-new, .send-btn, .stop-btn, #subagent-toggle, .del {
+  font-family: var(--font-sym);
 }
 body { overflow: hidden; }
 
@@ -304,7 +312,23 @@ button.danger:hover { background: rgba(255, 90, 90, 0.16); }
 .side-list .session-item.folder-head { flex-direction: row; align-items: center; gap: 6px; }
 .side-list .folder-head .s-title { flex: 1; min-width: 0; }
 .folder-head .fold-chev { color: var(--fg-dim); font-size: 10px; width: 12px; }
-.folder-head .folder-new { margin-left: auto; border: 1px solid var(--border); background: none; color: var(--fg-dim); border-radius: 6px; width: 20px; height: 20px; cursor: pointer; font-size: 12px; line-height: 1; }
+.folder-head .folder-new {
+  margin-left: auto;
+  border: 1px solid var(--border);
+  background: none;
+  color: var(--fg-dim);
+  border-radius: 6px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  cursor: pointer;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  flex: 0 0 auto;
+}
 .folder-head .folder-new:hover { color: var(--fg); border-color: var(--fg-dim); }
 .folder-children { list-style: none; margin: 0 0 4px 14px; padding: 0; border-left: 1px solid var(--border); }
 .folder-children .session-item { flex-direction: row; align-items: center; gap: 6px; padding-left: 10px; }
