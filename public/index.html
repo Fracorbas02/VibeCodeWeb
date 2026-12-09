@@ -160,8 +160,14 @@
             <select id="profile-approval"></select>
             <label for="profile-mistral-id">Agent managé (id)</label>
             <input type="text" id="profile-mistral-id" maxlength="80" placeholder="ag_… (si kind mistral/dual)">
-            <label for="profile-skills">Skills (depuis ~/.vibe/skills)</label>
-            <select id="profile-skills" multiple size="5"></select>
+            <label>Skills (depuis ~/.vibe/skills)</label>
+            <div>
+              <div class="btn-row tight">
+                <button type="button" id="profile-skills-all" class="btn-mini">Tout cocher</button>
+                <button type="button" id="profile-skills-none" class="btn-mini">Tout décocher</button>
+              </div>
+              <div id="profile-skills" class="check-row tools-grid skills-grid"></div>
+            </div>
             <label for="profile-tools">Outils activés (séparés par des espaces)</label>
             <input type="text" id="profile-tools" maxlength="1000" placeholder="bash read_file web_search">
             <label for="profile-soul">SOUL.md (personnalité → system prompt)</label>
@@ -202,10 +208,22 @@
                 <select id="agent-model"></select>
                 <label for="agent-approval">Approbation</label>
                 <select id="agent-approval"></select>
-                <label for="agent-skills">Skills (~/.vibe/skills)</label>
-                <select id="agent-skills" multiple size="5"></select>
+                <label>Skills (~/.vibe/skills)</label>
+                <div>
+                  <div class="btn-row tight">
+                    <button type="button" id="agent-skills-all" class="btn-mini">Tout cocher</button>
+                    <button type="button" id="agent-skills-none" class="btn-mini">Tout décocher</button>
+                  </div>
+                  <div id="agent-skills" class="check-row tools-grid skills-grid"></div>
+                </div>
                 <label>Outils activés</label>
-                <div id="agent-tools" class="check-row tools-grid"></div>
+                <div>
+                  <div class="btn-row tight">
+                    <button type="button" id="agent-tools-all" class="btn-mini">Tout autoriser</button>
+                    <button type="button" id="agent-tools-none" class="btn-mini">Tout refuser</button>
+                  </div>
+                  <div id="agent-tools" class="check-row tools-grid"></div>
+                </div>
                 <label for="agent-tools-extra">Autres outils (séparés par des espaces)</label>
                 <input type="text" id="agent-tools-extra" maxlength="1000" placeholder="run_typescript, …">
               </div>

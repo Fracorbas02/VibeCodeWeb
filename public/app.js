@@ -1809,17 +1809,30 @@ function buildAgentToml(f) {
   return lines.join('\n') + '\n';
 }
 
+function renderAgentSkills() {
+  const box = byId('agent-skills');
+  if (!box) return;
+  box.replaceChildren();
+  for (const s of state.skills || []) {
+    const lab = el('label', 'check');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.value = s.name;
+    lab.appendChild(cb);
+    lab.appendChild(document.createTextNode(s.name));
+    lab.title = s.description || s.path || '';
+    box.appendChild(lab);
+  }
+}
+
 function fillAgentFormSelects() {
   fillModelSelect(byId('agent-model'), false);
   fillApprovalSelect(byId('agent-approval'));
-  const sel = byId('agent-skills');
-  sel.replaceChildren();
-  for (const s of state.skills || []) {
-    const opt = document.createElement('option');
-    opt.value = s.name;
-    opt.textContent = s.name + (s.description ? ' — ' + truncate(s.description, 70) : '');
-    sel.appendChild(opt);
-  }
+  renderAgentSkills();
+}
+
+function setChecks(boxId, val) {
+  for (const cb of Array.from(byId(boxId).querySelectorAll('input[type="checkbox"]'))) cb.checked = val;
 }
 
 function renderAgentTools(checked) {
@@ -1852,7 +1865,7 @@ function collectAgentForm() {
     description: byId('agent-description').value.trim(),
     model: byId('agent-model').value,
     approvalPolicy: byId('agent-approval').value,
-    skills: Array.from(byId('agent-skills').selectedOptions).map((o) => o.value),
+    skills: Array.from(byId('agent-skills').querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value),
     tools: [...new Set([...checked, ...extra])],
   };
 }
@@ -1864,7 +1877,9 @@ function fillAgentForm(f) {
   byId('agent-description').value = f.description || '';
   byId('agent-model').value = f.model || (modelList()[0] || '');
   byId('agent-approval').value = f.approvalPolicy || ((state.meta && state.meta.defaultApprovalPolicy) || 'smart-approve');
-  for (const opt of Array.from(byId('agent-skills').options)) opt.selected = (f.skills || []).includes(opt.value);
+  for (const cb of Array.from(byId('agent-skills').querySelectorAll('input[type="checkbox"]'))) {
+    cb.checked = (f.skills || []).includes(cb.value);
+  }
   renderAgentTools(f.tools || []);
   const known = new Set(AGENT_TOOL_CHOICES);
   byId('agent-tools-extra').value = (f.tools || []).filter((t) => !known.has(t)).join(' ');
@@ -1986,19 +2001,26 @@ async function loadSkills() {
   state.skills = (data && data.skills) || [];
 }
 
+function renderProfileSkills() {
+  const box = byId('profile-skills');
+  if (!box) return;
+  box.replaceChildren();
+  for (const s of state.skills || []) {
+    const lab = el('label', 'check');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.value = s.name;
+    lab.appendChild(cb);
+    lab.appendChild(document.createTextNode(s.name));
+    lab.title = (s.description || '') + ' — ' + s.path;
+    box.appendChild(lab);
+  }
+}
+
 function fillProfileSelects() {
   fillModelSelect(byId('profile-model'), false);
   fillApprovalSelect(byId('profile-approval'));
-  const sel = byId('profile-skills');
-  if (!sel) return;
-  sel.replaceChildren();
-  for (const s of state.skills || []) {
-    const opt = document.createElement('option');
-    opt.value = s.name;
-    opt.textContent = s.name + (s.description ? ' — ' + truncate(s.description, 80) : '');
-    opt.title = s.path + ' (' + s.scope + ')';
-    sel.appendChild(opt);
-  }
+  renderProfileSkills();
 }
 
 function renderProfileCards() {
@@ -2083,8 +2105,8 @@ function editProfile(name) {
   byId('profile-soul').value = p.soul || '';
   byId('profile-memory').value = p.memory || '';
   byId('profile-user').value = p.user || '';
-  for (const opt of Array.from(byId('profile-skills').options)) {
-    opt.selected = (p.skills || []).includes(opt.value);
+  for (const cb of Array.from(byId('profile-skills').querySelectorAll('input[type="checkbox"]'))) {
+    cb.checked = (p.skills || []).includes(cb.value);
   }
   byId('profile-form').hidden = false;
 }
@@ -2105,7 +2127,7 @@ async function onProfileSubmit(ev) {
     model: byId('profile-model').value,
     approvalPolicy: byId('profile-approval').value,
     mistralAgentId: byId('profile-mistral-id').value.trim(),
-    skills: Array.from(byId('profile-skills').selectedOptions).map((o) => o.value),
+    skills: Array.from(byId('profile-skills').querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value),
     tools: byId('profile-tools').value.trim().split(/\s+/).filter(Boolean),
     soul: byId('profile-soul').value,
     memory: byId('profile-memory').value,
@@ -2851,10 +2873,17 @@ function wireEvents() {
   byId('profile-form').addEventListener('submit', onProfileSubmit);
   byId('profile-cards').addEventListener('click', onProfileCardsClick);
   byId('profile-import-file').addEventListener('change', onProfileImportFile);
+  byId('profile-skills-all').addEventListener('click', () => setChecks('profile-skills', true));
+  byId('profile-skills-none').addEventListener('click', () => setChecks('profile-skills', false));
   byId('agent-list').addEventListener('click', onAgentListClick);
   byId('agent-new').addEventListener('click', onAgentNew);
   byId('agent-save').addEventListener('click', onAgentSave);
   byId('agent-delete').addEventListener('click', onAgentDelete);
+  // boutons tout cocher / tout décocher (skills + outils)
+  byId('agent-skills-all').addEventListener('click', () => setChecks('agent-skills', true));
+  byId('agent-skills-none').addEventListener('click', () => setChecks('agent-skills', false));
+  byId('agent-tools-all').addEventListener('click', () => setChecks('agent-tools', true));
+  byId('agent-tools-none').addEventListener('click', () => setChecks('agent-tools', false));
   byId('mistral-form').addEventListener('submit', onMistralSubmit);
   byId('settings-form').addEventListener('submit', onSettingsSubmit);
   byId('mcp-form').addEventListener('submit', onMcpSubmit);
