@@ -56,6 +56,7 @@ import { sanitizedChildEnv } from '../core/config.js';
 
 const RE_TEAM_NAME = /^[\p{L}\p{N}_ .-]{1,80}$/u; // lettres accentuées acceptées (noms en français)
 const MAX_TASK_LEN = 4000;
+const MAX_DELIVERABLE_LEN = 2000;
 const MAX_MEMBERS = 8;
 const MIN_ROUNDS = 1;
 const MAX_ROUNDS = 20;
@@ -146,7 +147,15 @@ export function validateTeamPayload(ctx, body) {
     }
     maxRounds = body.maxRounds;
   }
-  return { name: body.name, task: body.task, members, maxRounds };
+  // deliverable optionnel (UI « Projets » : le résultat attendu du projet)
+  let deliverable;
+  if (body.deliverable !== undefined && body.deliverable !== null) {
+    if (typeof body.deliverable !== 'string' || body.deliverable.length > MAX_DELIVERABLE_LEN) {
+      throw new HttpError(400, 'bad_request', `deliverable invalide (chaîne <= ${MAX_DELIVERABLE_LEN} car.)`);
+    }
+    if (body.deliverable.trim()) deliverable = body.deliverable.trim();
+  }
+  return { name: body.name, task: body.task, members, maxRounds, ...(deliverable ? { deliverable } : {}) };
 }
 
 function memberLabel(member) {
@@ -232,10 +241,11 @@ function formatTranscript(team) {
 
 export function buildPrompt(team, label) {
   return (
-    `Tâche commune : ${team.task}\n\n` +
-    `Transcript :\n${formatTranscript(team)}\n\n` +
-    `Tu es ${label}, membre de l'équipe. Contribue à la tâche. ` +
-    `Si la tâche est terminée, termine ta réponse par [TERMINÉ].`
+    `Objectif du projet : ${team.task}\n` +
+    (team.deliverable ? `Livrable attendu : ${team.deliverable}\n` : '') +
+    `\nTranscript :\n${formatTranscript(team)}\n\n` +
+    `Tu es ${label}, membre du projet. Contribue à l'objectif. ` +
+    `Si le projet est terminé, termine ta réponse par [TERMINÉ].`
   );
 }
 
@@ -459,6 +469,7 @@ export function register(ctx) {
       id: randomUUID(),
       name: v.name,
       task: v.task,
+      ...(v.deliverable ? { deliverable: v.deliverable } : {}),
       members: v.members,
       maxRounds: v.maxRounds,
       status: 'idle',

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
-<title>VibeCodeWeb — console Vibe</title>
+<title>VibeCodeWeb — chat Vibe</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -13,8 +13,8 @@
 <!-- Écran de connexion (visible tant que /api/* renvoie 401) -->
 <div id="login-view" hidden>
   <div class="login-box">
-    <div class="login-logo"><span class="brand-mark">◆</span> VibeCodeWeb</div>
-    <p class="login-sub">Console d’administration du harnais Vibe</p>
+    <div class="login-logo"><span class="brand-mark" aria-hidden="true"></span>VibeCodeWeb</div>
+    <p class="login-sub">Espace de discussion du harnais Vibe (Mistral)</p>
     <form id="login-form" autocomplete="off">
       <label for="login-token">Jeton d’accès</label>
       <input type="password" id="login-token" name="token" required autocomplete="current-password" placeholder="VIBECODEWEB_TOKEN">
@@ -27,10 +27,11 @@
 <!-- Application -->
 <div id="app" hidden>
   <header id="topbar">
-    <span class="brand"><span class="brand-mark">◆</span> VibeCodeWeb</span>
+    <span class="brand"><span class="brand-mark" aria-hidden="true"></span>VibeCodeWeb</span>
     <nav id="nav">
       <a data-route="#/chat" href="#/chat">Chat</a>
-      <a data-route="#/teams" href="#/teams">Équipes</a>
+      <a data-route="#/profiles" href="#/profiles">Profils</a>
+      <a data-route="#/teams" href="#/teams">Projets</a>
       <a data-route="#/agents" href="#/agents">Agents</a>
       <a data-route="#/settings" href="#/settings">Réglages</a>
     </nav>
@@ -42,20 +43,20 @@
   <div id="banner" class="banner" hidden></div>
 
   <div id="layout">
-    <!-- Barre latérale façon Hermes : sections SESSIONS et ÉQUIPES -->
+    <!-- Barre latérale façon espace de discussion : nouveau chat, agents, conversations, équipes -->
     <aside id="sidebar">
+      <button type="button" id="new-session-btn" class="primary">+ Nouveau chat</button>
+      <input type="search" id="session-search" placeholder="Rechercher une conversation…" aria-label="Rechercher une conversation">
       <section class="side-section">
-        <div class="side-head">
-          <span class="side-title">Sessions</span>
-          <button type="button" id="new-session-btn" class="primary">+ New session</button>
-        </div>
-        <input type="search" id="session-search" placeholder="Rechercher une session…" aria-label="Rechercher une session">
+        <div class="side-head"><span class="side-title">Agents</span></div>
+        <ul id="agent-rail" class="side-list"></ul>
+      </section>
+      <section class="side-section grow">
+        <div class="side-head"><span class="side-title">Conversations</span></div>
         <ul id="session-list" class="side-list"></ul>
       </section>
       <section class="side-section">
-        <div class="side-head">
-          <span class="side-title">Équipes</span>
-        </div>
+        <div class="side-head"><span class="side-title">Projets</span></div>
         <ul id="team-list" class="side-list"></ul>
       </section>
     </aside>
@@ -63,36 +64,45 @@
     <main id="content">
       <!-- Vue chat -->
       <section id="chat-view">
-        <div class="chat-header"><h2 id="session-title">Aucune session sélectionnée</h2></div>
-        <div id="chat-log" aria-live="polite"><p class="empty">Créez une session (« + New session ») ou sélectionnez-en une dans la barre latérale.</p></div>
+        <div class="chat-header">
+          <div class="chat-head-row">
+            <h2 id="session-title">Aucune conversation sélectionnée</h2>
+            <div id="chat-badges"></div>
+          </div>
+        </div>
+        <div id="chat-log" aria-live="polite"><p class="empty">Créez un chat (« + Nouveau chat ») ou sélectionnez une conversation dans la barre latérale.</p></div>
         <form id="composer">
-          <textarea id="composer-input" rows="1" placeholder="Message pour vibe… (Entrée : envoyer · Maj+Entrée : saut de ligne)"></textarea>
-          <div class="composer-btns">
-            <button type="submit" id="composer-send" class="primary">Envoyer</button>
-            <button type="button" id="composer-stop" class="danger" hidden>Stop</button>
+          <div class="composer-pill">
+            <textarea id="composer-input" rows="1" placeholder="Écrivez votre message… (Entrée : envoyer · Maj+Entrée : saut de ligne)" aria-label="Message"></textarea>
+            <div class="composer-btns">
+              <button type="submit" id="composer-send" class="send-btn" title="Envoyer (Entrée)" aria-label="Envoyer">↑</button>
+              <button type="button" id="composer-stop" class="stop-btn" title="Stop" aria-label="Stop" hidden>■</button>
+            </div>
           </div>
         </form>
       </section>
 
-      <!-- Vue équipes -->
+      <!-- Vue projets (équipes multi-agents autour d'un objectif) -->
       <section id="view-teams" class="view" hidden>
         <div id="team-list-view">
-          <h2>Équipes multi-agents</h2>
+          <h2>Projets multi-agents</h2>
           <div id="team-cards" class="card-list"></div>
           <form id="team-form" class="panel">
-            <h3>Nouvelle équipe</h3>
+            <h3>Nouveau projet</h3>
             <div class="form-grid">
               <label for="team-name">Nom</label>
-              <input type="text" id="team-name" required maxlength="80" placeholder="équipe-recherche">
-              <label for="team-task">Tâche commune</label>
-              <textarea id="team-task" rows="3" required maxlength="4000" placeholder="Décrivez la tâche à accomplir collectivement…"></textarea>
+              <input type="text" id="team-name" required maxlength="80" placeholder="projet-recherche">
+              <label for="team-task">Objectif du projet</label>
+              <textarea id="team-task" rows="3" required maxlength="4000" placeholder="Décrivez l’objectif à atteindre collectivement…"></textarea>
+              <label for="team-deliverable">Livrable attendu</label>
+              <textarea id="team-deliverable" rows="2" maxlength="2000" placeholder="Rapport, code, maquette, décision… (optionnel)"></textarea>
               <label for="team-members">Membres</label>
               <div id="team-members" class="member-picker"></div>
               <label for="team-maxrounds">Tours max (1–20)</label>
               <input type="number" id="team-maxrounds" min="1" max="20" value="6">
             </div>
             <div class="btn-row">
-              <button type="submit" id="team-create" class="primary">Créer l’équipe</button>
+              <button type="submit" id="team-create" class="primary">Créer le projet</button>
             </div>
           </form>
         </div>
@@ -100,10 +110,11 @@
         <!-- Vue détail d'une équipe : transcript live façon chat de groupe -->
         <div id="team-view" hidden>
           <div class="team-head">
-            <button type="button" id="team-back">← Équipes</button>
+            <button type="button" id="team-back">← Projets</button>
             <div class="team-head-info">
-              <h2 id="team-view-title">Équipe</h2>
+              <h2 id="team-view-title">Projet</h2>
               <p id="team-view-task" class="dim"></p>
+              <p id="team-view-deliverable" class="dim"></p>
             </div>
             <span id="team-status" class="badge st-idle">idle</span>
             <div class="btn-row">
@@ -115,6 +126,56 @@
           <div id="team-members-view" class="badge-row"></div>
           <div id="team-transcript" aria-live="polite"></div>
         </div>
+      </section>
+
+      <!-- Vue profils : home dédiée par agent (SOUL.md, mémoire, contexte, skills) -->
+      <section id="view-profiles" class="view" hidden>
+        <h2>Profils d’agents</h2>
+        <p class="dim">Chaque profil a sa home dédiée <code>~/.vibecodeweb/profiles/&lt;nom&gt;/</code> (profile.toml, SOUL.md, memory/, skills/, context/) et resynchronise l’agent vibe <code>~/.vibe/agents/&lt;nom&gt;.toml</code> + <code>~/.vibe/prompts/&lt;nom&gt;.md</code> (system_prompt_id). La mémoire est copiée dans <code>context/AGENTS.md</code>, lu par vibe à chaque session.</p>
+        <div class="btn-row" id="profile-actions">
+          <button type="button" id="profile-new" class="primary">+ Nouveau profil</button>
+          <label class="btn-like" for="profile-import-file">Importer JSON</label>
+          <input type="file" id="profile-import-file" accept="application/json,.json" hidden>
+        </div>
+        <div id="profile-cards" class="card-list"></div>
+        <form id="profile-form" class="panel" hidden>
+          <h3 id="profile-form-title">Nouveau profil</h3>
+          <input type="hidden" id="profile-name-old">
+          <div class="form-grid">
+            <label for="profile-name">Nom (id)</label>
+            <input type="text" id="profile-name" required maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="neo">
+            <label for="profile-display">Nom affiché</label>
+            <input type="text" id="profile-display" maxlength="120" placeholder="Cyber">
+            <label for="profile-description">Description</label>
+            <input type="text" id="profile-description" maxlength="500" placeholder="Expert cybersécurité…">
+            <label for="profile-kind">Type</label>
+            <select id="profile-kind">
+              <option value="vibe">vibe (local, sur le serveur)</option>
+              <option value="mistral">mistral (agent managé Studio)</option>
+              <option value="dual">dual (les deux)</option>
+            </select>
+            <label for="profile-model">Modèle</label>
+            <select id="profile-model"></select>
+            <label for="profile-approval">Approbation</label>
+            <select id="profile-approval"></select>
+            <label for="profile-mistral-id">Agent managé (id)</label>
+            <input type="text" id="profile-mistral-id" maxlength="80" placeholder="ag_… (si kind mistral/dual)">
+            <label for="profile-skills">Skills (depuis ~/.vibe/skills)</label>
+            <select id="profile-skills" multiple size="5"></select>
+            <label for="profile-tools">Outils activés (séparés par des espaces)</label>
+            <input type="text" id="profile-tools" maxlength="1000" placeholder="bash read_file web_search">
+            <label for="profile-soul">SOUL.md (personnalité → system prompt)</label>
+            <textarea id="profile-soul" rows="8" spellcheck="false" placeholder="Tu es … (identité en première ligne : le prompt harness est remplacé)"></textarea>
+            <label for="profile-memory">MEMORY.md (mémoire de l’agent)</label>
+            <textarea id="profile-memory" rows="4" spellcheck="false" placeholder="Faits mémorisés par l’agent…"></textarea>
+            <label for="profile-user">USER.md (infos sur l’utilisateur)</label>
+            <textarea id="profile-user" rows="4" spellcheck="false" placeholder="Préférences, contexte utilisateur…"></textarea>
+          </div>
+          <div class="btn-row">
+            <button type="submit" id="profile-save" class="primary">Enregistrer</button>
+            <button type="button" id="profile-cancel">Annuler</button>
+          </div>
+        </form>
       </section>
 
       <!-- Vue agents : locaux (vibe) + managés (Mistral) -->

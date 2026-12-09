@@ -94,6 +94,9 @@ const state = {
   meta: null,            // GET /api/meta
   settings: null,        // GET /api/settings
   agents: [],            // GET /api/agents (locaux)
+  profiles: [],          // GET /api/profiles (profils façon Hermes)
+  skills: [],            // GET /api/skills (skills ~/.vibe/skills)
+  currentProfile: null,
   mcp: [],
   tools: [],             // GET /api/tools (outils personnalisés, addendum v4 §13.4)
   teams: [],             // GET /api/teams
@@ -103,6 +106,7 @@ const state = {
   sessions: [],
   sessionFilter: '',
   currentSessionId: null,
+  currentSession: null,  // session courante complète (badges + nom de l'assistant)
   streamFor: null,
   es: null,              // EventSource session courante
   rendered: new Set(),   // clés d'entrées déjà rendues (anti-doublon SSE/reconnexion)
@@ -298,6 +302,7 @@ function fillAllSelects() {
 async function loadAgents() {
   const data = await api('/api/agents');
   state.agents = (data && data.agents) || [];
+  renderAgentRail();
 }
 
 async function refreshSettings() {
@@ -345,6 +350,7 @@ async function loadMistralAgentsQuiet() {
     const c = await api('/api/mistral/connectors');
     state.connectors = (c && c.connectors) || [];
   } catch { state.connectors = []; }
+  renderAgentRail();
 }
 
 async function bootData() {
@@ -354,16 +360,20 @@ async function bootData() {
   try { await loadTeams(); } catch { /* 401 géré par api() */ }
   try { await loadMistralStatus(); } catch { /* idem */ }
   try { await loadMistralAgentsQuiet(); } catch { /* 401 géré par api() */ }
+  try { await loadProfiles(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+  try { await loadSkills(); } catch { /* 401 géré par api() */ }
   fillAllSelects();
   updateModelBadge();
   renderTeamSidebar();
+  renderAgentRail();
   renderAgentContextNote();
 }
 
 /* ---------- routeur de hachage ---------- */
-const ROUTES = ['#/chat', '#/teams', '#/agents', '#/settings'];
+const ROUTES = ['#/chat', '#/profiles', '#/teams', '#/agents', '#/settings'];
 const VIEW_IDS = {
   '#/chat': 'chat-view',
+  '#/profiles': 'view-profiles',
   '#/teams': 'view-teams',
   '#/agents': 'view-agents',
   '#/settings': 'view-settings',
@@ -380,6 +390,7 @@ function route() {
   for (const r of ROUTES) byId(VIEW_IDS[r]).hidden = r !== h;
   const loaders = {
     '#/chat': loadChatView,
+    '#/profiles': loadProfilesView,
     '#/teams': loadTeamsView,
     '#/agents': loadAgentsView,
     '#/settings': loadSettingsView,
@@ -438,6 +449,107 @@ function onSessionSearch() {
   renderSessionList();
 }
 
+/* ---------- rail Agents (sidebar) : clic = ouvrir un chat avec cet agent ---------- */
+function renderAgentRail() {
+  const ul = byId('agent-rail');
+  if (!ul) return;
+  ul.replaceChildren();
+  const items = [];
+  // Profils d'abord (home dédiée + personnalité), puis agents vibe restants, puis managés Mistral
+  for (const p of state.profiles || []) {
+    const label = p.displayName ? p.displayName + ' (' + p.name + ')' : p.name;
+    if (p.kind === 'mistral') {
+      if (p.mistralAgentId) items.push({ kind: 'mistral', profile: p.name, agentId: p.mistralAgentId, label });
+    } else {
+      items.push({ kind: 'vibe', profile: p.name, agent: p.name, label });
+    }
+  }
+  for (const a of state.agents) {
+    if ((state.profiles || []).some((p) => p.name === a.name)) continue;
+    items.push({ kind: 'vibe', agent: a.name, label: a.displayName ? a.displayName + ' (' + a.name + ')' : a.name });
+  }
+  for (const a of state.mistralAgents) {
+    if ((state.profiles || []).some((p) => p.mistralAgentId === a.id)) continue;
+    items.push({ kind: 'mistral', agentId: a.id, label: a.name || a.id });
+  }
+  if (!items.length) {
+    ul.appendChild(el('li', 'empty', 'Aucun agent — créez un profil (vue Profils) ou un agent (vue Agents).'));
+    return;
+  }
+  for (const it of items) {
+    const li = el('li');
+    const btn = el('button', 'session-item agent-item kind-' + it.kind);
+    btn.type = 'button';
+    btn.title = 'Reprendre le dernier chat avec ' + it.label;
+    if (it.profile) btn.dataset.profile = it.profile;
+    if (it.kind === 'vibe') btn.dataset.agent = it.agent;
+    else btn.dataset.agentId = it.agentId;
+    btn.appendChild(el('span', 'a-dot'));
+    btn.appendChild(el('span', 'a-name', it.label));
+    btn.appendChild(el('span', 'badge ' + it.kind, it.kind === 'mistral' ? 'mistral' : 'vibe'));
+    li.appendChild(btn);
+    const nw = el('button', 'agent-new', '+');
+    nw.type = 'button';
+    nw.title = 'Nouveau chat avec ' + it.label;
+    if (it.profile) nw.dataset.profile = it.profile;
+    if (it.kind === 'vibe') nw.dataset.agent = it.agent;
+    else nw.dataset.agentId = it.agentId;
+    li.appendChild(nw);
+    ul.appendChild(li);
+  }
+}
+
+async function onAgentRailClick(ev) {
+  const nw = ev.target.closest('button.agent-new');
+  const btn = ev.target.closest('button.agent-item');
+  if (!btn && !nw) return;
+  const elBtn = nw || btn;
+  const forceNew = Boolean(nw);
+  const profile = elBtn.dataset.profile || '';
+  // Par défaut : reprendre la dernière conversation existante avec cet agent/profil
+  if (!forceNew) {
+    const match = profile
+      ? (s) => s.profile === profile
+      : elBtn.dataset.agentId
+        ? (s) => s.kind === 'mistral' && s.mistralAgentId === elBtn.dataset.agentId
+        : (s) => s.kind !== 'mistral' && s.agent === elBtn.dataset.agent;
+    const existing = [...state.sessions].filter(match)
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
+    if (existing) {
+      await loadSessions(existing.id);
+      if (location.hash !== '#/chat') location.hash = '#/chat';
+      else route();
+      return;
+    }
+  }
+  try {
+    let data;
+    let label;
+    if (profile) {
+      data = await api('/api/profiles/' + encodeURIComponent(profile) + '/chat', { method: 'POST', body: {} });
+      const p = (state.profiles || []).find((x) => x.name === profile);
+      label = (p && (p.displayName || p.name)) || profile;
+    } else if (elBtn.dataset.agentId) {
+      const a = (state.mistralAgents || []).find((x) => x.id === elBtn.dataset.agentId) || { id: elBtn.dataset.agentId };
+      label = a.name || a.id;
+      data = await api('/api/sessions', {
+        method: 'POST',
+        body: { kind: 'mistral', mistralAgentId: a.id, title: label },
+      });
+    } else {
+      label = '@' + elBtn.dataset.agent;
+      data = await api('/api/sessions', { method: 'POST', body: { agent: elBtn.dataset.agent, title: label } });
+    }
+    const id = data && data.session && data.session.id;
+    await loadSessions(id || undefined);
+    if (location.hash !== '#/chat') location.hash = '#/chat';
+    else route();
+    banner('Nouveau chat avec ' + label + '.', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
 async function onNewSession() {
   const btn = byId('new-session-btn');
   btn.disabled = true;
@@ -461,20 +573,42 @@ async function deleteSession(id) {
     await api('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' });
     if (state.currentSessionId === id) {
       state.currentSessionId = null;
+      state.currentSession = null;
       closeStream();
       state.streamFor = null;
       state.typingEl = null;
       state.rendered = new Set();
       state.thoughtEls = new Map();
       state.msgEls = new Map();
-      byId('chat-log').replaceChildren(el('p', 'empty', 'Créez une session ou sélectionnez-en une.'));
-      byId('session-title').textContent = 'Aucune session sélectionnée';
+      byId('chat-log').replaceChildren(el('p', 'empty', 'Créez un chat ou sélectionnez-en une.'));
+      byId('session-title').textContent = 'Aucune conversation sélectionnée';
+      renderChatBadges();
       setBusy(false);
     }
     await loadSessions();
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
+}
+
+/* badges de la conversation courante (kind, agent, modèle, approbation, workdir) */
+function renderChatBadges() {
+  const box = byId('chat-badges');
+  if (!box) return;
+  const s = state.currentSession;
+  box.replaceChildren();
+  if (!s) return;
+  if (s.kind === 'mistral') {
+    const a = (state.mistralAgents || []).find((x) => x.id === s.mistralAgentId);
+    box.appendChild(el('span', 'badge mistral', 'mistral · ' + ((a && a.name) || s.mistralAgentId || '')));
+  } else {
+    box.appendChild(el('span', 'badge vibe', 'vibe'));
+    if (s.agent) box.appendChild(el('span', 'badge model', '@' + s.agent));
+  }
+  if (s.profile) box.appendChild(el('span', 'badge mistral', 'profil · ' + s.profile));
+  if (s.model) box.appendChild(el('span', 'badge model', s.model));
+  if (s.approvalPolicy) box.appendChild(el('span', 'badge', s.approvalPolicy));
+  if (s.workdir) box.appendChild(el('span', 'badge dir', s.workdir));
 }
 
 async function selectSession(id) {
@@ -491,8 +625,10 @@ async function selectSession(id) {
   }
   if (t !== selectToken) return;
   const s = (data && data.session) || {};
+  state.currentSession = s;
   state.streamFor = id;
-  byId('session-title').textContent = s.title || (s.kind === 'mistral' ? 'Agent managé ' + (s.mistralAgentId || '') : 'Session sans titre');
+  byId('session-title').textContent = s.title || (s.kind === 'mistral' ? 'Agent managé ' + (s.mistralAgentId || '') : 'Chat sans titre');
+  renderChatBadges();
   const log = byId('chat-log');
   log.replaceChildren();
   state.rendered = new Set();
@@ -517,7 +653,9 @@ async function refreshSessionQuiet() {
     const data = await api('/api/sessions/' + encodeURIComponent(id));
     if (t !== selectToken || state.currentSessionId !== id) return;
     const s = (data && data.session) || {};
-    byId('session-title').textContent = s.title || 'Session sans titre';
+    state.currentSession = s;
+    byId('session-title').textContent = s.title || 'Chat sans titre';
+    renderChatBadges();
     for (const entry of s.entries || []) renderEntry(entry);
     setBusy(!!s.activeRunId);
   } catch { /* 401 → écran de login via api() */ }
@@ -906,12 +1044,23 @@ function msgActions(text, ts) {
   return row;
 }
 
+function assistantName() {
+  const s = state.currentSession || {};
+  if (s.kind === 'mistral') {
+    const a = (state.mistralAgents || []).find((x) => x.id === s.mistralAgentId);
+    return (a && a.name) || 'Agent Mistral';
+  }
+  if (s.agent) return '@' + s.agent;
+  return 'Vibe';
+}
+
 function buildMessage(entry, kind) {
   const text = extractText(entry);
+  const name = kind === 'user' ? 'Vous' : assistantName();
   const wrap = el('div', 'msg ' + kind);
   const head = el('div', 'msg-head');
-  head.appendChild(el('span', 'avatar ' + kind, kind === 'user' ? 'V' : '◆'));
-  head.appendChild(el('span', 'role', kind === 'user' ? 'Vous' : 'Vibe'));
+  head.appendChild(el('span', 'avatar ' + kind, kind === 'user' ? 'V' : name.slice(0, 1).toUpperCase()));
+  head.appendChild(el('span', 'role', name));
   const ts = entryTs(entry);
   if (ts) head.appendChild(el('span', 'msg-time', fmtTime(ts)));
   wrap.appendChild(head);
@@ -973,7 +1122,11 @@ function thoughtLabel(e, kind) {
 
 function thoughtStatusOf(e, kind) {
   if (kind === 'effect') return (e.state || {}).status;
-  if (kind === 'tool') return (e.error !== undefined || e.isError === true) ? 'error' : 'completed';
+  // tool : statut ACP (pending/in_progress/completed/failed) prioritaire, sinon error/completed
+  if (kind === 'tool') {
+    if (e.status) return String(e.status);
+    return (e.error !== undefined || e.isError === true) ? 'error' : 'completed';
+  }
   return '';
 }
 
@@ -1166,7 +1319,7 @@ function setBusy(busy) {
   if (busy) {
     if (!state.typingEl && log) {
       state.typingEl = el('div', 'msg assistant typing');
-      state.typingEl.appendChild(el('span', 'role', 'Vibe'));
+      state.typingEl.appendChild(el('span', 'role', assistantName()));
       state.typingEl.appendChild(el('span', 'typing-dots', '● ● ●'));
       log.appendChild(state.typingEl);
       scrollChat();
@@ -1180,11 +1333,11 @@ function setBusy(busy) {
 async function onSend(ev) {
   ev.preventDefault();
   const id = state.currentSessionId;
-  if (!id) { banner('Créez d’abord une session (« + New session »).', true); return; }
+  if (!id) { banner('Créez d’abord un chat (« + Nouveau chat »).', true); return; }
   const input = byId('composer-input');
   const text = input.value.trim();
   if (!text) return;
-  if (state.busy) { banner('Un run est déjà en cours sur cette session (bouton Stop).', true); return; }
+  if (state.busy) { banner('Un run est déjà en cours sur cette conversation (bouton ■).', true); return; }
   try {
     await api('/api/sessions/' + encodeURIComponent(id) + '/messages', {
       method: 'POST',
@@ -1252,7 +1405,7 @@ function renderTeamSidebar() {
   const ul = byId('team-list');
   ul.replaceChildren();
   if (!state.teams.length) {
-    ul.appendChild(el('li', 'empty', 'Aucune équipe.'));
+    ul.appendChild(el('li', 'empty', 'Aucun projet.'));
     return;
   }
   for (const t of [...state.teams].sort((a, b) =>
@@ -1270,7 +1423,7 @@ function renderTeamSidebar() {
     const del = el('button', 'del', '✕');
     del.type = 'button';
     del.dataset.id = t.id;
-    del.title = 'Supprimer l’équipe';
+    del.title = 'Supprimer le projet';
     li.appendChild(del);
     ul.appendChild(li);
   }
@@ -1280,7 +1433,7 @@ function renderTeamCards() {
   const box = byId('team-cards');
   box.replaceChildren();
   if (!state.teams.length) {
-    box.appendChild(el('p', 'empty', 'Aucune équipe pour l’instant — créez-en une ci-dessous.'));
+    box.appendChild(el('p', 'empty', 'Aucun projet pour l’instant — créez-en un ci-dessous.'));
     return;
   }
   for (const t of [...state.teams].sort((a, b) =>
@@ -1302,6 +1455,7 @@ function renderTeamCards() {
     head.appendChild(btns);
     card.appendChild(head);
     card.appendChild(el('p', 'team-task', truncate(t.task || '', 160)));
+    if (t.deliverable) card.appendChild(el('p', 'dim small', 'Livrable attendu : ' + truncate(t.deliverable, 140)));
     card.appendChild(el('div', 'dim small', (t.transcript || []).length + ' entrée(s) · max ' + (t.maxRounds || 6) + ' tours · ' + fmtRel(t.updatedAt || t.createdAt)));
     box.appendChild(card);
   }
@@ -1335,23 +1489,27 @@ async function onTeamSubmit(ev) {
   ev.preventDefault();
   const name = byId('team-name').value.trim();
   const task = byId('team-task').value.trim();
+  const deliverable = byId('team-deliverable').value.trim();
   const maxRounds = Math.max(1, Math.min(20, parseInt(byId('team-maxrounds').value || '6', 10) || 6));
   const members = Array.from(byId('team-members').querySelectorAll('input[type="checkbox"]:checked')).map((cb) =>
     cb.dataset.kind === 'mistral'
       ? { kind: 'mistral', agentId: cb.dataset.agentId, name: cb.dataset.label }
       : { kind: 'vibe', agent: cb.dataset.agent });
-  if (!name) { banner('Le nom de l’équipe est requis.', true); return; }
-  if (!task) { banner('La tâche commune est requise.', true); return; }
+  if (!name) { banner('Le nom du projet est requis.', true); return; }
+  if (!task) { banner('L’objectif du projet est requis.', true); return; }
   if (!members.length) { banner('Cochez au moins un membre.', true); return; }
   try {
-    const data = await api('/api/teams', { method: 'POST', body: { name, task, members, maxRounds } });
+    const data = await api('/api/teams', {
+      method: 'POST',
+      body: { name, task, members, maxRounds, ...(deliverable ? { deliverable } : {}) },
+    });
     ev.target.reset();
     byId('team-maxrounds').value = '6';
     await loadTeams();
     renderTeamSidebar();
     renderTeamCards();
     fillTeamMembers();
-    banner('Équipe créée.', false);
+    banner('Projet créé.', false);
     if (data && data.team && data.team.id) openTeam(data.team.id);
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
@@ -1359,7 +1517,7 @@ async function onTeamSubmit(ev) {
 }
 
 async function deleteTeam(id) {
-  if (!confirm('Supprimer cette équipe et son transcript ?')) return;
+  if (!confirm('Supprimer ce projet et son transcript ?')) return;
   try {
     await api('/api/teams/' + encodeURIComponent(id), { method: 'DELETE' });
     if (state.currentTeamId === id) {
@@ -1370,7 +1528,7 @@ async function deleteTeam(id) {
     await loadTeams();
     renderTeamSidebar();
     renderTeamCards();
-    banner('Équipe supprimée.', false);
+    banner('Projet supprimé.', false);
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -1406,8 +1564,9 @@ async function openTeam(id) {
   const t = (data && data.team) || {};
   state.currentTeamId = id;
   showTeamDetailView();
-  byId('team-view-title').textContent = t.name || 'Équipe';
+  byId('team-view-title').textContent = t.name || 'Projet';
   byId('team-view-task').textContent = t.task || '';
+  byId('team-view-deliverable').textContent = t.deliverable ? 'Livrable attendu : ' + t.deliverable : '';
   setTeamStatusBadge(t.status || 'idle');
   const mv = byId('team-members-view');
   mv.replaceChildren();
@@ -1489,15 +1648,15 @@ function openTeamStream(id) {
     if (st.state !== 'running') {
       refreshTeamQuiet();
       loadTeams().then(() => { renderTeamSidebar(); renderTeamCards(); }).catch(() => {});
-      if (st.state === 'error') banner('Exécution de l’équipe terminée en erreur.', true);
-      else if (st.state === 'stopped') banner('Exécution de l’équipe interrompue.', false);
+      if (st.state === 'error') banner('Exécution du projet terminée en erreur.', true);
+      else if (st.state === 'stopped') banner('Exécution du projet interrompue.', false);
     }
   });
   es.addEventListener('error', (ev) => {
     if (ev && ev.data) {
       let d = null;
       try { d = JSON.parse(ev.data); } catch { d = null; }
-      banner((d && d.message) || 'Erreur de flux équipe.', true);
+      banner((d && d.message) || 'Erreur de flux projet.', true);
     }
   });
 }
@@ -1509,9 +1668,9 @@ async function onTeamRun() {
     await api('/api/teams/' + encodeURIComponent(id) + '/run', { method: 'POST', body: {} });
     setTeamStatusBadge('running');
     updateTeamRunButtons('running');
-    banner('Équipe lancée.', false);
+    banner('Projet lancé.', false);
   } catch (e) {
-    if (e.status === 409) banner('Un run est déjà actif sur cette équipe.', true);
+    if (e.status === 409) banner('Un run est déjà actif sur ce projet.', true);
     else if (e.status !== 401) banner(e.message, true);
   }
 }
@@ -1655,6 +1814,254 @@ async function onAgentDelete() {
   }
 }
 
+/* ---------- profils d'agents (home dédiée façon Hermes : profiles/<nom>/) ---------- */
+
+async function loadProfiles() {
+  const data = await api('/api/profiles');
+  state.profiles = (data && data.profiles) || [];
+  renderAgentRail();
+}
+
+async function loadSkills() {
+  const data = await api('/api/skills');
+  state.skills = (data && data.skills) || [];
+}
+
+function fillProfileSelects() {
+  fillModelSelect(byId('profile-model'), false);
+  fillApprovalSelect(byId('profile-approval'));
+  const sel = byId('profile-skills');
+  if (!sel) return;
+  sel.replaceChildren();
+  for (const s of state.skills || []) {
+    const opt = document.createElement('option');
+    opt.value = s.name;
+    opt.textContent = s.name + (s.description ? ' — ' + truncate(s.description, 80) : '');
+    opt.title = s.path + ' (' + s.scope + ')';
+    sel.appendChild(opt);
+  }
+}
+
+function renderProfileCards() {
+  const box = byId('profile-cards');
+  if (!box) return;
+  box.replaceChildren();
+  const profiles = state.profiles || [];
+  if (!profiles.length) {
+    box.appendChild(el('p', 'empty', 'Aucun profil — créez-en un avec « + Nouveau profil ».'));
+    return;
+  }
+  for (const p of profiles) {
+    const card = el('div', 'card profile-card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, p.displayName || p.name));
+    head.appendChild(el('span', 'badge ' + (p.kind === 'mistral' ? 'mistral' : 'vibe'), p.kind));
+    if (p.model) head.appendChild(el('span', 'badge model', p.model));
+    const btns = el('div', 'btn-row');
+    const chat = el('button', 'primary', 'Discuter');
+    chat.type = 'button';
+    chat.dataset.action = 'chat';
+    chat.dataset.name = p.name;
+    const edit = el('button', null, 'Éditer');
+    edit.type = 'button';
+    edit.dataset.action = 'edit';
+    edit.dataset.name = p.name;
+    const exp = el('button', null, 'Exporter');
+    exp.type = 'button';
+    exp.dataset.action = 'export';
+    exp.dataset.name = p.name;
+    const del = el('button', 'danger', 'Supprimer');
+    del.type = 'button';
+    del.dataset.action = 'delete';
+    del.dataset.name = p.name;
+    btns.appendChild(chat); btns.appendChild(edit); btns.appendChild(exp); btns.appendChild(del);
+    head.appendChild(btns);
+    card.appendChild(head);
+    if (p.description) card.appendChild(el('p', 'dim', p.description));
+    const lines = [];
+    lines.push('home : ~/.vibecodeweb/profiles/' + p.name + '/');
+    if (p.hasVibeAgent) lines.push('agent vibe : ~/.vibe/agents/' + p.name + '.toml (system_prompt_id=' + p.name + ')');
+    if (Array.isArray(p.skills) && p.skills.length) lines.push('skills : ' + p.skills.join(', '));
+    if (p.mistralAgentId) lines.push('agent managé : ' + p.mistralAgentId);
+    card.appendChild(el('pre', 'kv', lines.join('\n')));
+    box.appendChild(card);
+  }
+}
+
+function profileFormReset() {
+  const f = byId('profile-form');
+  if (!f) return;
+  f.reset();
+  byId('profile-name-old').value = '';
+  byId('profile-name').disabled = false;
+  byId('profile-form-title').textContent = 'Nouveau profil';
+  fillProfileSelects();
+  f.hidden = true;
+}
+
+function onProfileNew() {
+  profileFormReset();
+  byId('profile-form').hidden = false;
+  byId('profile-name').focus();
+}
+
+function editProfile(name) {
+  const p = (state.profiles || []).find((x) => x.name === name);
+  if (!p) return;
+  state.currentProfile = name;
+  profileFormReset();
+  byId('profile-name-old').value = p.name;
+  byId('profile-name').value = p.name;
+  byId('profile-name').disabled = true; // pas de renommage : PUT sur le même nom
+  byId('profile-form-title').textContent = 'Éditer le profil « ' + p.name + ' »';
+  byId('profile-display').value = p.displayName || '';
+  byId('profile-description').value = p.description || '';
+  byId('profile-kind').value = p.kind || 'vibe';
+  byId('profile-model').value = p.model || (modelList()[0] || '');
+  byId('profile-approval').value = p.approvalPolicy || ((state.meta && state.meta.defaultApprovalPolicy) || 'smart-approve');
+  byId('profile-mistral-id').value = p.mistralAgentId || '';
+  byId('profile-tools').value = Array.isArray(p.tools) ? p.tools.join(' ') : '';
+  byId('profile-soul').value = p.soul || '';
+  byId('profile-memory').value = p.memory || '';
+  byId('profile-user').value = p.user || '';
+  for (const opt of Array.from(byId('profile-skills').options)) {
+    opt.selected = (p.skills || []).includes(opt.value);
+  }
+  byId('profile-form').hidden = false;
+}
+
+async function onProfileSubmit(ev) {
+  ev.preventDefault();
+  const oldName = byId('profile-name-old').value;
+  const name = byId('profile-name').value.trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+    banner('Nom invalide (1 à 64 caractères : lettres, chiffres, _ , -).', true);
+    return;
+  }
+  const body = {
+    name,
+    displayName: byId('profile-display').value.trim(),
+    description: byId('profile-description').value.trim(),
+    kind: byId('profile-kind').value,
+    model: byId('profile-model').value,
+    approvalPolicy: byId('profile-approval').value,
+    mistralAgentId: byId('profile-mistral-id').value.trim(),
+    skills: Array.from(byId('profile-skills').selectedOptions).map((o) => o.value),
+    tools: byId('profile-tools').value.trim().split(/\s+/).filter(Boolean),
+    soul: byId('profile-soul').value,
+    memory: byId('profile-memory').value,
+    user: byId('profile-user').value,
+  };
+  try {
+    if (oldName) {
+      await api('/api/profiles/' + encodeURIComponent(oldName), { method: 'PUT', body });
+      banner('Profil « ' + oldName + ' » mis à jour (agent vibe resynchronisé).', false);
+    } else {
+      await api('/api/profiles', { method: 'POST', body });
+      banner('Profil « ' + name + ' » créé (agent vibe généré).', false);
+    }
+    profileFormReset();
+    await loadProfiles();
+    try { await loadAgents(); } catch { /* 401 géré */ }
+    fillTeamMembers();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function deleteProfile(name) {
+  if (!confirm('Supprimer le profil « ' + name + ' » et sa home (~/.vibecodeweb/profiles/' + name + '/) ?')) return;
+  const rmVibe = confirm('Supprimer aussi l’agent vibe généré (~/.vibe/agents/' + name + '.toml et ~/.vibe/prompts/' + name + '.md) ?');
+  try {
+    await api('/api/profiles/' + encodeURIComponent(name), { method: 'DELETE', body: { removeVibeAgent: rmVibe } });
+    banner('Profil supprimé.', false);
+    if (state.currentProfile === name) state.currentProfile = null;
+    await loadProfiles();
+    try { await loadAgents(); } catch { /* 401 géré */ }
+    renderProfileCards();
+    fillTeamMembers();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function chatWithProfile(name, forceNew) {
+  try {
+    let data;
+    if (!forceNew) {
+      const existing = [...state.sessions].filter((s) => s.profile === name)
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
+      if (existing) data = { session: existing };
+    }
+    if (!data) {
+      data = await api('/api/profiles/' + encodeURIComponent(name) + '/chat', { method: 'POST', body: {} });
+    }
+    const id = data && data.session && data.session.id;
+    await loadSessions(id || undefined);
+    if (location.hash !== '#/chat') location.hash = '#/chat';
+    else route();
+    const p = (state.profiles || []).find((x) => x.name === name);
+    banner('Chat avec le profil « ' + ((p && p.displayName) || name) + ' ».', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function exportProfile(name) {
+  try {
+    const res = await fetch('/api/profiles/' + encodeURIComponent(name) + '/export', { credentials: 'same-origin' });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const blob = await res.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'profil-' + name + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    banner('Profil « ' + name + ' » exporté (JSON).', false);
+  } catch (e) {
+    banner('Export : ' + e.message, true);
+  }
+}
+
+async function onProfileImportFile(ev) {
+  const input = ev.target;
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  let parsed;
+  try { parsed = JSON.parse(await file.text()); } catch { banner('Fichier JSON invalide.', true); return; }
+  const prof = parsed && parsed.profile && typeof parsed.profile === 'object' ? parsed.profile : parsed;
+  if (!prof || !prof.name) { banner('Format attendu : { "profile": { "name": …, … } }.', true); return; }
+  try {
+    await api('/api/profiles/import', { method: 'POST', body: { profile: prof } });
+    banner('Profil « ' + prof.name + ' » importé.', false);
+    await loadProfiles();
+    renderProfileCards();
+  } catch (e) {
+    if (e.status !== 401) banner('Import : ' + e.message, true);
+  }
+}
+
+function onProfileCardsClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  const name = b.dataset.name;
+  if (b.dataset.action === 'chat') chatWithProfile(name, false);
+  else if (b.dataset.action === 'edit') editProfile(name);
+  else if (b.dataset.action === 'export') exportProfile(name);
+  else if (b.dataset.action === 'delete') deleteProfile(name);
+}
+
+async function loadProfilesView() {
+  try { await loadProfiles(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+  try { await loadSkills(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+  fillProfileSelects();
+  renderProfileCards();
+}
+
 /* ----- agents managés Mistral (§12.4) ----- */
 async function loadMistralSection() {
   const statusEl = byId('mistral-status');
@@ -1680,6 +2087,7 @@ async function loadMistralSection() {
     renderMistralAgents();
     fillConnectors();
     fillTeamMembers();
+    renderAgentRail();
   }
 }
 
@@ -2265,6 +2673,7 @@ function wireEvents() {
   byId('session-search').addEventListener('input', onSessionSearch);
   byId('session-list').addEventListener('click', onSessionListClick);
   byId('team-list').addEventListener('click', onTeamListClick);
+  byId('agent-rail').addEventListener('click', onAgentRailClick);
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
   byId('composer-input').addEventListener('keydown', onComposerKeydown);
@@ -2277,6 +2686,12 @@ function wireEvents() {
   byId('team-run-btn').addEventListener('click', onTeamRun);
   byId('team-stop-btn').addEventListener('click', onTeamStop);
   byId('team-delete-btn').addEventListener('click', () => { if (state.currentTeamId) deleteTeam(state.currentTeamId); });
+  // profils
+  byId('profile-new').addEventListener('click', onProfileNew);
+  byId('profile-cancel').addEventListener('click', profileFormReset);
+  byId('profile-form').addEventListener('submit', onProfileSubmit);
+  byId('profile-cards').addEventListener('click', onProfileCardsClick);
+  byId('profile-import-file').addEventListener('change', onProfileImportFile);
   byId('agent-list').addEventListener('click', onAgentListClick);
   byId('agent-new').addEventListener('click', onAgentNew);
   byId('agent-save').addEventListener('click', onAgentSave);
