@@ -8,10 +8,15 @@ import { readVibeConfig, defaultVibeConfigPath } from './vibeconfig.js';
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 // Env assaini pour les processus enfants (vibe, pont MCP, commandes d'install) :
-// le token d'accès web ne doit JAMAIS fuiter dans un process spawned (visible via /proc/<pid>/environ).
+// les secrets ne doivent JAMAIS fuiter dans un process spawned (lisibles via
+// /proc/<pid>/environ — CWE-526) : token web + clés API Mistral.
+// Le CLI vibe s'authentifie via sa propre config (~/.vibe/config.toml) ;
+// VIBECODEWEB_DATA_DIR / VIBECODEWEB_HOME_DIR sont conservés (le pont MCP en a besoin).
 export function sanitizedChildEnv() {
   const e = { ...process.env };
   delete e.VIBECODEWEB_TOKEN;
+  delete e.MISTRAL_API_KEY; // VULN-03 — la clé du compte Mistral ne quitte jamais le serveur
+  delete e.VIBECODEWEB_MISTRAL_API_KEY;
   return e;
 }
 
