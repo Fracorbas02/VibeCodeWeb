@@ -124,6 +124,8 @@ const state = {
   currentTeamId: null,
   teamEs: null,
   teamKeys: new Set(),   // dédup des team-entry SSE
+  teamDetail: false,     // chat d'équipe « sobre » : false = on n'affiche que la réponse + la box
+                         // « dernière action » ; true = on rend aussi les lignes pensée/outils
   subs: [],              // subagents de la session courante [{id,title,running,…}]
   subEntries: new Map(), // subId -> Map<entryId, {type,text|name,…}> (lecture seule, dédup par id)
   subPanelOpen: false,
@@ -2534,6 +2536,15 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
     tr.scrollTop = tr.scrollHeight;
     return;
   }
+  // Entrées non-assistant (reasoning, tool_call, effect…) : par défaut, PAS de ligne dans le
+  // transcript — on met à jour la box « dernière action » (#team-lastaction) pour voir que le
+  // membre travaille. Si le toggle « Détails » est actif, on retombe sur l'ancien rendu
+  // (ligne de pensée dépliable dans le transcript).
+  if (kind === 'user') return; // écho user live : le message humain est rendu via team-entry
+  if (!state.teamDetail) {
+    updateTeamLastAction(idx, label, entry, kind, key);
+    return;
+  }
   // toute autre entrée (reasoning, tool_call, effect, écho user…) → ligne de pensée du membre
   if (state.teamKeys.has(key)) {
     const parts = teamThoughtEls.get(key);
@@ -2551,6 +2562,31 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
   wrap.appendChild(parts.root);
   tr.appendChild(wrap);
   tr.scrollTop = tr.scrollHeight;
+}
+
+/* ---------- box « dernière action » du chat d'équipe (mode sobre) ----------
+ * Remplace les lignes de pensée dans le transcript quand « Détails » est off :
+ * affiche badge membre + icône + libellé de la dernière tâche + statut (⟳/✓/✗),
+ * mise à jour live si c'est la même entrée (running → completed). */
+function updateTeamLastAction(idx, label, entry, kind, key) {
+  const box = byId('team-lastaction');
+  if (!box) return;
+  if (box.dataset.key === key) {
+    const lb = box.querySelector('.la-text');
+    if (lb) lb.textContent = thoughtLabel(entry, kind);
+    const st = box.querySelector('.la-state');
+    if (st) setThoughtState(st, thoughtStatusOf(entry, kind));
+    return;
+  }
+  box.dataset.key = key;
+  box.replaceChildren();
+  box.appendChild(el('span', 'badge member-' + idx, label || 'Membre'));
+  box.appendChild(el('span', 'la-icon', thoughtIcon(entry, kind)));
+  box.appendChild(el('span', 'la-text', thoughtLabel(entry, kind)));
+  const st = el('span', 'thought-state la-state');
+  setThoughtState(st, thoughtStatusOf(entry, kind));
+  box.appendChild(st);
+  box.hidden = false;
 }
 
 /* ---------- indicateur de travail membre + « écrit… » (addendum v6 §15.2) ----------
@@ -2584,6 +2620,8 @@ function clearTeamWorking() {
   }
   const tt = byId('team-typing');
   if (tt) { tt.hidden = true; tt.textContent = ''; }
+  const la = byId('team-lastaction');
+  if (la) { la.hidden = true; la.dataset.key = ''; la.replaceChildren(); }
 }
 
 function closeTeamStream() {
@@ -4212,6 +4250,12 @@ function wireEvents() {
   byId('subagent-modal-body').addEventListener('click', onChatLogClick); // bouton Copier des blocs de code dans la modale
   byId('team-transcript').addEventListener('click', onChatLogClick);
   byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderProjectSidebar(); });
+  byId('team-detail-toggle').addEventListener('click', () => {
+    state.teamDetail = !state.teamDetail;
+    const b = byId('team-detail-toggle');
+    b.setAttribute('aria-pressed', String(state.teamDetail));
+    b.classList.toggle('active', state.teamDetail);
+  });
   byId('team-run-btn').addEventListener('click', onTeamRun);
   byId('team-stop-btn').addEventListener('click', onTeamStop);
   byId('team-delete-btn').addEventListener('click', () => { if (state.currentTeamId) deleteTeam(state.currentTeamId); });

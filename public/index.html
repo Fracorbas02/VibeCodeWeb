@@ -151,6 +151,8 @@
                 <input type="text" id="room-name" maxlength="80" required placeholder="ex. Veille sécurité, brainstorming…">
                 <label for="room-task">Contexte / consigne du groupe (optionnel)</label>
                 <textarea id="room-task" rows="4" maxlength="20000" placeholder="Ce texte est injecté à chaque tour à tous les membres de la salle…"></textarea>
+                <label for="room-project">Lier à un projet (optionnel)</label>
+                <select id="room-project"></select>
                 <label>Membres</label>
                 <div id="room-members" class="member-picker"></div>
               </div>
@@ -251,11 +253,13 @@
             <button type="button" id="team-back">← Projets</button>
             <div class="team-head-info">
               <h2 id="team-view-title">Projet</h2>
+              <p id="team-view-project" class="dim"></p>
               <p id="team-view-task" class="dim"></p>
               <p id="team-view-deliverable" class="dim"></p>
             </div>
             <span id="team-status" class="badge st-idle">idle</span>
             <div class="btn-row">
+              <button type="button" id="team-detail-toggle" aria-pressed="false" title="Afficher aussi la pensée et les outils dans le transcript (par défaut : uniquement la réponse + la dernière action)">Détails</button>
               <button type="button" id="team-run-btn" class="primary">Lancer</button>
               <button type="button" id="team-stop-btn" class="danger" hidden>Stop</button>
               <button type="button" id="team-delete-btn" class="danger">Supprimer</button>
@@ -263,6 +267,7 @@
           </div>
           <div id="team-members-view" class="badge-row"></div>
           <div id="team-typing" class="dim" hidden></div>
+          <div id="team-lastaction" class="team-lastaction" hidden></div>
           <div id="team-transcript" aria-live="polite"></div>
           <form id="team-composer">
             <div class="composer-pill">

@@ -1191,6 +1191,23 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
 .team-head-info p { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .team-head .btn-row { margin-top: 0; }
 #team-members-view { margin: 4px 0 12px; }
+/* box « dernière action » du chat d'équipe (mode sobre : pensée/outils masqués du transcript) */
+.team-lastaction {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -6px 0 10px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  color: var(--fg-dim);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+}
+.team-lastaction[hidden] { display: none; }
+.team-lastaction .la-icon { font-size: 12px; }
+.team-lastaction .la-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#team-detail-toggle.active { color: var(--accent); border-color: var(--accent-border); }
 #team-transcript {
   height: calc(100vh - 340px);
   min-height: 260px;
