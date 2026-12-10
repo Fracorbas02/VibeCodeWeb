@@ -2430,6 +2430,10 @@ function renderTeamEntry(te) {
   const body = el('div', 'msg-body');
   renderMarkdown(body, te.text || '');
   wrap.appendChild(body);
+  // mentions de l'entrée : « → @joe » (comme « neo asked joe » chez Hermes)
+  if (Array.isArray(te.mentions) && te.mentions.length) {
+    wrap.appendChild(el('div', 'team-mention-line', '→ ' + te.mentions.map((m) => '@' + m).join(' ')));
+  }
   tr.appendChild(wrap);
   tr.scrollTop = tr.scrollHeight;
 }

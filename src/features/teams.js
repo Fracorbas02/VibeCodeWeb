@@ -569,7 +569,9 @@ export function register(ctx) {
         if (!mentionQueue.includes(mi)) mentionQueue.push(mi);
       }
       auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `len:${text.length}`);
-      if (text.includes(TERM_MARKER)) return 'done'; // [TERMINÉ] → done
+      // [TERMINÉ] → done, MAIS si la réponse mentionne un membre (@handle), celui-ci a
+      // la parole au prochain tour : on ne s'arrête pas tant que la file de mentions est non vide
+      if (text.includes(TERM_MARKER) && !mentionQueue.length) return 'done';
     }
     return 'done'; // maxRounds atteint
   }

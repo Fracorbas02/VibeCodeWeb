@@ -133,7 +133,8 @@ html, body {
   font: 14px/1.55 var(--font);
 }
 /* icônes/glyphes : pile symboles dédiée */
-.thought-icon, .fold-chev, .sa-chev, .folder-new, .send-btn, .stop-btn, #subagent-toggle, .del, .icon-btn {
+.thought-icon, .fold-chev, .sa-chev, .folder-new, .send-btn, .stop-btn, #subagent-toggle, .del, .icon-btn,
+#team-back, #project-back, .side-add {
   font-family: var(--font-sym);
 }
 body { overflow: hidden; }
@@ -1178,8 +1179,11 @@ button.badge { cursor: pointer; }
 textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
 
 /* ---------- vue équipes / salles (Bots) ---------- */
-.team-head { display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap; margin-bottom: 10px; }
-.team-head-info { flex: 1; min-width: 200px; }
+.team-head { display: flex; align-items: center; gap: 14px; flex-wrap: nowrap; margin-bottom: 10px; }
+.team-head-info { flex: 1; min-width: 0; }
+.team-head-info h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-head > .btn-row, .team-head > #team-status { flex: 0 0 auto; }
+.team-mention-line { margin-top: 4px; font-family: var(--mono); font-size: 11px; color: var(--fg-dim); }
 .team-head-info h2 { margin: 0 0 4px; font-size: 18px; }
 .team-head-info p { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .team-head .btn-row { margin-top: 0; }
