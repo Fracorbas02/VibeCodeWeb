@@ -477,6 +477,9 @@ function renderBotsSidebar() {
     btn.dataset.id = t.id;
     btn.appendChild(el('span', 's-title', t.name || 'Équipe'));
     const meta = el('span', 's-meta');
+    // badge de rattachement : « hors projet » (salle autonome, profils seuls) ou nom du projet lié
+    meta.appendChild(el('span', 'badge ' + (t.projectId ? 'conv-team' : 'conv-chat'),
+      t.projectId ? ('projet : ' + (t.projectName || projectNameOf(t.projectId))) : 'hors projet'));
     const status = t.status || 'idle';
     meta.appendChild(el('span', 'badge st-' + status, TEAM_STATUS_LABEL[status] || status));
     meta.appendChild(el('span', 's-date', fmtRel(t.updatedAt || t.createdAt)));
@@ -769,6 +772,10 @@ function openRoomModal() {
   if (!modal) return;
   byId('room-form').reset();
   fillProjectMembers('room-members', []);
+  // lien projet OPTIONNEL : défaut « Aucun » = salle hors projet, raccordée aux profils seuls
+  const popts = [{ value: '', label: 'Aucun — salle hors projet' }];
+  for (const p of (state.projects || [])) popts.push({ value: p.id, label: p.name || p.id });
+  fillSelect(byId('room-project'), popts, '');
   modal.hidden = false;
   const name = byId('room-name');
   if (name) name.focus();
@@ -788,6 +795,8 @@ async function onRoomSubmit(ev) {
   // « task » est requis par l'API : consigne par défaut = discussion libre
   let task = byId('room-task').value.trim();
   if (!task) task = 'Discussion libre entre les membres de cette salle — aucune tâche imposée, échangez sur ce que vous voulez.';
+  // projectId envoyé UNIQUEMENT si un projet est explicitement choisi (défaut : hors projet)
+  const projectId = (byId('room-project').value || '').trim();
   try {
     const data = await api('/api/teams', {
       method: 'POST',
@@ -796,12 +805,13 @@ async function onRoomSubmit(ev) {
         task,
         members: agents.map((agent) => ({ kind: 'vibe', agent })),
         maxRounds: 6,
+        ...(projectId ? { projectId } : {}),
       },
     });
     closeRoomModal();
     await loadTeams(); // réaffiche aussi la sidebar Bots (renderProjectSidebar → renderBotsSidebar)
     if (data && data.team) goToTeamRoom(data.team.id);
-    banner('Salle créée — discutez avec votre groupe d’agents.', false);
+    banner(projectId ? 'Salle créée et liée au projet choisi.' : 'Salle créée hors projet — discutez avec votre groupe d’agents.', false);
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -2417,6 +2427,9 @@ async function openTeam(id) {
   state.currentTeamId = id;
   showTeamDetailView();
   byId('team-view-title').textContent = t.name || 'Projet';
+  byId('team-view-project').textContent = t.projectId
+    ? 'Projet lié : ' + (t.projectName || projectNameOf(t.projectId)) + ' (son AGENTS.md est injecté à chaque tour)'
+    : 'Salle hors projet — raccordée à vos profils, aucun contexte de projet injecté.';
   byId('team-view-task').textContent = t.task || '';
   byId('team-view-deliverable').textContent = t.deliverable ? 'Livrable attendu : ' + t.deliverable : '';
   setTeamStatusBadge(t.status || 'idle');

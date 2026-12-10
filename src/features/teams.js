@@ -4,7 +4,8 @@
  * Équipes multi-agents (remplace bots.js supprimé) persistées dans data/teams.json
  * via ctx.store (listTeams/getTeam/saveTeam/deleteTeam) :
  *   - GET    /api/teams           → { teams:[Team] }
- *   - POST   /api/teams           → body { name, task, members:[…], maxRounds? } → 201 { team }
+ *   - POST   /api/teams           → body { name, task, members:[…], maxRounds?, deliverable?, projectId? }
+ *                                   (projectId optionnel : salle liée à un projet ; défaut = hors projet) → 201 { team }
  *   - GET    /api/teams/:id       → { team }
  *   - DELETE /api/teams/:id       → { ok:true } (stoppe un run actif)
  *   - POST   /api/teams/:id/run   → 202 { runId } (409 si déjà running)
@@ -177,7 +178,27 @@ export function validateTeamPayload(ctx, body) {
     }
     if (body.deliverable.trim()) deliverable = body.deliverable.trim();
   }
-  return { name: body.name, task: body.task, members, maxRounds, ...(deliverable ? { deliverable } : {}) };
+  // projectId optionnel (addendum v7) : lie la salle à un projet existant (son AGENTS.md
+  // devient projectContext, injecté en haut du prompt de chaque membre à chaque tour).
+  // Défaut : hors projet — aucun contexte de projet n'est injecté.
+  let projectId, projectName;
+  if (body.projectId !== undefined && body.projectId !== null && body.projectId !== '') {
+    if (typeof body.projectId !== 'string' || !RE_ID.test(body.projectId)) {
+      throw new HttpError(400, 'bad_request', 'projectId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    }
+    const proj = ctx.store.getProject(body.projectId);
+    if (!proj) throw new HttpError(400, 'bad_request', `projectId: projet « ${body.projectId} » introuvable`);
+    projectId = body.projectId;
+    projectName = proj.name || body.projectId;
+  }
+  return {
+    name: body.name,
+    task: body.task,
+    members,
+    maxRounds,
+    ...(deliverable ? { deliverable } : {}),
+    ...(projectId ? { projectId, projectName } : {}),
+  };
 }
 
 function memberLabel(member) {
@@ -629,11 +650,20 @@ export function register(ctx) {
     const { res, body, ip } = c;
     const v = validateTeamPayload(ctx, body);
     const now = new Date().toISOString();
+    // si la salle est liée à un projet : snapshot du AGENTS.md du projet (comme le chat du
+    // projet auto) — startTeamRun le relit de toute façon depuis le disque à chaque run
+    let projectContext = '';
+    if (v.projectId) {
+      try {
+        projectContext = fs.readFileSync(path.join(config.homeDir, 'projects', v.projectId, 'AGENTS.md'), 'utf8');
+      } catch { /* AGENTS.md absent ou illisible : pas de contexte projet */ }
+    }
     const team = {
       id: randomUUID(),
       name: v.name,
       task: v.task,
       ...(v.deliverable ? { deliverable: v.deliverable } : {}),
+      ...(v.projectId ? { projectId: v.projectId, projectName: v.projectName, projectContext } : {}),
       members: v.members,
       maxRounds: v.maxRounds,
       status: 'idle',
