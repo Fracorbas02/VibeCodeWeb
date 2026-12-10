@@ -32,6 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
+import dns from 'node:dns';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -259,6 +260,77 @@ const trunc = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + `\n…[tronqu
 
 /* ================= Exécution type=http ================= */
 
+/* ---------- SSRF : denylist d'IPs (CWE-918, VULN-01) ----------
+ * Les outils http pouvant cibler n'importe quelle URL (templates {{param}} substitués
+ * à l'exécution), on résout le hostname à chaque appel et on refuse toute IP interne :
+ * loopback, RFC1918, CGNAT, link-local (169.254.0.0/16 = métadonnées cloud), etc.
+ * Le filtre s'applique aussi aux IP littérales (dns.lookup les retourne telles quelles)
+ * et aux IPv4 mappées en IPv6 (::ffff:a.b.c.d). */
+function ipv4ToLong(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const p = m.slice(1).map(Number);
+  if (p.some((n) => n > 255)) return null;
+  return (((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]) >>> 0);
+}
+
+// [base, masque] en notation "long" IPv4
+const BLOCKED_V4 = [
+  [0x00000000, 0xff000000], // 0.0.0.0/8 « this network »
+  [0x0a000000, 0xff000000], // 10.0.0.0/8 privée (RFC1918)
+  [0x64400000, 0xffc00000], // 100.64.0.0/10 CGNAT (RFC6598)
+  [0x7f000000, 0xff000000], // 127.0.0.0/8 loopback
+  [0xa9fe0000, 0xffff0000], // 169.254.0.0/16 link-local (métadonnées cloud 169.254.169.254)
+  [0xac100000, 0xfff00000], // 172.16.0.0/12 privée (RFC1918)
+  [0xc0000000, 0xffffff00], // 192.0.0.0/24 (IETF protocol assignments)
+  [0xc0000200, 0xffffff00], // 192.0.2.0/24 TEST-NET-1 (doc)
+  [0xc0a80000, 0xffff0000], // 192.168.0.0/16 privée (RFC1918)
+  [0xc6120000, 0xfffe0000], // 198.18.0.0/15 benchmark (RFC2544)
+  [0xc6336400, 0xffffff00], // 198.51.100.0/24 TEST-NET-2 (doc)
+  [0xcb007100, 0xffffff00], // 203.0.113.0/24 TEST-NET-3 (doc)
+  [0xe0000000, 0xf0000000], // 224.0.0.0/4 multicast
+  [0xf0000000, 0xf0000000], // 240.0.0.0/4 réservé (incl. 255.255.255.255)
+];
+
+export function isBlockedIp(ip) {
+  if (!ip) return true;
+  let s = String(ip).trim().toLowerCase();
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (mapped) s = mapped[1]; // IPv4 mappée IPv6
+  if (s.includes(':')) {
+    if (s === '::' || s === '::1') return true; // non spécifiée / loopback
+    const first = parseInt((s.split(':')[0] || '0'), 16);
+    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local (ULA)
+    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
+  }
+  const long = ipv4ToLong(s);
+  if (long === null) return true; // pas une IP valide → refuser par défaut
+  // comparaison en uint32 (>>> 0) : les constantes > 0x7fffffff sont signées négatives en int32 JS
+  return BLOCKED_V4.some(([base, mask]) => ((long & mask) >>> 0) === (base >>> 0));
+}
+
+// lookup custom pour http(s).request : résout puis refuse si une IP est interne.
+function safeLookup(hostname, options, callback) {
+  if (typeof options === 'function') { callback = options; options = {}; }
+  const all = Boolean(options && options.all);
+  dns.lookup(hostname, { all: true, family: (options && options.family) || 0, verbatim: true }, (err, addresses) => {
+    if (err) return callback(err);
+    const list = (Array.isArray(addresses) ? addresses : [addresses]).filter(Boolean);
+    if (!list.length) return callback(new Error(`résolution DNS vide pour « ${hostname} »`));
+    for (const a of list) {
+      if (isBlockedIp(a.address)) {
+        // message volontairement sans l'IP résolue (évite de fuiter la topologie interne dans les logs)
+        return callback(new Error(`SSRF bloqué : l'hôte « ${String(hostname).slice(0, 120)} » pointe vers une adresse interne non autorisée`));
+      }
+    }
+    if (all) return callback(null, list);
+    const first = list[0];
+    callback(null, first.address, first.family);
+  });
+}
+
 function callHttp(tool, args) {
   return new Promise((resolve) => {
     let urlStr;
@@ -295,6 +367,7 @@ function callHttp(tool, args) {
         method,
         headers,
         timeout: TIMEOUT_MS,
+        lookup: safeLookup, // CWE-918 : refuse la connexion si le hostname résout vers une IP interne
       },
       (res) => {
         const chunks = [];
