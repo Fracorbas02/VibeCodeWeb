@@ -68,6 +68,7 @@ import {
   sendJson,
   vibeHome,
   vibeBin,
+  parseToml,
 } from './mcp.js';
 import { RE_AGENT_ID } from './mistral.js';
 import { sanitizedChildEnv } from '../core/config.js';
@@ -312,7 +313,7 @@ function readTeamCollabSkill() {
   }
 }
 
-export function buildPrompt(team, label) {
+export function buildPrompt(team, label, roster) {
   // contexte du projet (AGENTS.md du dossier projet) injecté en tête de prompt
   const ctxBlock = typeof team.projectContext === 'string' && team.projectContext.trim()
     ? `Contexte du projet « ${team.projectName || 'projet'} » (AGENTS.md) :\n${team.projectContext}\n\n`
@@ -327,13 +328,18 @@ export function buildPrompt(team, label) {
   const membersLine = (team.members || [])
     .map((m) => `@${memberHandle(m)} (${memberLabel(m)})`)
     .join(', ');
+  // roster : chaque membre connaît les autres (handle + rôle/descrip­tion du profil)
+  const rosterBlock = typeof roster === 'string' && roster.trim()
+    ? `\n## Membres du groupe — tu les connais tous\n${roster}\n` +
+      `Pour adresser la parole à un membre (ex: @neo), écris @handle dans ta réponse ; il répondra juste après.\n\n`
+    : `Membres du projet : ${membersLine}. Pour adresser la parole à un membre, écris @handle dans ta réponse ; ce membre répondra juste après.\n\n`;
   return (
     ctxBlock +
     skillBlock +
     `Objectif du projet : ${team.task}\n` +
     (team.deliverable ? `Livrable attendu : ${team.deliverable}\n` : '') +
     `\nTranscript :\n${formatTranscript(team)}\n\n` +
-    `Membres du projet : ${membersLine}. Pour adresser la parole à un membre, écris @handle dans ta réponse ; ce membre répondra juste après.\n\n` +
+    rosterBlock +
     `Tu es ${label}, membre du projet. Contribue à l'objectif. ` +
     `Si le projet est terminé, termine ta réponse par [TERMINÉ].`
   );
@@ -498,8 +504,27 @@ export function register(ctx) {
    * transcript, on scanne ses @handle et on pousse les memberIndex dans la file (dedup, ordre
    * d'apparition). team.pendingMentions (handles des messages humains, persisté) initialise
    * la file au démarrage du run. */
+  // Roster du groupe : @handle — description du profil de chaque membre vibe
+  function buildRoster(team) {
+    return (team.members || []).map((m) => {
+      const handle = memberHandle(m);
+      let desc = '';
+      if (m.kind === 'vibe' && RE_ID.test(m.agent)) {
+        try {
+          const raw = fs.readFileSync(path.join(config.homeDir, 'profiles', m.agent, 'profile.toml'), 'utf8');
+          const doc = parseToml(raw);
+          if (typeof doc.description === 'string' && doc.description.trim()) {
+            desc = doc.description.trim().replace(/\s+/g, ' ').slice(0, 300);
+          }
+        } catch { /* pas de profil → pas de description */ }
+      }
+      return `- @${handle} — ${desc || memberLabel(m)}`;
+    }).join('\n');
+  }
+
   async function orchestrate(team, runId, run, ip) {
     const mentionQueue = run.mentionQueue;
+    const roster = buildRoster(team);
     // init de la file depuis team.pendingMentions (messages humains reçus hors run)
     if (Array.isArray(team.pendingMentions) && team.pendingMentions.length) {
       for (const h of team.pendingMentions) {
@@ -516,8 +541,8 @@ export function register(ctx) {
       const i = mentionQueue.length ? mentionQueue.shift() : (rr++ % team.members.length);
       const member = team.members[i];
       const label = memberLabel(member);
-      const prompt = buildPrompt(team, label);
-      hub.broadcast(team.id, 'team-member-start', { runId, memberIndex: i, label });
+      const prompt = buildPrompt(team, label, roster);
+      hub.broadcast(team.id, 'team-member-start', { runId, memberIndex: i, label, turn: turn + 1, maxRounds: team.maxRounds });
       let text;
       let ok = true;
       try {

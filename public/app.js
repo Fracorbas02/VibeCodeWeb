@@ -2505,25 +2505,19 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
 /* ---------- indicateur de travail membre + « écrit… » (addendum v6 §15.2) ----------
  * team-member-start → badge du membre en .working (texte ⟳) + #team-typing « <label> écrit… » ;
  * team-member-end → on retire tout. État tenu en local (dataset.label) : state reste read-only. */
-function setTeamMemberWorking(memberIndex, on, label) {
+function setTeamMemberWorking(memberIndex, on, label, turn, maxRounds) {
   const mv = byId('team-members-view');
   if (mv && typeof memberIndex === 'number' && memberIndex >= 0) {
     const b = mv.querySelector('.badge[data-member-index="' + memberIndex + '"]');
-    if (b) {
-      if (on) {
-        if (b.dataset.label === undefined) b.dataset.label = b.textContent;
-        b.classList.add('working');
-        b.textContent = '⟳';
-      } else {
-        b.classList.remove('working');
-        if (b.dataset.label !== undefined) { b.textContent = b.dataset.label; delete b.dataset.label; }
-      }
-    }
+    if (b) b.classList.toggle('working', on); // le nom reste affiché, seul le style pulse change
   }
   const tt = byId('team-typing');
   if (tt) {
     if (on) {
-      tt.textContent = (label || 'Un membre') + ' écrit…';
+      const round = Number.isInteger(turn) && Number.isInteger(maxRounds) && maxRounds > 0
+        ? 'Tour ' + turn + '/' + maxRounds + ' · '
+        : '';
+      tt.textContent = round + (label || 'Un membre') + ' écrit…';
       tt.hidden = false;
     } else {
       tt.hidden = true;
@@ -2535,10 +2529,7 @@ function setTeamMemberWorking(memberIndex, on, label) {
 function clearTeamWorking() {
   const mv = byId('team-members-view');
   if (mv) {
-    for (const b of mv.querySelectorAll('.badge.working')) {
-      b.classList.remove('working');
-      if (b.dataset.label !== undefined) { b.textContent = b.dataset.label; delete b.dataset.label; }
-    }
+    for (const b of mv.querySelectorAll('.badge.working')) b.classList.remove('working');
   }
   const tt = byId('team-typing');
   if (tt) { tt.hidden = true; tt.textContent = ''; }
@@ -2571,7 +2562,7 @@ function openTeamStream(id) {
   es.addEventListener('team-member-start', (ev) => {
     let d = null;
     try { d = JSON.parse(ev.data); } catch { return; }
-    setTeamMemberWorking(d && d.memberIndex, true, d && d.label);
+    setTeamMemberWorking(d && d.memberIndex, true, d && d.label, d && d.turn, d && d.maxRounds);
   });
   es.addEventListener('team-member-end', (ev) => {
     let d = null;

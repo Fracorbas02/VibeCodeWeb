@@ -1244,6 +1244,13 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
   background: rgba(242, 179, 77, 0.1);
   animation: blink 1.2s infinite; /* même blink que .st-running */
 }
+/* le nom du membre reste affiché ; un spinner animé s'ajoute après (police symboles) */
+.badge.working::after {
+  content: ' ⟳';
+  font-family: var(--font-sym);
+  display: inline-block;
+  animation: spin 1s linear infinite;
+}
 /* mentions @handle rendues dans le markdown (INLINE_RE §15.2) */
 .mention {
   color: var(--accent);
