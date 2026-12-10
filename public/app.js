@@ -124,6 +124,7 @@ const state = {
   currentTeamId: null,
   teamEs: null,
   teamKeys: new Set(),   // dédup des team-entry SSE
+  lastTeamMember: null,  // memberIndex du dernier orateur rendu (séparateur de tour)
   teamDetail: false,     // chat d'équipe « sobre » : false = on n'affiche que la réponse + la box
                          // « dernière action » ; true = on rend aussi les lignes pensée/outils
   subs: [],              // subagents de la session courante [{id,title,running,…}]
@@ -2447,6 +2448,7 @@ async function openTeam(id) {
   const tr = byId('team-transcript');
   tr.replaceChildren();
   state.teamKeys = new Set();
+  state.lastTeamMember = null;
   teamThoughtEls.clear(); // lignes de pensée live des membres (team-member-entry)
   teamMsgEls.clear();     // messages assistant partiels cumulés par id (team-member-entry)
   for (const te of t.transcript || []) renderTeamEntry(te);
@@ -2480,6 +2482,13 @@ function renderTeamEntry(te) {
   const key = [te.ts, te.memberIndex, te.label, String(te.text || '').length].join('|');
   if (state.teamKeys.has(key)) return;
   state.teamKeys.add(key);
+  // séparateur de tour : quand l'orateur change, une ligne discrète structure la conversation
+  if (state.lastTeamMember !== null && state.lastTeamMember !== te.memberIndex) {
+    const isNextYou = te.memberIndex === -1;
+    tr.appendChild(el('div', 'team-turn-sep',
+      isNextYou ? '— Vous intervenez —' : '— @' + String(te.label || 'membre') + ' prend la parole —'));
+  }
+  state.lastTeamMember = te.memberIndex;
   // memberIndex === -1 : message humain (POST /api/teams/:id/messages), pas un membre coloré
   const isYou = te.memberIndex === -1;
   const idx = isYou ? 0 : (te.memberIndex | 0) % 8;

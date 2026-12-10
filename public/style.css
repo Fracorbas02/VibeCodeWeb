@@ -1208,6 +1208,15 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
 .team-lastaction .la-icon { font-size: 12px; }
 .team-lastaction .la-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #team-detail-toggle.active { color: var(--accent); border-color: var(--accent-border); }
+/* séparateur de tour dans le transcript d'équipe (changement d'orateur) */
+.team-turn-sep {
+  text-align: center;
+  color: var(--fg-faint);
+  font-family: var(--mono);
+  font-size: 11px;
+  margin: 16px 0 12px;
+  user-select: none;
+}
 #team-transcript {
   height: calc(100vh - 340px);
   min-height: 260px;
