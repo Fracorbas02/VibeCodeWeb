@@ -1211,9 +1211,13 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
   border: none;
   border-left: 2px solid hsl(var(--member-hues) 70% 60%);
   padding-left: 14px;
+  position: relative; /* ancre du .msg-head absolu : le nom reste à côté DU message */
   overflow-wrap: anywhere;
 }
 .team-msg .role { color: hsl(var(--member-hues) 70% 72%); font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 12px; letter-spacing: 0.02em; }
+/* dans le transcript d'équipe, l'en-tête (rôle + heure) est en ligne au-dessus du
+   message, pas en absolu à gauche (sinon tous les noms s'empilent en haut de la vue) */
+.team-msg .msg-head { position: static; width: auto; flex-direction: row; align-items: baseline; gap: 8px; margin-bottom: 4px; }
 /* message humain (POST /api/teams/:id/messages) : accent de marque, pas une couleur de membre */
 .team-msg.you { border-left-color: var(--accent-border); }
 .team-msg.you .role { color: var(--accent); }
