@@ -69,7 +69,7 @@
           <ul id="agent-rail-bots" class="side-list"></ul>
         </section>
         <section class="side-section grow">
-          <div class="side-head"><span class="side-title">Salles (équipes)</span></div>
+          <div class="side-head"><span class="side-title">Salles (équipes)</span><button type="button" id="room-add-btn" class="side-add" title="Nouveau chat de groupe (hors projet)">+</button></div>
           <ul id="rooms-list" class="side-list"></ul>
         </section>
       </div>
@@ -133,6 +133,30 @@
               <div class="btn-row conv-actions">
                 <button type="submit" class="primary">Créer la conversation</button>
                 <button type="button" id="conv-cancel">Annuler</button>
+              </div>
+            </form>
+          </div>
+        </div>
+        <!-- modale « Nouvelle salle d'équipe » (hors projet) -->
+        <div id="room-modal" hidden>
+          <div id="room-modal-backdrop"></div>
+          <div id="room-modal-card" role="dialog" aria-modal="true" aria-label="Nouvelle salle d'équipe">
+            <div id="room-modal-head">
+              <div id="room-modal-title">Nouveau chat de groupe</div>
+              <button type="button" id="room-modal-close" title="Fermer (Échap)">×</button>
+            </div>
+            <form id="room-form">
+              <div class="form-grid">
+                <label for="room-name">Nom de la salle</label>
+                <input type="text" id="room-name" maxlength="80" required placeholder="ex. Veille sécurité, brainstorming…">
+                <label for="room-task">Contexte / consigne du groupe (optionnel)</label>
+                <textarea id="room-task" rows="4" maxlength="20000" placeholder="Ce texte est injecté à chaque tour à tous les membres de la salle…"></textarea>
+                <label>Membres</label>
+                <div id="room-members" class="member-picker"></div>
+              </div>
+              <div class="btn-row room-actions">
+                <button type="submit" class="primary">Créer la salle</button>
+                <button type="button" id="room-cancel">Annuler</button>
               </div>
             </form>
           </div>

@@ -465,7 +465,7 @@ function renderBotsSidebar() {
   const sorted = [...state.teams].sort((a, b) =>
     String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
   if (!sorted.length) {
-    ul.appendChild(el('li', 'empty', 'Aucune équipe pour l’instant — créez-en une depuis un projet.'));
+    ul.appendChild(el('li', 'empty', 'Aucune salle — créez un chat de groupe avec le « + ».'));
     return;
   }
   for (const t of sorted) {
@@ -756,6 +756,53 @@ function openConvModal() {
 function closeConvModal() {
   const modal = byId('conv-modal');
   if (modal) modal.hidden = true;
+}
+
+/* ---------- modale « Nouvelle salle d'équipe » (bouton « + » de la section Salles (équipes)
+ * de la sidebar Bots) : chat de groupe HORS projet — POST /api/teams sans projectId,
+ * donc aucun projectContext injecté (seuls le roster + la consigne de la salle le sont). */
+
+function openRoomModal() {
+  const modal = byId('room-modal');
+  if (!modal) return;
+  byId('room-form').reset();
+  fillProjectMembers('room-members', []);
+  modal.hidden = false;
+  const name = byId('room-name');
+  if (name) name.focus();
+}
+
+function closeRoomModal() {
+  const modal = byId('room-modal');
+  if (modal) modal.hidden = true;
+}
+
+async function onRoomSubmit(ev) {
+  ev.preventDefault();
+  const name = byId('room-name').value.trim();
+  if (!name) { banner('Le nom de la salle est requis.', true); return; }
+  const agents = checkedProfileMembers('room-members');
+  if (!agents.length) { banner('Sélectionnez au moins un agent.', true); return; }
+  // « task » est requis par l'API : consigne par défaut = discussion libre
+  let task = byId('room-task').value.trim();
+  if (!task) task = 'Discussion libre entre les membres de cette salle — aucune tâche imposée, échangez sur ce que vous voulez.';
+  try {
+    const data = await api('/api/teams', {
+      method: 'POST',
+      body: {
+        name,
+        task,
+        members: agents.map((agent) => ({ kind: 'vibe', agent })),
+        maxRounds: 6,
+      },
+    });
+    closeRoomModal();
+    await loadTeams(); // réaffiche aussi la sidebar Bots (renderProjectSidebar → renderBotsSidebar)
+    if (data && data.team) goToTeamRoom(data.team.id);
+    banner('Salle créée — discutez avec votre groupe d’agents.', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
 }
 
 /* ---------- modale « Nouveau projet » (bouton « + » de la section Projets de la sidebar) ----------
@@ -4141,6 +4188,8 @@ function wireEvents() {
     if (state.subModalId) closeSubagentModal();
     const convModal = byId('conv-modal');
     if (convModal && !convModal.hidden) closeConvModal();
+    const roomModal = byId('room-modal');
+    if (roomModal && !roomModal.hidden) closeRoomModal();
     const projectModal = byId('project-modal');
     if (projectModal && !projectModal.hidden) closeProjectModal();
     const agentModal = byId('agent-modal');
@@ -4197,6 +4246,17 @@ function wireEvents() {
   if (convBackdrop) convBackdrop.addEventListener('click', closeConvModal);
   const convCancel = byId('conv-cancel');
   if (convCancel) convCancel.addEventListener('click', closeConvModal);
+  // modale « Nouvelle salle d'équipe » (bouton « + » de la section Salles (équipes), sidebar Bots)
+  const roomAddBtn = byId('room-add-btn');
+  if (roomAddBtn) roomAddBtn.addEventListener('click', openRoomModal);
+  const roomForm = byId('room-form');
+  if (roomForm) roomForm.addEventListener('submit', onRoomSubmit);
+  const roomClose = byId('room-modal-close');
+  if (roomClose) roomClose.addEventListener('click', closeRoomModal);
+  const roomBackdrop = byId('room-modal-backdrop');
+  if (roomBackdrop) roomBackdrop.addEventListener('click', closeRoomModal);
+  const roomCancel = byId('room-cancel');
+  if (roomCancel) roomCancel.addEventListener('click', closeRoomModal);
   // modale « Nouveau projet » (bouton « + » de la section Projets de la sidebar) — le submit
   // de #project-form reste câblé plus haut sur onProjectSubmit (géré par le bloc C)
   const projectAddBtn = byId('project-add-btn');

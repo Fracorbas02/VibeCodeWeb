@@ -825,11 +825,12 @@ button.subagent-head {
 .sa-last { margin-top: 4px; font-family: var(--mono); font-size: 11.5px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- modales flottantes : détail d'un sous-agent + « Nouvelle conversation » ---------- */
-#subagent-modal, #conv-modal { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; }
+#subagent-modal, #conv-modal, #room-modal { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; }
 #conv-modal { z-index: 61; }
-#subagent-modal[hidden], #conv-modal[hidden] { display: none; }
-#subagent-modal-backdrop, #conv-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
-#subagent-modal-card, #conv-modal-card {
+#room-modal { z-index: 62; }
+#subagent-modal[hidden], #conv-modal[hidden], #room-modal[hidden] { display: none; }
+#subagent-modal-backdrop, #conv-modal-backdrop, #room-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
+#subagent-modal-card, #conv-modal-card, #room-modal-card {
   position: relative;
   width: min(880px, 94vw);
   max-height: 84vh;
@@ -842,22 +843,24 @@ button.subagent-head {
   overflow: hidden;
   clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
 }
-#conv-modal-card { width: min(560px, 94vw); }
-#subagent-modal-head, #conv-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
-#subagent-modal-title, #conv-modal-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
-#subagent-modal-close, #conv-modal-close {
+#conv-modal-card, #room-modal-card { width: min(560px, 94vw); }
+#subagent-modal-head, #conv-modal-head, #room-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+#subagent-modal-title, #conv-modal-title, #room-modal-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
+#subagent-modal-close, #conv-modal-close, #room-modal-close {
   flex: 0 0 auto;
   width: 28px; height: 28px;
   background: none; border: 1px solid var(--border); border-radius: 50%;
   color: var(--fg-dim); cursor: pointer; font-size: 14px; line-height: 1;
 }
-#subagent-modal-close:hover, #conv-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
+#subagent-modal-close:hover, #conv-modal-close:hover, #room-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
 /* formulaire de la modale « Nouvelle conversation » */
 #conv-form { overflow-y: auto; }
 #conv-form .check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--fg); margin: 3px 0; white-space: normal; }
 #conv-form .check input { width: auto; accent-color: var(--accent-strong); }
-#conv-form .form-grid { padding: 12px 14px; }
-#conv-form .btn-row.conv-actions { padding: 0 14px 14px; margin-top: 0; }
+#conv-form .form-grid, #room-form .form-grid { padding: 12px 14px; }
+#conv-form .btn-row.conv-actions, #room-form .btn-row.room-actions { padding: 0 14px 14px; margin-top: 0; }
+#room-form { overflow-y: auto; }
+#room-form textarea { resize: vertical; }
 #subagent-modal-meta {
   padding: 8px 14px;
   font-family: var(--mono); font-size: 11px; color: var(--fg-faint);
@@ -1403,5 +1406,5 @@ table.audit tr:last-child td { border-bottom: none; }
   .msg-head { width: 36px; }
   button, .side-list .session-item, .mode-opt { min-height: 40px; }
   .send-btn, .stop-btn { width: 42px; height: 42px; }
-  #subagent-modal-card, #conv-modal-card { width: min(94vw, 480px); }
+  #subagent-modal-card, #conv-modal-card, #room-modal-card { width: min(94vw, 480px); }
 }
