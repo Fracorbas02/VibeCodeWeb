@@ -10,14 +10,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
 import { sanitizedChildEnv } from './config.js';
+import { assertWorkdir, RE_ID } from './paths.js';
 import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
 const DETECT_TIMEOUT_MS = 8000;
 const SUBAGENT_POLL_MS = 2000;
+const NDJSON_MAX = 1024 * 1024; // M14 — plafond du buffer NDJSON en lecture (1 Mo)
 
 /* ================= Subagents (sessions filles du harness unified) =================
  * Les subagents spawnés (task / tools.agents.spawn) ont leur propre session sous
@@ -180,7 +181,9 @@ function entriesFromProjection(rec) {
 // Lit le journal d'une session unified, à partir d'un offset global en lignes.
 // Dédoublonne par id d'entrée dans le lot (un même id peut être réémis, on garde le dernier).
 export function readJournalEntries(subId, max = 50, fromLine = 0) {
-  const dir = path.join(UNIFIED_DIR, subId, 'journal');
+  // M1 — subId sert dans des path.join : on ne lit que des ids ^[A-Za-z0-9_-]{1,64}$
+  if (!subId || !RE_ID.test(String(subId))) return { entries: [], nextFrom: fromLine };
+  const dir = path.join(UNIFIED_DIR, String(subId), 'journal');
   let files = [];
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort(); } catch { return { entries: [], nextFrom: fromLine }; }
   const byKey = new Map(); // clé = entry.id ou position, ordre d'insertion conservé
@@ -208,21 +211,27 @@ export function readJournalEntries(subId, max = 50, fromLine = 0) {
 
 // parent_session_id porté par une session fille (listing-summary.json prioritaire)
 function readParentLink(id) {
+  // M1 — id utilisé dans des path.join : uniquement ^[A-Za-z0-9_-]{1,64}$
+  if (!id || !RE_ID.test(String(id))) return null;
+  const sid = String(id);
   try {
-    const ls = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, id, 'listing-summary.json'), 'utf8'));
+    const ls = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, sid, 'listing-summary.json'), 'utf8'));
     const md = (ls.entry && ls.entry.metadata) || {};
     const sess = (ls.entry && ls.entry.session) || {};
     return md.parent_session_id || sess.parentSessionId || null;
   } catch { /* pas de listing-summary */ }
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, id, 'meta.json'), 'utf8'));
+    const meta = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, sid, 'meta.json'), 'utf8'));
     return meta.parent_session_id || null;
   } catch { return null; }
 }
 
 // Infos d'un subagent : listing-summary.json (session.status, preview, metadata.cwd) + meta.json
 function readSubInfo(id) {
-  const dir = path.join(UNIFIED_DIR, id);
+  // M1 — id utilisé dans des path.join : uniquement ^[A-Za-z0-9_-]{1,64}$
+  if (!id || !RE_ID.test(String(id))) return null;
+  const sid = String(id);
+  const dir = path.join(UNIFIED_DIR, sid);
   let sess = null;
   let md = null;
   let meta = null;
@@ -253,7 +262,9 @@ function readSubInfo(id) {
 // Liste les sessions filles d'une session ACP (subagents), avec entrées récentes optionnelles.
 // Le lien parent est lu côté fils (parent_session_id), child_sessions du parent en complément.
 export function scanSubagents(parentSessionId, { withEntries = false, maxEntries = 50 } = {}) {
-  if (!parentSessionId) return [];
+  // M1 — parentSessionId sert dans des path.join : on ne scanne que des ids ^[A-Za-z0-9_-]{1,64}$
+  if (!parentSessionId || !RE_ID.test(String(parentSessionId))) return [];
+  const parentId = String(parentSessionId);
   let dirs = [];
   try {
     dirs = fs.readdirSync(UNIFIED_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
@@ -261,18 +272,20 @@ export function scanSubagents(parentSessionId, { withEntries = false, maxEntries
   const seen = new Set();
   const subs = [];
   const push = (id) => {
-    if (seen.has(id)) return;
-    seen.add(id);
-    const sub = readSubInfo(id);
+    const sid = String(id || '');
+    // M1 — child_sessions du meta.json est contrôlé par le fils : id validé avant tout path.join
+    if (!RE_ID.test(sid) || seen.has(sid)) return;
+    seen.add(sid);
+    const sub = readSubInfo(sid);
     if (sub) subs.push(sub);
   };
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, parentSessionId, 'meta.json'), 'utf8'));
+    const meta = JSON.parse(fs.readFileSync(path.join(UNIFIED_DIR, parentId, 'meta.json'), 'utf8'));
     for (const id of Array.isArray(meta.child_sessions) ? meta.child_sessions : []) push(id);
   } catch { /* parent sans meta */ }
   for (const id of dirs) {
-    if (id === parentSessionId || seen.has(id)) continue;
-    if (readParentLink(id) === parentSessionId) push(id);
+    if (id === parentId || seen.has(id)) continue;
+    if (readParentLink(id) === parentId) push(id);
   }
   subs.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
   if (withEntries) for (const sub of subs) sub.entries = readJournalEntries(sub.id, maxEntries).entries;
@@ -297,7 +310,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         resolve(false);
       }, DETECT_TIMEOUT_MS);
       if (typeof to.unref === 'function') to.unref();
-      child.stdout.on('data', (c) => { out += c.toString('utf8'); });
+      child.stdout.on('data', (c) => { if (out.length < STDERR_MAX) out += c.toString('utf8'); }); // M14 — buffer plafonné
       child.stderr.on('data', () => {});
       child.on('error', () => { clearTimeout(to); resolve(false); });
       child.on('close', (code) => { clearTimeout(to); resolve(code === 0 && /vibe/i.test(out)); });
@@ -383,13 +396,24 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       e.code = 'conflict';
       throw e;
     }
+    // M1 — vibeSessionId (reçu d'un run précédent / d'un restore) n'est JAMAIS un chemin :
+    // on ne l'utilise (session/load, path.join des subagents) que s'il matche ^[A-Za-z0-9_-]{1,64}$
+    if (session.vibeSessionId != null && session.vibeSessionId !== '' && !RE_ID.test(String(session.vibeSessionId))) {
+      const e = new Error('vibeSessionId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+      e.status = 400;
+      e.code = 'bad_request';
+      throw e;
+    }
+    // H1 — défense en profondeur : realpath(session.workdir) doit rester dans allowedDirs
+    // avant chaque spawn, sinon on refuse le run (le store a pu être altéré hors UI)
+    const workdirReal = assertWorkdir(config.allowedDirs, session.workdir);
     const runId = crypto.randomUUID();
     // §16.1.3 — premier run d'une session neuve : le prompt sera préfixé des skills préchargées
     // (capturé ici car session.vibeSessionId est renseigné juste après session/new)
     const firstRun = !session.vibeSessionId;
     const run = {
       child: null, sessionId: session.id, runId, acpSessionId: null,
-      stopRequested: false, timedOut: false, finished: false,
+      stopRequested: false, timedOut: false, finished: false, ndjsonOverflow: false,
       ip: opts.ip || '-', acc: new Map(), timer: null, notify: null,
       subTimer: null, subs: [], subLines: {},
     };
@@ -404,13 +428,13 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     let stderrBuf = '';
     let child;
     try {
-      child = spawn(config.acpBin, [], { cwd: session.workdir, env: sanitizedChildEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+      child = spawn(config.acpBin, [], { cwd: workdirReal, env: sanitizedChildEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (err) {
       finish(runId, 'error', err);
       throw err;
     }
     run.child = child;
-    logger.info('spawn', config.acpBin, '(acp, cwd=' + session.workdir + ')');
+    logger.info('spawn', config.acpBin, '(acp, cwd=' + workdirReal + ')');
 
     let nextId = 1;
     const pending = new Map();
@@ -515,9 +539,10 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       }
     }
 
-    const rl = readline.createInterface({ input: child.stdout });
-    rl.on('line', (line) => {
-      if (!line.trim()) return;
+    // M14 — lecture NDJSON bufferisée avec plafond (1 Mo) : un fils compromis ne peut pas faire
+    // grossir la mémoire du serveur avec une ligne sans fin → kill du fils + run en erreur
+    let ndjsonBuf = '';
+    const handleAcpLine = (line) => {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
       if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
@@ -539,6 +564,24 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         return;
       }
       if (msg.method === 'session/update') handleUpdate(msg.params);
+    };
+    child.stdout.on('data', (chunk) => {
+      ndjsonBuf += chunk.toString('utf8');
+      if (ndjsonBuf.length > NDJSON_MAX) {
+        run.ndjsonOverflow = true;
+        logger.warn('buffer NDJSON ACP > plafond (1 Mo), kill du fils', runId);
+        ndjsonBuf = '';
+        try { child.kill('SIGTERM'); } catch {}
+        const killer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, KILL_GRACE_MS);
+        if (typeof killer.unref === 'function') killer.unref();
+        return;
+      }
+      let idx;
+      while ((idx = ndjsonBuf.indexOf('\n')) >= 0) {
+        const line = ndjsonBuf.slice(0, idx);
+        ndjsonBuf = ndjsonBuf.slice(idx + 1);
+        if (line.trim()) handleAcpLine(line);
+      }
     });
     child.stderr.on('data', (c) => { if (stderrBuf.length < STDERR_MAX) stderrBuf += c.toString('utf8'); });
 
@@ -558,21 +601,26 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           resumed = true;
           replaying = true;
           try {
-            await request('session/load', { sessionId: session.vibeSessionId, cwd: session.workdir, mcpServers: [] });
+            await request('session/load', { sessionId: session.vibeSessionId, cwd: workdirReal, mcpServers: [] });
           } catch (e) {
             // session laissée ouverte/parked par un process précédent (session_busy) :
             // session/resume sait rattacher une session parked
             replaying = false;
             logger.warn('session/load a échoué (' + String(e.message || e).slice(0, 120) + ') — tentative session/resume…');
-            await request('session/resume', { sessionId: session.vibeSessionId, cwd: session.workdir });
+            await request('session/resume', { sessionId: session.vibeSessionId, cwd: workdirReal });
           }
           replaying = false;
           acpSessionId = session.vibeSessionId;
         } else {
-          const r = await request('session/new', { cwd: session.workdir, mcpServers: [] });
+          const r = await request('session/new', { cwd: workdirReal, mcpServers: [] });
           acpSessionId = r.sessionId;
         }
         run.acpSessionId = acpSessionId;
+        // M1 — on ne retiente/persiste que des ids sûrs : acpSessionId sert ensuite dans des
+        // path.join (scanSubagents, journaux) et comme clé ; hors ^[A-Za-z0-9_-]{1,64}$ → run en erreur
+        if (!RE_ID.test(String(acpSessionId || ''))) {
+          throw new Error('sessionId retourné par vibe-acp invalide (hors ^[A-Za-z0-9_-]{1,64}$)');
+        }
         // poll des subagents (sessions filles) pendant le run → SSE subagents/subagent-entry
         run.subTimer = setInterval(() => pollSubagents(session, run), SUBAGENT_POLL_MS);
         if (typeof run.subTimer.unref === 'function') run.subTimer.unref();
@@ -625,7 +673,15 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
 
     child.on('error', (err) => { finish(runId, 'error', err); });
     child.on('close', (code, signal) => {
-      if (!run.finished) finish(runId, run.stopRequested ? 'stopped' : (code === 0 ? 'done' : 'error'), null, code, signal);
+      if (!run.finished) {
+        // M14 — plafond NDJSON dépassé → état error explicite (avec le message)
+        finish(
+          runId,
+          run.ndjsonOverflow ? 'error' : (run.stopRequested ? 'stopped' : (code === 0 ? 'done' : 'error')),
+          run.ndjsonOverflow ? new Error('flux NDJSON trop volumineux (plafond 1 Mo dépassé)') : null,
+          code, signal
+        );
+      }
     });
 
     return runId;

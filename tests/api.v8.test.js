@@ -254,9 +254,9 @@ function serverEnv() {
 }
 
 // (re)démarre le process fils serveur (avec retry si le port est encore pris après un kill)
-async function spawnServer() {
+async function spawnServer(extraEnv = {}) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    server = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: serverEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    server = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: { ...serverEnv(), ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     // sortie du serveur conservée pour le debug des tests
     const srvLog = fs.createWriteStream(path.join(base, `server-${attempt}.log`));
     server.stdout.on('data', (d) => srvLog.write(d));
@@ -586,36 +586,18 @@ test('import de session : roundtrip export JSON → import (nouvel id, entries c
   assert.equal((await api('POST', '/api/sessions/import', { entries: 'x' })).status, 400); // entries non tableau
 });
 
-test('skills sync : clone git local (file://) → skills copiées, doublon sauté, urls http/credentials refusées', async () => {
-  const repo = path.join(base, 'skills-repo');
-  fs.mkdirSync(path.join(repo, 'skills', 'demo-skill'), { recursive: true });
-  fs.writeFileSync(
-    path.join(repo, 'skills', 'demo-skill', 'SKILL.md'),
-    '---\nname: demo-skill\ndescription: skill de demo\n---\n\n# Demo\n'
-  );
-  execFileSync('git', ['init', '-q'], { cwd: repo });
-  execFileSync('git', ['add', '-A'], { cwd: repo });
-  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init'], { cwd: repo });
-
-  const r = await api('POST', '/api/skills/sync', { url: 'file://' + repo });
-  assert.equal(r.status, 201);
-  assert.ok(r.json.names.includes('demo-skill'));
-  assert.ok(fs.existsSync(path.join(vibeHomeDir, '.vibe', 'skills', 'demo-skill', 'SKILL.md')));
-  const list = await api('GET', '/api/skills');
-  assert.ok(list.json.skills.some((s) => s.name === 'demo-skill'));
-  const detail = await api('GET', '/api/skills/demo-skill');
-  assert.match(detail.json.skill.content, /# Demo/);
-
-  // re-sync : rien de nouveau, le nom existant est sauté (jamais écrasé)
-  const r2 = await api('POST', '/api/skills/sync', { url: 'file://' + repo });
-  assert.equal(r2.status, 201);
-  assert.equal(r2.json.synced, 0);
-  assert.ok(r2.json.skipped >= 1);
-
-  // urls refusées
+test('skills sync (M2 §43) : https: uniquement — file://, http://, credentials et cibles internes (SSRF) refusés', async () => {
+  // M2 : file: supprimé (clone de dépôts locaux interdit), http: interdit, credentials interdits
+  assert.equal((await api('POST', '/api/skills/sync', { url: 'file:///tmp/x.git' })).status, 400);
   assert.equal((await api('POST', '/api/skills/sync', { url: 'http://example.com/x.git' })).status, 400);
   assert.equal((await api('POST', '/api/skills/sync', { url: 'https://user:pass@github.com/x/y.git' })).status, 400);
   assert.equal((await api('POST', '/api/skills/sync', { url: 'pas une url' })).status, 400);
+  // SSRF : hôtes résolvant vers l'interne refusés (littéraux IP privés inclus)
+  for (const u of ['https://127.0.0.1/x.git', 'https://localhost/x.git', 'https://[::1]/x.git', 'https://169.254.169.254/x.git', 'https://[64:ff9b::1]/x.git', 'https://100.64.0.1/x.git']) {
+    const r = await api('POST', '/api/skills/sync', { url: u });
+    assert.equal(r.status, 400, u + ' → 400 attendu, reçu ' + r.status);
+    assert.equal(r.json.error, 'ssrf_blocked');
+  }
 });
 
 test('gateway Telegram : polling → run vibe → sendMessage, mapping persisté 0600, audit sans token', async () => {
@@ -922,8 +904,14 @@ test('gateway WhatsApp : handshake webhook + POST webhook → run vibe → Graph
   assert.equal(st.json.whatsapp.configured, true);
   assert.equal(st.json.whatsapp.webhook, true);
 
-  // handshake GET : mauvais secret → 403 ; bon secret + mauvais verify_token → 403 ; tout bon → 200 challenge
   const wh = (secret, q) => fetch(`${BASE}/api/gateway/whatsapp/webhook/${secret}${q}`).then((r) => r.text().then((t) => ({ status: r.status, text: t })));
+  // B5 (§43) : tant que la plateforme est désactivée, le webhook répond 404 (même avec le bon secret)
+  assert.equal((await wh(WA_SECRET, '?hub.mode=subscribe&hub.verify_token=' + WA_VERIFY + '&hub.challenge=abc')).status, 404);
+  assert.equal((await api('POST', `/api/gateway/whatsapp/webhook/${WA_SECRET}`, { entry: [] }, { auth: false, xw: false })).status, 404);
+  // active la plateforme pour la suite
+  assert.equal((await api('POST', '/api/gateway/whatsapp/toggle', { enabled: true })).status, 200);
+
+  // handshake GET : mauvais secret → 403 ; bon secret + mauvais verify_token → 403 ; tout bon → 200 challenge
   assert.equal((await wh('mauvais', '?hub.mode=subscribe&hub.verify_token=' + WA_VERIFY + '&hub.challenge=abc')).status, 403);
   assert.equal((await wh(WA_SECRET, '?hub.mode=subscribe&hub.verify_token=mauvais&hub.challenge=abc')).status, 403);
   const okHs = await wh(WA_SECRET, `?hub.mode=subscribe&hub.verify_token=${WA_VERIFY}&hub.challenge=challenge-xyz`);
@@ -1851,4 +1839,104 @@ test('tools install : purge du cache descripteurs MCP « vibecodeweb-tools » (l
   assert.ok(r.json.cachePurged >= 1, 'cachePurged >= 1: ' + JSON.stringify(r.json));
   assert.ok(!fs.existsSync(mine), 'entrée vibecodeweb-tools purgée');
   assert.ok(fs.existsSync(other), 'entrée étrangère (graphify) conservée');
+});
+
+/* ---------- v8 §43 : hardening sécurité (audit) — régressions ---------- */
+
+test('B10 : GET /api/meta n’expose plus homeDir ni allowedDirs', async () => {
+  const m = await api('GET', '/api/meta');
+  assert.equal(m.status, 200);
+  assert.equal(m.json.homeDir, undefined);
+  assert.equal(m.json.allowedDirs, undefined);
+  assert.ok(m.json.version, 'le reste du meta est intact');
+});
+
+test('B9 : création de session — modèle hors whitelist → 400', async () => {
+  assert.equal((await api('POST', '/api/sessions', { title: 'x', model: 'bad model!!' })).status, 400);
+  assert.equal((await api('POST', '/api/sessions', { title: 'x', model: 'm'.repeat(65) })).status, 400);
+  const ok = await api('POST', '/api/sessions', { title: 'x', model: 'mistral-large-4-0' });
+  assert.equal(ok.status, 201);
+  await api('DELETE', `/api/sessions/${ok.json.session.id}`);
+});
+
+test('B1 : pièce jointe de session — segments en dotfile (.git/hooks/…) refusés', async () => {
+  const s = await api('POST', '/api/sessions', { title: 'b1' });
+  const sid = s.json.session.id;
+  assert.equal((await api('POST', `/api/sessions/${sid}/attachments`, { name: '.git/hooks/x', content: 'x' })).status, 400);
+  assert.equal((await api('POST', `/api/sessions/${sid}/attachments`, { name: 'sous/.env', content: 'x' })).status, 400);
+  assert.equal((await api('POST', `/api/sessions/${sid}/attachments`, { name: 'note.txt', content: 'ok' })).status, 200);
+  await api('DELETE', `/api/sessions/${sid}`);
+});
+
+test('M9 : le bundle de backup masque les headers sensibles des outils custom', async () => {
+  const c = await api('POST', '/api/tools', {
+    name: 'vcw_sectest',
+    description: 'outil de test masquage',
+    type: 'http',
+    http: { method: 'GET', url: 'https://api.example.com/x', headers: { Authorization: 'Bearer topsecret-xyz', 'X-Api-Key': 'key-abc-123' } },
+    params: { type: 'object', properties: {} },
+  });
+  assert.equal(c.status, 201);
+  const ex = await api('GET', '/api/backup/export');
+  assert.equal(ex.status, 200);
+  assert.ok(!ex.text.includes('topsecret-xyz'), 'Bearer non exporté');
+  assert.ok(!ex.text.includes('key-abc-123'), 'api key non exportée');
+  assert.ok(ex.text.includes('vcw_sectest'), 'le nom de l’outil reste présent');
+  await api('DELETE', '/api/tools/vcw_sectest');
+});
+
+test('M3 : pièce jointe d’équipe — traversée ../ refusée par le contrôle realpath', async () => {
+  const adir = path.join(vibeHomeDir, '.vibe', 'agents');
+  fs.mkdirSync(adir, { recursive: true });
+  for (const a of ['agentA', 'agentB']) fs.writeFileSync(path.join(adir, a + '.toml'), '[agent]\nagent_type = "agent"\n', { mode: 0o600 });
+  const created = await api('POST', '/api/teams', { name: 'Salle M3', task: 't', members: [{ kind: 'vibe', agent: 'agentA' }], maxRounds: 1 });
+  const tid = created.json.team.id;
+  const bad = await api('POST', `/api/teams/${tid}/messages`, { text: 'x', attachments: [{ name: '../evil.txt', content: 'x' }] });
+  assert.equal(bad.status, 400, 'traversée refusée');
+  assert.ok(!fs.existsSync(path.join(base, 'evil.txt')), 'aucune écriture hors du workdir');
+  await api('DELETE', `/api/teams/${tid}`);
+});
+
+test('M10/M11 : CLI — exports en 0600, http non-loopback refusé', async () => {
+  const s = await api('POST', '/api/sessions', { title: 'cli-sec' });
+  const sid = s.json.session.id;
+  const f = path.join(base, 'export-sec.json');
+  const ex = await cli(['sessions', 'export', sid, f]);
+  assert.equal(ex.code, 0, ex.err);
+  assert.equal(fs.statSync(f).mode & 0o777, 0o600, 'export CLI en 0600');
+  const bad = await cli(['health'], { VIBECODEWEB_URL: 'http://example.com' });
+  assert.equal(bad.code, 2);
+  assert.match(bad.err, /https/i);
+  const okLocal = await cli(['health'], { VIBECODEWEB_URL: 'http://127.0.0.1:' + PORT });
+  assert.equal(okLocal.code, 0, 'http loopback autorisé');
+  await api('DELETE', `/api/sessions/${sid}`);
+});
+
+test('H2 : allowlist gateway VIBECODEWEB_GATEWAY_ALLOWED_CHATS — room hors liste ignorée (audit denied, aucun run)', async () => {
+  // reboot du serveur AVEC l'allowlist (room 424242 autorisée seulement)
+  try { server.kill('SIGKILL'); } catch { /* ignore */ }
+  await new Promise((r) => setTimeout(r, 400));
+  await spawnServer({ VIBECODEWEB_GATEWAY_ALLOWED_CHATS: 'telegram:424242' });
+
+  // room listée → message accepté → run → pong
+  const before = tgSent.length;
+  await api('POST', '/api/gateway/telegram/test', { chatId: '424242', text: 'allowé' });
+  let deadline = Date.now() + 20_000;
+  while (tgSent.length <= before && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(tgSent.length > before, 'room autorisée : run exécuté');
+  assert.match(String(tgSent[tgSent.length - 1].text), /pong\(allowé\)/);
+
+  // room NON listée → ignorée : pas de sendMessage, audit gateway.message.denied, contenu jamais loggué
+  const before2 = tgSent.length;
+  await api('POST', '/api/gateway/telegram/test', { chatId: '666666', text: 'refusé-secret' });
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(tgSent.length, before2, 'aucun run pour la room non listée');
+  const raw = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(raw.includes('gateway.message.denied'), 'audit denied présent');
+  assert.ok(!raw.includes('refusé-secret'), 'contenu du message refusé jamais loggué');
+
+  // retour à un serveur sans allowlist pour la suite de la suite
+  try { server.kill('SIGKILL'); } catch { /* ignore */ }
+  await new Promise((r) => setTimeout(r, 400));
+  await spawnServer();
 });

@@ -38,6 +38,19 @@
  *   POST   /api/gateway/:platform/test   {chatId, text, label?} → 202 { enqueued:true, queueDepth }
  *   POST   /api/gateway/:platform/send   {chatId, text} → 200 { ok:true } (push direct, sans run ; 503 si
  *        la plateforme n'est pas configurée)
+ *
+ * Sécurité des entrants (audit v8/security-hardening) :
+ *   - H2 : VIBECODEWEB_GATEWAY_ALLOWED_CHATS = CSV "platform:roomId,..." (ex. "telegram:-1001234,discord:123456789").
+ *     Définie non vide → tout message entrant (poll Telegram/Discord/Slack + webhook WhatsApp) venant d'une room
+ *     hors liste est ignoré (warn sans contenu ; pas de ensureRoom, pas de run, pas de réponse, pas de commande bot) ;
+ *     vide → toutes les rooms sont acceptées + warning au démarrage « gateway ouverte à toutes les rooms ».
+ *   - M8 (DoS) : file par room plafonnée à 5 (au-delà le plus ancien est jeté + warn) ; min 3 s entre deux runs
+ *     d'une même room (drain différé par timer) ; webhook WhatsApp rate-limité par IP en mémoire (30 req/min → 429).
+ *   - B5 : webhook WhatsApp → 404 si la plateforme est désactivée (gateway.json whatsapp.enabled === false).
+ *   - M7 : si VIBECODEWEB_WHATSAPP_APP_SECRET est défini, le POST webhook exige un header
+ *     X-Hub-Signature-256: sha256=<HMAC-SHA256(body)> valide (comparaison en temps constant). Limitation : le core
+ *     consomme le body avant dispatch (pas de body brut dans le wrapper) → HMAC calculé sur JSON.stringify(body)
+ *     (JSON compact envoyé par Meta = octets identiques en pratique) ; req.rawBody utilisé en priorité si exposé.
  */
 
 import fs from 'node:fs';
@@ -56,6 +69,10 @@ const DC_TEXT_MAX = 2000; // limite Discord
 const HTTP_TIMEOUT_MS = 30_000;
 const MAX_CAPTURE = 1_000_000;
 const DC_CHANNEL_CACHE_MS = 60_000;
+const MAX_QUEUE_PER_ROOM = 5; // M8 — plafond de la file par room (au-delà, le plus ancien est jeté + warn)
+const MIN_RUN_INTERVAL_MS = 3_000; // M8 — délai minimum entre deux runs d'une même room
+const WA_WEBHOOK_RL_WINDOW_MS = 60_000; // M8 — fenêtre du rate-limit webhook WhatsApp par IP
+const WA_WEBHOOK_RL_MAX = 30; // M8 — 30 requêtes/min/IP sur le webhook WhatsApp → 429 au-delà
 
 /* ================= Persistance data/gateway.json (0600, atomique) ================= */
 
@@ -511,8 +528,9 @@ export function register(ctx) {
   // --- WhatsApp Business Cloud API (webhook entrant + réponses Graph API) ---
   // Les messages entrants arrivent UNIQUEMENT par webhook (Meta ne propose pas de polling) :
   //   GET  /api/gateway/whatsapp/webhook/<secret>?hub.mode=subscribe&hub.verify_token=<env>&hub.challenge=…
-  //   POST /api/gateway/whatsapp/webhook/<secret>  (body signé par Meta ; le secret du path + le
-  //        verify_token protègent l'endpoint — comparaison en temps constant)
+  //   POST /api/gateway/whatsapp/webhook/<secret>  (secret du path + verify_token comparés en temps constant ;
+  //        404 si la plateforme est désactivée (B5) ; rate-limité 30 req/min/IP → 429 (M8) ; si
+  //        VIBECODEWEB_WHATSAPP_APP_SECRET est défini, X-Hub-Signature-256 exigé (M7))
   //Réponses : POST <base>/<phone_number_id>/messages (Bearer WHATSAPP_ACCESS_TOKEN).
   platforms.whatsapp = (() => {
     const key = 'whatsapp';
@@ -600,6 +618,34 @@ export function register(ctx) {
 
   const queues = new Map(); // `${pf}:${roomId}` -> string[] (en mémoire, jamais loggué)
   const draining = new Set();
+  const lastRunAt = new Map(); // M8 — `${pf}:${roomId}` -> ts du dernier startRun (rate-limit par room)
+  const pendingDrain = new Map(); // M8 — `${pf}:${roomId}` -> timer de drain différé (rate-limit par room)
+
+  /* ---------- H2 — allowlist des expéditeurs : VIBECODEWEB_GATEWAY_ALLOWED_CHATS ---------- */
+  // CSV "platform:roomId,..." (ex. "telegram:-1001234,discord:123456789"). Non vide : seules ces rooms
+  // déclenchent quoi que ce soit (message ou commande bot) ; les autres sont ignorées (warn sans contenu,
+  // pas de ensureRoom, pas de run, pas de réponse). Vide : toutes les rooms sont acceptées (warning au boot).
+  const allowedChats = new Set();
+  {
+    const csv = String(process.env.VIBECODEWEB_GATEWAY_ALLOWED_CHATS || '').trim();
+    for (const part of csv ? csv.split(',') : []) {
+      const entry = part.trim();
+      if (!entry) continue;
+      const sep = entry.indexOf(':');
+      const p = sep > 0 ? entry.slice(0, sep).trim().toLowerCase() : '';
+      const r = sep > 0 ? entry.slice(sep + 1).trim() : '';
+      if (!PLATFORM_KEYS.includes(p) || !r) {
+        // on ne logue que la longueur : une entrée invalide vient de l'env et ne doit jamais fuiter
+        logger.warn(`gateway: entrée VIBECODEWEB_GATEWAY_ALLOWED_CHATS invalide ignorée (attendu "platform:roomId", ${entry.length} car.)`);
+        continue;
+      }
+      allowedChats.add(`${p}:${r}`);
+    }
+  }
+  const allowlistOn = allowedChats.size > 0;
+  function isRoomAllowed(pf, roomId) {
+    return !allowlistOn || allowedChats.has(`${pf.key}:${String(roomId)}`);
+  }
 
   function roomForSession(sessionId) {
     for (const pf of Object.values(platforms)) {
@@ -662,6 +708,11 @@ export function register(ctx) {
   function enqueue(pf, roomId, text) {
     const k = `${pf.key}:${roomId}`;
     const q = queues.get(k) || [];
+    // M8 — plafond de file par room : au-delà, le plus ancien est jeté (+ warn, jamais de contenu)
+    while (q.length >= MAX_QUEUE_PER_ROOM) {
+      q.shift();
+      logger.warn(`gateway ${pf.key}: file de la room ${roomId} pleine (${MAX_QUEUE_PER_ROOM}) — message le plus ancien jeté`);
+    }
     q.push(text);
     queues.set(k, q);
     return q.length;
@@ -678,10 +729,24 @@ export function register(ctx) {
       if (!session) return;
       if (ctx.vibe.hasActiveRun(session)) return; // le hook onRunFinished relancera drain
       const q = queues.get(k) || [];
+      if (!q.length) { queues.delete(k); return; }
+      // M8 — rate-limit par room : au moins MIN_RUN_INTERVAL_MS entre deux runs ; sinon drain différé
+      const wait = MIN_RUN_INTERVAL_MS - (Date.now() - (lastRunAt.get(k) || 0));
+      if (wait > 0) {
+        if (!pendingDrain.has(k)) {
+          const t = setTimeout(() => {
+            pendingDrain.delete(k);
+            drain(pf, roomId).catch(() => {});
+          }, wait);
+          if (typeof t.unref === 'function') t.unref();
+          pendingDrain.set(k, t);
+        }
+        return;
+      }
       const text = q.shift();
-      if (text === undefined) return;
       if (q.length) queues.set(k, q);
       else queues.delete(k);
+      lastRunAt.set(k, Date.now());
       try {
         await ctx.vibe.startRun(session, text, { ip: pf.key, gateway: pf.key });
         auditCall(ctx, pf.key, 'gateway.message', roomId, `len:${text.length}`); // jamais le contenu
@@ -820,6 +885,13 @@ export function register(ctx) {
 
   async function handleIncoming(pf, inc) {
     if (!pf.validateRoomId(inc.roomId)) return;
+    // H2 — allowlist des expéditeurs : room hors liste → ignorée (warn sans contenu ; pas de ensureRoom,
+    // pas de run, pas de réponse, et les commandes bot ne sont pas traitées non plus)
+    if (!isRoomAllowed(pf, inc.roomId)) {
+      logger.warn(`gateway ${pf.key}: message entrant ignoré — room ${inc.roomId} non autorisée (VIBECODEWEB_GATEWAY_ALLOWED_CHATS)`);
+      auditCall(ctx, pf.key, 'gateway.message.denied', `${pf.key}:${inc.roomId}`, 'not-allowed'); // jamais de contenu
+      return;
+    }
     const rawText = String(inc.text || '');
     if (rawText.trim().startsWith('/')) {
       // commande bot (pas de run) — détectée ici pour toutes les plateformes
@@ -895,6 +967,9 @@ export function register(ctx) {
         `gateway ${pf.key}: ${pf.configured ? `configurée (poll ${pollSec}s, enabled=${store.data[pf.key].enabled}, rooms=${Object.keys(store.data[pf.key].chats).length})` : 'non configurée (token absent ou base invalide)'}`
       );
     }
+    // H2 — état de l'allowlist des expéditeurs au démarrage
+    if (allowlistOn) logger.info(`gateway: allowlist expéditeurs active — ${allowedChats.size} room(s) autorisée(s) (VIBECODEWEB_GATEWAY_ALLOWED_CHATS)`);
+    else logger.warn('gateway: VIBECODEWEB_GATEWAY_ALLOWED_CHATS vide — gateway ouverte à toutes les rooms (tout chat peut déclencher un run)');
   }
 
   /* ---------- Routes ---------- */
@@ -954,7 +1029,11 @@ export function register(ctx) {
     if (!chats[chatId]) throw new HttpError(404, 'not_found', 'room non mappée');
     const sessionId = chats[chatId].sessionId;
     delete chats[chatId];
-    queues.delete(`${pf.key}:${chatId}`);
+    const qk = `${pf.key}:${chatId}`;
+    queues.delete(qk);
+    const pd = pendingDrain.get(qk); // M8 — annule aussi un drain différé (rate-limit room)
+    if (pd) { clearTimeout(pd); pendingDrain.delete(qk); }
+    lastRunAt.delete(qk);
     store.persist();
     auditCall(ctx, c.ip, 'gateway.chat.unlink', `${pf.key}:${chatId}`, sessionId);
     sendJson(c.res, 200, { ok: true });
@@ -1001,11 +1080,69 @@ export function register(ctx) {
     return crypto.timingSafeEqual(ha, hb);
   };
 
+  // M7 — App Secret de l'app Meta (OPTIONNEL) : si défini, le POST webhook doit porter un header
+  // X-Hub-Signature-256: sha256=<hex> valide (HMAC-SHA256 du body, comparaison en temps constant → 403 sinon).
+  // Ne jamais logger ce secret ni la signature.
+  const waAppSecret = String(process.env.VIBECODEWEB_WHATSAPP_APP_SECRET || process.env.WHATSAPP_APP_SECRET || '');
+
+  /* M8 — rate-limit du webhook WhatsApp par IP (map mémoire, fenêtre glissante 60 s) : 30 req/min → 429. */
+  const waWebhookHits = new Map(); // ip -> timestamps des requêtes dans la fenêtre
+  function waWebhookRateLimited(ip) {
+    const now = Date.now();
+    const key = String(ip || '-');
+    const arr = (waWebhookHits.get(key) || []).filter((t) => now - t < WA_WEBHOOK_RL_WINDOW_MS);
+    if (arr.length >= WA_WEBHOOK_RL_MAX) { waWebhookHits.set(key, arr); return true; }
+    arr.push(now);
+    waWebhookHits.set(key, arr);
+    if (waWebhookHits.size > 10_000) { // balayage lazy anti-fuite mémoire (clés mortes)
+      for (const [k, v] of waWebhookHits) {
+        if (!v.length || now - v[v.length - 1] >= WA_WEBHOOK_RL_WINDOW_MS) waWebhookHits.delete(k);
+      }
+    }
+    return false;
+  }
+
+  /* M7 — vérification de X-Hub-Signature-256 (jamais de log du secret ni de la signature).
+   * LIMITATION : le core (src/core/httpd.js, parseJsonBody) consomme le flux req AVANT de dispatcher la
+   * route et ne conserve pas le buffer brut — le wrapper ne reçoit que le body parsé. On calcule donc le
+   * HMAC sur req.rawBody s'il est exposé (core futur), sinon sur JSON.stringify(body) : re-sérialisation
+   * canonique qui, pour le JSON compact envoyé par Meta, redonne les octets signés. Toute divergence →
+   * rejet (fail-closed) : un body signé dont la re-sérialisation différerait ne passerait pas. */
+  function verifyHubSignature(req, body) {
+    if (!waAppSecret) return true; // secret non configuré → vérification désactivée (rétro-compatible)
+    const sig = String((req && req.headers && req.headers['x-hub-signature-256']) || '');
+    const m = /^sha256=([0-9a-f]{64})$/i.exec(sig);
+    if (!m) return false;
+    let raw;
+    if (req && req.rawBody !== undefined && req.rawBody !== null) {
+      raw = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from(String(req.rawBody), 'utf8');
+    } else {
+      raw = Buffer.from(JSON.stringify(body === undefined ? {} : body), 'utf8');
+    }
+    const expectedHex = crypto.createHmac('sha256', waAppSecret).update(raw).digest('hex');
+    // hachage des deux hex (longueur fixe) puis timingSafeEqual → comparaison en temps constant
+    const ha = crypto.createHash('sha256').update(expectedHex).digest();
+    const hb = crypto.createHash('sha256').update(m[1].toLowerCase()).digest();
+    return crypto.timingSafeEqual(ha, hb);
+  }
+
   ctx.app.get('/api/gateway/whatsapp/webhook/:secret', async (c) => {
     const { res, params, query, ip } = c;
+    // M8 — rate-limit par IP (30 req/min) → 429
+    if (waWebhookRateLimited(ip)) {
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'rate_limited');
+      sendJson(res, 429, { error: 'rate_limited', message: `trop de requêtes (max ${WA_WEBHOOK_RL_MAX} req/min/IP)` });
+      return;
+    }
     if (!secretEq(params.secret, waWebhookSecret)) {
       auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'forbidden');
       sendJson(res, 403, { error: 'forbidden', message: 'secret invalide' });
+      return;
+    }
+    // B5 — plateforme whatsapp désactivée → le webhook n'existe pas (404)
+    if (!store.data.whatsapp.enabled) {
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'disabled');
+      sendJson(res, 404, { error: 'not_found', message: 'webhook whatsapp désactivé (plateforme off)' });
       return;
     }
     if (query['hub.mode'] === 'subscribe' && secretEq(query['hub.verify_token'], waVerifyToken)) {
@@ -1019,15 +1156,33 @@ export function register(ctx) {
   });
 
   ctx.app.post('/api/gateway/whatsapp/webhook/:secret', async (c) => {
-    const { res, params, body, ip } = c;
+    const { res, params, body, req, ip } = c;
+    // M8 — rate-limit par IP (map mémoire, 30 req/min) → 429
+    if (waWebhookRateLimited(ip)) {
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'rate_limited');
+      sendJson(res, 429, { error: 'rate_limited', message: `trop de requêtes (max ${WA_WEBHOOK_RL_MAX} req/min/IP)` });
+      return;
+    }
     if (!secretEq(params.secret, waWebhookSecret)) {
       auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'forbidden');
       sendJson(res, 403, { error: 'forbidden', message: 'secret invalide' });
       return;
     }
+    // B5 — plateforme whatsapp désactivée → 404 (aucun traitement, même avec le bon secret de path)
+    if (!store.data.whatsapp.enabled) {
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'disabled');
+      sendJson(res, 404, { error: 'not_found', message: 'webhook whatsapp désactivé (plateforme off)' });
+      return;
+    }
     const pf = platforms.whatsapp;
     if (!pf.configured) {
       sendJson(res, 503, { error: 'not_configured', message: 'WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID non configurés' });
+      return;
+    }
+    // M7 — App Secret défini → X-Hub-Signature-256 exigée (fail-closed, comparaison en temps constant)
+    if (!verifyHubSignature(req, body)) {
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'bad_signature');
+      sendJson(res, 403, { error: 'forbidden', message: 'signature X-Hub-Signature-256 absente ou invalide' });
       return;
     }
     let n = 0;

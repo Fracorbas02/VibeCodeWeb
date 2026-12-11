@@ -1,5 +1,6 @@
 // src/core/httpd.js — mini-routeur (get/post/put/patch/delete, params :id), parse JSON body (max 1 MiB, 413),
-// headers de sécurité sur CHAQUE réponse (§5.6), statiques sûrs depuis public/ (§5.7), 404/500 JSON pour /api.
+// headers de sécurité sur CHAQUE réponse (§5.6 + B11 HSTS en https), statiques sûrs depuis public/ (§5.7),
+// 404/500 JSON pour /api, M12 clientIp (X-Forwarded-For si trustProxy), H3 rate-limit global Bearer (429).
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -34,6 +35,86 @@ const CONTENT_TYPES = {
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
 };
+
+/* ---------- M12 (IP client) / B11 (https) / H3 (rate-limit global Bearer) ---------- */
+
+function envBool(name) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return false;
+  return ['true', '1', 'yes', 'on'].includes(String(raw).toLowerCase());
+}
+
+// Normalisation IPv6 : « [::1]:8080 » → « ::1 », « ::ffff:1.2.3.4 » → « 1.2.3.4 » (IPv4 mappée)
+function normalizeIp(ip) {
+  let s = String(ip || '').trim();
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  if (s.toLowerCase().startsWith('::ffff:') && s.slice(7).includes('.')) s = s.slice(7);
+  return s;
+}
+
+// M12 — IP du client : si trustProxy, X-Forwarded-For est honoré et on prend la DERNIÈRE
+// entrée (celle ajoutée par notre proxy de confiance) ; sinon IP de la socket. IPv6 normalisée.
+export function clientIp(req, trustProxy = false) {
+  let ip = '';
+  if (trustProxy) {
+    const xff = String((req.headers && req.headers['x-forwarded-for']) || '');
+    const last = xff.split(',').map((s) => s.trim()).filter(Boolean).pop();
+    if (last) ip = last;
+  }
+  if (!ip) ip = (req.socket && req.socket.remoteAddress) || '';
+  return normalizeIp(ip) || '-';
+}
+
+// B11 — la requête est-elle en https ? TLS direct, ou x-forwarded-proto=https derrière proxy de confiance
+function isHttpsRequest(req, trustProxy) {
+  if (req.socket && req.socket.encrypted) return true;
+  if (trustProxy) {
+    const proto = String((req.headers && req.headers['x-forwarded-proto']) || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return proto === 'https';
+  }
+  return false;
+}
+
+// H3 — rate-limit global des échecs Bearer par IP : 20 échecs / 60 s → 429 + Retry-After
+// sur toutes les routes /api (appliqué avant routage, donc aussi sur les routes features)
+const BEARER_WINDOW_MS = 60_000;
+const BEARER_MAX_FAILURES = 20;
+const bearerFails = new Map(); // ip -> number[] (timestamps des échecs dans la fenêtre)
+
+function pruneBearerFails(now) {
+  for (const [k, v] of bearerFails) {
+    const f = v.filter((t) => now - t < BEARER_WINDOW_MS);
+    if (f.length) bearerFails.set(k, f);
+    else bearerFails.delete(k);
+  }
+}
+
+// nettoyage périodique de la map mémoire (unref : ne maintient pas le process en vie)
+const bearerSweeper = setInterval(() => pruneBearerFails(Date.now()), BEARER_WINDOW_MS);
+if (typeof bearerSweeper.unref === 'function') bearerSweeper.unref();
+
+// appelé par auth.js à chaque échec de vérification du header Bearer
+export function noteBearerFailure(ip) {
+  const now = Date.now();
+  const key = ip || '-';
+  const arr = (bearerFails.get(key) || []).filter((t) => now - t < BEARER_WINDOW_MS);
+  arr.push(now);
+  bearerFails.set(key, arr);
+  if (bearerFails.size > 1000) pruneBearerFails(now); // borne mémoire
+}
+
+// secondes à attendre avant de réessayer (Retry-After), 0 si l'IP n'est pas limitée
+export function bearerRetryAfter(ip) {
+  const now = Date.now();
+  const arr = (bearerFails.get(ip || '-') || []).filter((t) => now - t < BEARER_WINDOW_MS);
+  if (arr.length >= BEARER_MAX_FAILURES) {
+    return Math.max(1, Math.ceil((arr[0] + BEARER_WINDOW_MS - now) / 1000));
+  }
+  return 0;
+}
 
 export class HttpError extends Error {
   constructor(status, code, message) {
@@ -110,7 +191,10 @@ function readBody(req) {
   });
 }
 
-export function createApp({ publicDir, logger }) {
+export function createApp({ publicDir, logger, trustProxy } = {}) {
+  // trustProxy non passé en option → lu depuis l'env (VIBECODEWEB_TRUST_PROXY ; le .env a déjà
+  // été chargé dans process.env par loadConfig avant createApp dans server.js)
+  const tp = trustProxy !== undefined ? Boolean(trustProxy) : envBool('VIBECODEWEB_TRUST_PROXY');
   const routes = [];
   let publicDirReal = null;
   try {
@@ -214,17 +298,35 @@ export function createApp({ publicDir, logger }) {
         headers = rest[0];
       }
       const merged = { ...(headers || {}), ...SECURITY_HEADERS }; // les headers de sécurité gagnent toujours
+      // B11 — HSTS uniquement si la requête est en https (TLS direct ou x-forwarded-proto=https via proxy de confiance)
+      if (isHttpsRequest(req, tp)) {
+        merged['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
+      }
       const args = statusMessage !== undefined ? [status, statusMessage, merged] : [status, merged];
       return origWriteHead(...args);
     };
 
-    const ip = req.socket.remoteAddress || '-';
+    const ip = clientIp(req, tp); // M12 — IP client (X-Forwarded-For si trustProxy, IPv6 normalisée)
     try {
       const u = new URL(req.url, 'http://localhost');
       const pathname = u.pathname;
       const query = Object.fromEntries(u.searchParams.entries());
 
       if (pathname === '/api' || pathname.startsWith('/api/')) {
+        // H3 — rate-limit global des échecs Bearer par IP : au-delà de 20 échecs / 60 s,
+        // toute requête /api de cette IP reçoit 429 + Retry-After (avant même le routage)
+        const retryAfter = bearerRetryAfter(ip);
+        if (retryAfter > 0) {
+          req.resume(); // draine le corps non lu
+          httpError(
+            res,
+            429,
+            'rate_limited',
+            `trop d'échecs Bearer (${BEARER_MAX_FAILURES} / 60 s / IP) — réessayez dans ${retryAfter} s`,
+            { 'Retry-After': String(retryAfter) }
+          );
+          return;
+        }
         const body = await parseJsonBody(req);
         for (const r of routes) {
           if (r.method !== req.method) continue;
@@ -252,7 +354,11 @@ export function createApp({ publicDir, logger }) {
             ) {
               // HttpError du core ou erreur duck-typée {status, code} (ex. lancée par une feature)
               // 413 : le corps n'a pas été consommé entièrement → on ferme la connexion
-              const extra = err.code === 'too_large' ? { Connection: 'close' } : {};
+              // (err.headers éventuels, ex. Retry-After d'un rate-limit, sont propagés)
+              const extra = {
+                ...(err.code === 'too_large' ? { Connection: 'close' } : {}),
+                ...(err.headers && typeof err.headers === 'object' ? err.headers : {}),
+              };
               httpError(res, err.status, err.code, err.message, extra);
             } else {
               logger.error('erreur handler', r.method, r.pattern, err && err.stack ? err.stack : err);
@@ -278,7 +384,10 @@ export function createApp({ publicDir, logger }) {
     } catch (err) {
       try {
         if (err instanceof HttpError || (err && typeof err.status === 'number' && typeof err.code === 'string')) {
-          const extra = err.code === 'too_large' ? { Connection: 'close' } : {};
+          const extra = {
+            ...(err.code === 'too_large' ? { Connection: 'close' } : {}),
+            ...(err.headers && typeof err.headers === 'object' ? err.headers : {}),
+          };
           httpError(res, err.status, err.code, err.message, extra);
         } else {
           logger.error('erreur requête', err && err.stack ? err.stack : err);

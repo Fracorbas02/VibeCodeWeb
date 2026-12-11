@@ -16,7 +16,8 @@
  *   tools/list (tools enabled, nom vcw_<name>, inputSchema = params),
  *   tools/call {name, arguments} → exécution avec substitution {{param}} :
  *     - type http    → requête node http/https (url http(s) obligatoire, timeout 30 s,
- *                      headers/body templatisés) ;
+ *                      body templatisé — JAMAIS les en-têtes : toute valeur de header
+ *                      contenant « {{ » fait rejeter l'appel) ;
  *     - type command → substitution shell-safe (valeur entre single quotes, '
  *                      échappé en '\'' ) puis spawn('sh', ['-c', cmd]), cwd = homeDir
  *                      (VIBECODEWEB_HOME_DIR ou ~/.vibecodeweb), timeout 30 s.
@@ -32,6 +33,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import dns from 'node:dns';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -94,8 +96,16 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu). */
 const RE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
+const MAX_FILE_BYTES = 5 * 1024 * 1024; // B7 : plafond absolu de lecture d'un fichier (5 Mo)
+
+// Lecture texte plafonnée : statSync D'ABORD, refuse tout fichier > 5 Mo avant de le lire,
+// puis tronque à `max` caractères (les appels sur un dossier ou un fichier illisible → '').
 function readTextSafe(file, max = MAX_TEXT) {
-  try { return fs.readFileSync(file, 'utf8').slice(0, max); } catch { return ''; }
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > MAX_FILE_BYTES) return '';
+    return fs.readFileSync(file, 'utf8').slice(0, max);
+  } catch { return ''; }
 }
 
 function nativeSessionsSearch(args) {
@@ -874,9 +884,12 @@ const trunc = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + `\n…[tronqu
 /* ---------- SSRF : denylist d'IPs (CWE-918, VULN-01) ----------
  * Les outils http pouvant cibler n'importe quelle URL (templates {{param}} substitués
  * à l'exécution), on résout le hostname à chaque appel et on refuse toute IP interne :
- * loopback, RFC1918, CGNAT, link-local (169.254.0.0/16 = métadonnées cloud), etc.
- * Le filtre s'applique aussi aux IP littérales (dns.lookup les retourne telles quelles)
- * et aux IPv4 mappées en IPv6 (::ffff:a.b.c.d). */
+ * loopback, RFC1918, CGNAT (100.64.0.0/10), 0.0.0.0/8, link-local (169.254.0.0/16 =
+ * métadonnées cloud), NAT64 (64:ff9b::/96), etc.
+ * Le filtre s'applique aussi aux IP littérales (dns.lookup les retourne telles quelles),
+ * aux IPv4 mappées en IPv6 (::ffff:0.0.0.0/96, toutes formes d'écriture — dépliées puis
+ * soumises à la denylist IPv4) et aux IPv4-compatibles (::/96) ; une IPv6 illisible est
+ * refusée par défaut. */
 function ipv4ToLong(ip) {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
   if (!m) return null;
@@ -903,23 +916,65 @@ const BLOCKED_V4 = [
   [0xf0000000, 0xf0000000], // 240.0.0.0/4 réservé (incl. 255.255.255.255)
 ];
 
+// IPv6 (avec ou sans IPv4 embarquée, zone % ignorée) → tableau de 8 hextets, ou null si illisible
+function ipv6ToHextets(ip) {
+  let s = String(ip).trim().toLowerCase();
+  const pct = s.indexOf('%');
+  if (pct >= 0) s = s.slice(0, pct); // zone/scope (ex. fe80::1%eth0)
+  let v4 = null;
+  const m = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s); // IPv4 embarquée en fin d'adresse
+  if (m) {
+    const long = ipv4ToLong(m[2]);
+    if (long === null) return null;
+    v4 = [(long >>> 16) & 0xffff, long & 0xffff];
+    s = m[1] + '0:0';
+  }
+  if (!/^[0-9a-f:]+$/.test(s)) return null;
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side) =>
+    side === '' ? [] : side.split(':').map((h) => (/^[0-9a-f]{1,4}$/.test(h) ? parseInt(h, 16) : -1));
+  const head = parseSide(halves[0]);
+  const tail = halves.length === 2 ? parseSide(halves[1]) : [];
+  if (head.includes(-1) || tail.includes(-1)) return null;
+  let groups;
+  if (halves.length === 2) {
+    const fill = 8 - head.length - tail.length;
+    if (fill < 1) return null; // « :: » doit représenter au moins un hextet
+    groups = [...head, ...new Array(fill).fill(0), ...tail];
+  } else {
+    if (head.length !== 8) return null;
+    groups = head;
+  }
+  if (v4) { groups[6] = v4[0]; groups[7] = v4[1]; }
+  return groups;
+}
+
+// comparaison en uint32 (>>> 0) : les constantes > 0x7fffffff sont signées négatives en int32 JS
+const isBlockedV4Long = (long) => BLOCKED_V4.some(([base, mask]) => ((long & mask) >>> 0) === (base >>> 0));
+
 export function isBlockedIp(ip) {
   if (!ip) return true;
-  let s = String(ip).trim().toLowerCase();
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
-  if (mapped) s = mapped[1]; // IPv4 mappée IPv6
+  const s = String(ip).trim().toLowerCase();
   if (s.includes(':')) {
-    if (s === '::' || s === '::1') return true; // non spécifiée / loopback
-    const first = parseInt((s.split(':')[0] || '0'), 16);
-    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local (ULA)
-    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    const g = ipv6ToHextets(s);
+    if (!g) return true; // IPv6 illisible → refuser par défaut
+    if (g.every((h) => h === 0)) return true; // :: non spécifiée
+    if (g.slice(0, 7).every((h) => h === 0) && g[7] === 1) return true; // ::1 loopback
+    // ::ffff:0.0.0.0/96 (IPv4 mappée, toutes formes d'écriture) → dépliée puis denylist IPv4
+    if (g.slice(0, 5).every((h) => h === 0) && g[5] === 0xffff) return isBlockedV4Long(((g[6] << 16) | g[7]) >>> 0);
+    // ::/96 (IPv4-compatible, déprécié) → idem (:: et ::1 déjà traités ci-dessus)
+    if (g.slice(0, 6).every((h) => h === 0)) return isBlockedV4Long(((g[6] << 16) | g[7]) >>> 0);
+    // 64:ff9b::/96 — préfixe NAT64 (Well-Known Prefix, RFC 6052) : refuse tout le /96
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return true;
+    if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local (ULA)
+    if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     return false;
   }
   const long = ipv4ToLong(s);
   if (long === null) return true; // pas une IP valide → refuser par défaut
-  // comparaison en uint32 (>>> 0) : les constantes > 0x7fffffff sont signées négatives en int32 JS
-  return BLOCKED_V4.some(([base, mask]) => ((long & mask) >>> 0) === (base >>> 0));
+  return isBlockedV4Long(long);
 }
 
 // lookup custom pour http(s).request : résout puis refuse si une IP est interne.
@@ -956,10 +1011,27 @@ function callHttp(tool, args) {
       return;
     }
     const u = new URL(urlStr);
+    // B4 : une IP littérale peut court-circuiter le lookup custom (Node ne passe pas
+    // les littéraux par dns.lookup) → contrôle direct de l'hôte AVANT la requête
+    const hostLit = u.hostname.replace(/^\[(.*)\]$/, '$1'); // littéral [IPv6] → IPv6
+    if (net.isIP(hostLit) !== 0 && isBlockedIp(hostLit)) {
+      resolve({ isError: true, text: trunc(`SSRF bloqué : l'hôte « ${u.hostname.slice(0, 120)} » est une adresse interne non autorisée`) });
+      return;
+    }
     const method = String(tool.http.method || 'GET').toUpperCase();
     const headers = {};
     for (const [k, v] of Object.entries(tool.http.headers || {})) {
-      headers[k] = substPlain(String(v), args);
+      const raw = String(v);
+      // M13 : JAMAIS de substitution {{param}} dans une valeur d'en-tête HTTP — si le
+      // template en contient une, l'appel est rejeté (un en-tête ne dépend pas des arguments).
+      if (raw.includes('{{')) {
+        resolve({
+          isError: true,
+          text: trunc(`en-tête « ${String(k).slice(0, 60)} » refusé : la substitution {{param}} est interdite dans les valeurs d'en-têtes HTTP`),
+        });
+        return;
+      }
+      headers[k] = raw;
     }
     let body;
     if (tool.http.body !== undefined) {

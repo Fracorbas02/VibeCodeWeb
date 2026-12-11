@@ -17,14 +17,21 @@
  *
  * Sécurité : bundle ≤ 1 MiB (cap httpd), format vérifié, ids RE_ID, segments de chemins validés
  * (pas de « .. »), realpath + préfixe avant chaque écriture, fichiers écrits en 0600 atomique,
- * plafonds (50 profils, 100 fichiers/profil, 200 ko/fichier, 1000 sessions, 200 skills, 100 agents),
- * audit avec compteurs uniquement (jamais de contenu).
+ * plafonds (50 profils, 100 fichiers/profil, 200 ko/fichier, 1000 sessions, 500 équipes/jobs,
+ * 200 skills, 100 agents), audit avec compteurs uniquement (jamais de contenu).
+ * H1 — validateBundle REVALIDE chaque entité restaurée comme à la création : workdir de chaque
+ * session/job via checkWorkdir (realpath + préfixe strict dans allowedDirs, src/core/paths.js),
+ * agent/profil/projet via RE_ID + existence sur disque, vibeSessionId via RE_ID. Bundle
+ * invalide → HttpError 400 : un restore ne peut pas installer un workdir hors sandbox.
+ * M9 — l'export masque les valeurs des headers d'outils custom sensibles (même regex/masque
+ * que publicTool de src/features/tools.js) : aucun secret dans un bundle exporté.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, vibeHome } from './mcp.js';
+import { checkWorkdir } from '../core/paths.js';
 
 const FORMAT = 'vibecodeweb-backup';
 const BUNDLE_VERSION = 1;
@@ -35,9 +42,14 @@ const MAX = {
   sessions: 1000,
   teams: 500,
   projects: 500,
+  cronJobs: 500,
   skills: 200,
   agents: 100,
 };
+// M9 — même masque que publicTool (src/features/tools.js) : /authorization|api[-_]?key|token|
+// secret|password|credential/i (+ cookie/auth de tools.js) → valeur remplacée par MASKED
+const RE_SECRET_HDR = /authorization|api[-_]?key|token|secret|password|credential|cookie|proxy-authorization|auth/i;
+const MASKED = '••••••';
 const RE_SEGMENT = /^[A-Za-z0-9_.-]{1,80}$/;
 const DATA_FILES = ['sessions.json', 'teams.json', 'projects.json', 'settings.json', 'tools.json', 'cron.json', 'kanban.json', 'gateway.json'];
 
@@ -162,6 +174,27 @@ function listVibeAgents(ctx) {
   return out;
 }
 
+// M9 — masque les headers sensibles des outils custom dans un bundle exporté
+// (même traitement que publicTool de src/features/tools.js : la valeur est remplacée,
+// jamais exportée en clair). Copie défensive : le store parsé n'est pas muté.
+function maskSecretHeaders(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) out[k] = RE_SECRET_HDR.test(k) ? MASKED : String(v);
+  return out;
+}
+
+function maskToolsSecrets(toolsData) {
+  if (!toolsData || typeof toolsData !== 'object') return toolsData;
+  const arr = Array.isArray(toolsData) ? toolsData : Array.isArray(toolsData.tools) ? toolsData.tools : null;
+  if (!arr) return toolsData;
+  const masked = arr.map((t) => {
+    if (!t || typeof t !== 'object' || !t.http || typeof t.http !== 'object' ||
+        !t.http.headers || typeof t.http.headers !== 'object' || Array.isArray(t.http.headers)) return t;
+    return { ...t, http: { ...t.http, headers: maskSecretHeaders(t.http.headers) } };
+  });
+  return Array.isArray(toolsData) ? masked : { ...toolsData, tools: masked };
+}
+
 function buildBundle(ctx) {
   const dir = dataDir(ctx);
   const data = {};
@@ -169,6 +202,8 @@ function buildBundle(ctx) {
     const parsed = readJsonSafe(path.join(dir, f));
     if (parsed !== null) data[f.replace(/\.json$/, '')] = parsed;
   }
+  // M9 — jamais de secret (headers d'outils) dans l'export
+  if (data.tools !== undefined) data.tools = maskToolsSecrets(data.tools);
   let appVersion = '';
   try {
     appVersion = JSON.parse(fs.readFileSync(path.join(ctx.config.projectRoot, 'package.json'), 'utf8')).version || '';
@@ -187,7 +222,103 @@ function buildBundle(ctx) {
 
 /* ================= validation / restore ================= */
 
-function validateBundle(b) {
+/**
+ * H1 — Revalidation de CHAQUE entité restaurée « comme à la création » : un bundle restore ne
+ * doit pas pouvoir installer un workdir hors des racines autorisées (checkWorkdir : realpath +
+ * préfixe strict dans allowedDirs) ni des références (agent / profil / projet) inexistantes sur
+ * ce serveur, ni un vibeSessionId qui ne soit pas un id sûr (M1 : il sert ensuite dans des
+ * path.join côté vibe-acp). Toute entité invalide → HttpError 400 (bundle rejeté).
+ * Les workdir validés sont normalisés en realpath dans le bundle retenu.
+ */
+function revalidateDataEntities(data, ctx) {
+  const cfg = (ctx && ctx.config) || {};
+  const homeDir = cfg.homeDir;
+  const allowedDirs = Array.isArray(cfg.allowedDirs) ? cfg.allowedDirs : [];
+  if (typeof homeDir !== 'string' || !allowedDirs.length) {
+    throw new HttpError(500, 'internal', 'config serveur indisponible pour la revalidation du bundle');
+  }
+  const profilesRoot = path.join(homeDir, 'profiles');
+  const projectsRoot = path.join(homeDir, 'projects');
+  const agentsRoot = path.join(vibeHome(), '.vibe', 'agents');
+  const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+  const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+  // RE_ID testé AVANT tout path.join (court-circuit &&) : aucune traversée possible
+  const isProfile = (name) => typeof name === 'string' && RE_ID.test(name) && isFile(path.join(profilesRoot, name, 'profile.toml'));
+  const isProject = (id) => typeof id === 'string' && RE_ID.test(id) && isDir(path.join(projectsRoot, id));
+  // agent = ~/.vibe/agents/<agent>.toml (comme teams.js) ou profil adossé profiles/<agent>/profile.toml
+  const isAgent = (name) => typeof name === 'string' && RE_ID.test(name) &&
+    (isFile(path.join(agentsRoot, `${name}.toml`)) || isFile(path.join(profilesRoot, name, 'profile.toml')));
+  const workdirReal = (owner, w) => {
+    const r = checkWorkdir(allowedDirs, w);
+    if (r.error) throw new HttpError(400, 'bad_request', `${owner}: workdir refusé — ${r.error}`);
+    return r.real;
+  };
+  const refField = (owner, obj, field, check, what) => {
+    const v = obj[field];
+    if (v === undefined || v === null || v === '') return;
+    if (typeof v !== 'string' || !RE_ID.test(v) || !check(v)) {
+      throw new HttpError(400, 'bad_request', `${owner}: ${field} invalide ou ${what} inconnu sur ce serveur`);
+    }
+  };
+  const sessionIdField = (owner, obj) => {
+    const v = obj.vibeSessionId;
+    if (v === undefined || v === null || v === '') return;
+    if (typeof v !== 'string' || !RE_ID.test(v)) {
+      throw new HttpError(400, 'bad_request', `${owner}: vibeSessionId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)`);
+    }
+  };
+  const asArray = (v, key) => (Array.isArray(v) ? v : v && Array.isArray(v[key]) ? v[key] : null);
+
+  const sessions = asArray(data.sessions, 'sessions');
+  if (sessions) {
+    for (const s of sessions) {
+      if (typeof s.workdir !== 'string' || !s.workdir.trim()) {
+        throw new HttpError(400, 'bad_request', 'data.sessions: workdir requis (chaîne non vide)');
+      }
+      s.workdir = workdirReal('data.sessions', s.workdir); // normalisé en realpath
+      refField('data.sessions', s, 'agent', isAgent, 'agent');
+      refField('data.sessions', s, 'profile', isProfile, 'profil');
+      refField('data.sessions', s, 'projectId', isProject, 'projet');
+      sessionIdField('data.sessions', s);
+    }
+  }
+
+  const teams = asArray(data.teams, 'teams');
+  if (teams) {
+    for (const t of teams) {
+      if (t.members !== undefined) {
+        if (!Array.isArray(t.members)) throw new HttpError(400, 'bad_request', 'data.teams: members doit être un tableau');
+        t.members.forEach((m, i) => {
+          const owner = `data.teams: members[${i}]`;
+          if (!m || typeof m !== 'object' || Array.isArray(m)) {
+            throw new HttpError(400, 'bad_request', `${owner} doit être un objet`);
+          }
+          refField(owner, m, 'agent', isAgent, 'agent');
+          sessionIdField(owner, m);
+        });
+      }
+      refField('data.teams', t, 'projectId', isProject, 'projet');
+    }
+  }
+
+  const jobs = asArray(data.cron, 'jobs');
+  if (jobs) {
+    if (jobs.length > MAX.cronJobs) throw new HttpError(400, 'bad_request', `trop de jobs cron (> ${MAX.cronJobs})`);
+    for (const j of jobs) {
+      const owner = 'data.cron';
+      if (!j || typeof j !== 'object' || Array.isArray(j) || typeof j.id !== 'string' || !RE_ID.test(j.id)) {
+        throw new HttpError(400, 'bad_request', `${owner}: chaque job doit avoir un id valide`);
+      }
+      refField(owner, j, 'profile', isProfile, 'profil');
+      refField(owner, j, 'projectId', isProject, 'projet');
+      refField(owner, j, 'agent', isAgent, 'agent');
+      if (typeof j.workdir === 'string' && j.workdir.trim()) j.workdir = workdirReal(owner, j.workdir);
+      sessionIdField(owner, j);
+    }
+  }
+}
+
+function validateBundle(b, ctx) {
   if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'bad_request', 'bundle objet requis');
   if (b.format !== FORMAT) throw new HttpError(400, 'bad_request', `format invalide (attendu "${FORMAT}")`);
   if (!Number.isInteger(b.version) || b.version > BUNDLE_VERSION) throw new HttpError(400, 'bad_request', 'version de bundle non supportée');
@@ -245,6 +376,8 @@ function validateBundle(b) {
       out.vibeAgents.push(a);
     }
   }
+  // H1 — revalidation « comme à la création » de chaque entité (workdir/agent/profil/projet)
+  revalidateDataEntities(out.data, ctx);
   return out;
 }
 
@@ -267,7 +400,7 @@ export function register(ctx) {
 
   // POST /api/backup/restore — réécrit les fichiers (atomique 0600) + upsert le store en mémoire
   ctx.app.post('/api/backup/restore', wrap(ctx, 'POST', '/api/backup/restore', async (c) => {
-    const v = validateBundle(c.body);
+    const v = validateBundle(c.body, ctx); // H1 : revalidation complète (workdir sandbox, ids, existence)
     const dir = dataDir(ctx);
     const restored = { dataFiles: 0, sessions: 0, teams: 0, projects: 0, profiles: 0, skills: 0, vibeAgents: 0 };
 

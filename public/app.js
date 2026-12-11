@@ -4209,7 +4209,8 @@ function renderMeta() {
   };
   add('Version VibeCodeWeb', m.version);
   add('Version de vibe', m.vibeVersion);
-  add('Dossier home (workdir auto)', m.homeDir);
+  // B10 (§43) : /api/meta n'expose plus homeDir (cartographie du FS) — « — » si absent
+  add('Dossier home (workdir auto)', m.homeDir || '—');
   add('Modèle effectif', eff.model);
   add('Agent effectif', eff.agent || 'aucun');
   add('Approbation effective', eff.approval);
@@ -4222,7 +4223,12 @@ function renderMeta() {
   box.appendChild(pol);
   const dirs = el('div', 'badge-row');
   dirs.appendChild(el('span', 'dim', 'Répertoires autorisés : '));
-  for (const d of m.allowedDirs || []) dirs.appendChild(el('span', 'badge dir', d));
+  // B10 (§43) : allowedDirs n'est plus exposé par /api/meta
+  if (Array.isArray(m.allowedDirs) && m.allowedDirs.length) {
+    for (const d of m.allowedDirs) dirs.appendChild(el('span', 'badge dir', d));
+  } else {
+    dirs.appendChild(el('span', 'dim', 'non exposés par le serveur (renforcé §43)'));
+  }
   box.appendChild(dirs);
   const models = el('div', 'badge-row');
   models.appendChild(el('span', 'dim', 'Modèles disponibles : '));

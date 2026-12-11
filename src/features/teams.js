@@ -767,13 +767,32 @@ export function register(ctx) {
     }
     if (typeof content !== 'string' || !content.length) throw new HttpError(400, 'bad_request', 'attachments[].content requis (chaîne non vide)');
     if (content.length > MAX_TEAM_ATTACH_CONTENT) throw new HttpError(400, 'bad_request', `pièce jointe trop grande (> ${MAX_TEAM_ATTACH_CONTENT} car.)`);
-    const root = fs.realpathSync(teamWorkdirRoot(team));
-    const target = path.join(root, ...segments);
-    if (target !== root && !target.startsWith(root + path.sep)) {
-      throw new HttpError(400, 'bad_request', 'name hors du workdir de la salle');
+    // M3 — vrai contrôle realpath (et plus un simple startsWith lexical) : realpathSync du
+    // parent + realpathSync de la cible si elle existe, préfixe STRICT sur le realpath du
+    // workdir de la salle — comme la route /api/sessions/:id/attachments de server.js.
+    // Un symlink posé dans la salle vers l'extérieur est ainsi détecté et refusé.
+    const rootReal = fs.realpathSync(teamWorkdirRoot(team));
+    const underRoot = (real) => real === rootReal || real.startsWith(rootReal + path.sep);
+    const target = path.join(rootReal, ...segments);
+    fs.mkdirSync(path.dirname(target), { recursive: true }); // parents manquants (segments validés : jamais de « .. »)
+    let parentReal;
+    try {
+      parentReal = fs.realpathSync(path.dirname(target));
+    } catch {
+      throw new HttpError(400, 'bad_request', 'répertoire parent illisible dans le workdir de la salle');
     }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    const tmp = target + '.tmp-' + randomUUID();
+    if (!underRoot(parentReal)) {
+      throw new HttpError(400, 'bad_request', 'name hors du workdir de la salle (lien symbolique)');
+    }
+    let targetReal = null;
+    try {
+      targetReal = fs.realpathSync(target);
+    } catch { /* cible inexistante : elle sera créée ci-dessous */ }
+    if (targetReal && !underRoot(targetReal)) {
+      throw new HttpError(400, 'bad_request', 'name hors du workdir de la salle (lien symbolique)');
+    }
+    // écriture atomique : tmp 0600 dans le parent résolu + rename, puis chmod 0600 sur la cible
+    const tmp = path.join(parentReal, `.${segments[segments.length - 1]}.tmp-${randomUUID()}`);
     fs.writeFileSync(tmp, content, { mode: 0o600 });
     fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, target);

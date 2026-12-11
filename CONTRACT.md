@@ -1460,3 +1460,52 @@ Icônes = **symboles monochromes uniquement** (pas d'emoji) dans toute l'UI ajou
 
 - **Modifiés** : `public/index.html`, `public/style.css`, `public/app.js`, `tests/v8.test.js`.
 - Vérification : suite complète → **70 tests, 0 fail** (test de garde §42 inclus).
+
+## 43. Addendum v8 §43 — Durcissement sécurité (suite à l'audit complet, 5 sous-agents)
+
+Rapport d'audit : 0 CRITIQUE, 3 HAUTE, 14 MOYENNE, 19 BASSE. Corrections intégrées (branche
+`v8/security-hardening`) :
+
+- **H1** — `src/features/backup.js` : le restore revalide chaque entité comme à la création
+  (workdir via `checkWorkdir` realpath+préfixe — nouveau `src/core/paths.js` ; agent/profile/
+  projectId via `RE_ID` + existence disque ; teams/cron idem) → bundle invalide = 400.
+  Défense en profondeur : `assertWorkdir` avant chaque spawn dans `src/core/vibe.js` et
+  `vibe-acp.js` (`--workdir`/`cwd` = realpath, refuse si hors `allowedDirs`).
+- **H2** — `src/features/gateway.js` : allowlist `VIBECODEWEB_GATEWAY_ALLOWED_CHATS`
+  (CSV `platform:roomId`) ; room hors liste = ignorée (audit `gateway.message.denied`, aucun run,
+  aucune réponse, commandes bot restreintes) ; liste vide = mode ouvert + warning au boot.
+- **H3** — rate-limit global Bearer 20 échecs/60 s/IP → 429 + `Retry-After` (`auth.js` +
+  pre-check `httpd.js`) ; `audit.log` plafonné à 5 Mo (rotation `.1` 0600) ; warning entropie token.
+- **M1** — `vibeSessionId` validé `RE_ID` avant tout `path.join` (vibe.js, vibe-acp.js).
+- **M2** — `POST /api/skills/sync` : `https:` uniquement, résolution DNS anti-IP-privées
+  (SSRF), symlinks jamais suivis (`copySkillDirSafe`, realpath vérifié par fichier).
+- **M3** — PJ d'équipe : vrai contrôle realpath parent+cible (plus de contrôle lexical seul).
+- **M4** — `sanitizedChildEnv()` : filtre générique `/TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE/i`
+  + allowlist (PATH, HOME, LANG, VIBECODEWEB_*, …) en plus de la denylist.
+- **M5** — `process.umask(0o077)` au boot, dataDir/runsDir en 0700, fichiers de run 0600.
+- **M7/B5** — webhook WhatsApp : 404 si plateforme désactivée ; `VIBECODEWEB_WHATSAPP_APP_SECRET`
+  optionnel → HMAC `X-Hub-Signature-256` exigé (temps constant, fail-closed).
+- **M8** — gateway : file par room plafonnée à 5, min 3 s entre deux runs d'une room,
+  webhook WhatsApp limité à 30 req/min/IP (429).
+- **M9** — le bundle de backup masque les headers sensibles des outils custom.
+- **M10/M11/I5** — CLI `vcw` : exports écrits en 0600, `http://` non-loopback refusé
+  (https requis), `AbortSignal.timeout(30 s)` sur les requêtes courtes (600 s sur le stream SSE).
+- **M12** — `clientIp()` : `X-Forwarded-For` (dernière entrée) si `trustProxy`, normalisation IPv6.
+- **M13** — outils MCP `http` : plus de substitution `{{param}}` dans les headers (rejet explicite).
+- **M14** — buffers NDJSON plafonnés à 1 Mo (kill du fils + run en erreur).
+- **B1/B4/B9/B10/B11/B14-B17** — dotfiles PJ refusés, denylist SSRF étendue (NAT64, CGNAT,
+  `::ffff:`, `0.0.0.0/8`, littéraux IP vérifiés avant connexion), modèle de session whitelisté,
+  `/api/meta` n'expose plus `homeDir`/`allowedDirs`, HSTS si https, PORT strict, umask/0700,
+  warning perms `.env` et root+`/`.
+- **UI** — « Réglages » retiré de la top-nav (la roue ⚙ suffit) ; icônes monochromes.
+
+### Vérification exigée v8 §43
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → **78 tests, 0 fail**,
+  dont : H3 (unit rate-limit 20/60 s), H2 (allowlist : room listée → run, room non listée → aucun
+  sendMessage + audit `gateway.message.denied` + contenu jamais loggué), B5 (webhook 404 si off),
+  M2 (file://, http, credentials, IP internes → 400 `ssrf_blocked`), M3 (`../evil.txt` équipe →
+  400, rien d'écrit), M9 (bundle sans `topsecret-xyz`), B1 (dotfiles → 400), B9 (modèle invalide →
+  400), B10 (meta sans homeDir), M10 (export CLI 0600), M11 (http non-loopback → exit 2).
+- Les 2 tests préexistants volontairement ajustés : sync `file://` (M2) et webhook WhatsApp
+  (B5 : enable avant handshake).

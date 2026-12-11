@@ -144,3 +144,14 @@ test('store : CRUD sessions/teams/settings, persistance au rechargement, fichier
   assert.equal(s.deleteTeam('t1'), true);
   assert.equal(s.getTeam('t1'), null);
 });
+
+/* ---------- v8 §43 : rate-limit Bearer global (H3) ---------- */
+
+import { noteBearerFailure, bearerRetryAfter } from '../src/core/httpd.js';
+
+test('H3 : 20 échecs Bearer / 60 s pour une IP → bearerRetryAfter > 0 (429), autre IP non limitée', () => {
+  const ip = '203.0.113.9';
+  for (let i = 0; i < 20; i++) noteBearerFailure(ip);
+  assert.ok(bearerRetryAfter(ip) > 0, 'IP limitée après 20 échecs');
+  assert.equal(bearerRetryAfter('198.51.100.7'), 0, 'autre IP non limitée');
+});

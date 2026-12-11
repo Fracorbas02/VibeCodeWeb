@@ -12,17 +12,44 @@ export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.
 // /proc/<pid>/environ — CWE-526) : token web + clés API Mistral.
 // Le CLI vibe s'authentifie via sa propre config (~/.vibe/config.toml) ;
 // VIBECODEWEB_DATA_DIR / VIBECODEWEB_HOME_DIR sont conservés (le pont MCP en a besoin).
+
+// M4 — denylist explicite : ces noms sont TOUJOURS retirés (ils gagnent sur l'allowlist)
+const ENV_DENYLIST = new Set([
+  'VIBECODEWEB_TOKEN',
+  'MISTRAL_API_KEY', // VULN-03 — la clé du compte Mistral ne quitte jamais le serveur
+  'VIBECODEWEB_MISTRAL_API_KEY',
+  'TELEGRAM_BOT_TOKEN', // addendum v8 §18 — gateway Telegram : le token bot ne fuite jamais dans un process fils
+  'DISCORD_BOT_TOKEN', // addendum v8 §20 — gateway Discord : idem
+  'SLACK_BOT_TOKEN', // addendum v8 §21 — gateway Slack : idem
+  'WHATSAPP_ACCESS_TOKEN', // addendum v8 §22 — gateway WhatsApp (Graph API) : idem
+  'WHATSAPP_VERIFY_TOKEN', // secret du handshake webhook Meta
+  'WHATSAPP_WEBHOOK_SECRET', // secret dans le path du webhook
+]);
+
+// M4 — filtre générique : TOUTE variable d'env dont le NOM matche ce motif est retirée
+// de l'env fils (sauf allowlist explicite) — un nom inconnu aujourd'hui peut contenir un
+// secret demain (CWE-526)
+const RE_ENV_NAME_SENSITIVE = /TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE/i;
+
+// M4 — allowlist explicite des noms "sûrs" conservés même s'ils matchent le filtre
+function envNameAllowed(k) {
+  if (k === 'PATH' || k === 'HOME' || k === 'LANG' || k === 'TERM' || k === 'VIBE_HOME') return true;
+  if (/^LC_[A-Z0-9_]+$/i.test(k)) return true; // LC_ALL, LC_CTYPE, …
+  if (/^NODE_[A-Z0-9_]*$/i.test(k)) return true; // NODE_OPTIONS, NODE_PATH, …
+  if (/^VIBECODEWEB_[A-Z0-9_]*$/i.test(k)) return true; // VIBECODEWEB_* (sauf denylist explicite ci-dessus)
+  return false;
+}
+
 export function sanitizedChildEnv() {
   const e = { ...process.env };
-  delete e.VIBECODEWEB_TOKEN;
-  delete e.MISTRAL_API_KEY; // VULN-03 — la clé du compte Mistral ne quitte jamais le serveur
-  delete e.VIBECODEWEB_MISTRAL_API_KEY;
-  delete e.TELEGRAM_BOT_TOKEN; // addendum v8 §18 — gateway Telegram : le token bot ne fuite jamais dans un process fils
-  delete e.DISCORD_BOT_TOKEN; // addendum v8 §20 — gateway Discord : idem
-  delete e.SLACK_BOT_TOKEN; // addendum v8 §21 — gateway Slack : idem
-  delete e.WHATSAPP_ACCESS_TOKEN; // addendum v8 §22 — gateway WhatsApp (Graph API) : idem
-  delete e.WHATSAPP_VERIFY_TOKEN; // secret du handshake webhook Meta
-  delete e.WHATSAPP_WEBHOOK_SECRET; // secret dans le path du webhook
+  for (const k of ENV_DENYLIST) delete e[k];
+  // filtre générique sur les noms restants
+  for (const k of Object.keys(e)) {
+    if (ENV_DENYLIST.has(k)) { delete e[k]; continue; } // défense en profondeur
+    if (!RE_ENV_NAME_SENSITIVE.test(k)) continue;
+    if (envNameAllowed(k)) continue;
+    delete e[k];
+  }
   return e;
 }
 
@@ -34,11 +61,16 @@ function realpathSafe(p) {
   }
 }
 
-function parseIntEnv(name, raw, fallback, { min = 1 } = {}) {
+// B14 — entier STRICT : « 8787abc », « 80.5 » ou « 0x50 » sont refusés (pas de parseInt partiel)
+function parseIntEnv(name, raw, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
   if (raw === undefined || raw === '') return fallback;
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isInteger(n) || n < min) {
-    throw new Error(`${name} invalide (entier >= ${min} attendu, reçu "${raw}")`);
+  const s = String(raw).trim();
+  if (!/^[+-]?\d+$/.test(s)) {
+    throw new Error(`${name} invalide (entier strict attendu, reçu "${raw}")`);
+  }
+  const n = Number(s);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${name} invalide (entier entre ${min} et ${max} attendu, reçu "${raw}")`);
   }
   return n;
 }
@@ -53,12 +85,24 @@ function parseBoolEnv(raw, fallback = false) {
 // du process gardent la priorité et ne sont jamais écrasées (ex. export dans le shell,
 // systemd, /etc/vibecodeweb/env). Valeurs jamais loggées.
 function loadDotEnv(env) {
+  const dotEnvPath = path.join(PROJECT_ROOT, '.env');
   let raw;
   try {
-    raw = fs.readFileSync(path.join(PROJECT_ROOT, '.env'), 'utf8');
+    raw = fs.readFileSync(dotEnvPath, 'utf8');
   } catch {
     return; // pas de .env : on compte sur l'environnement du process
   }
+  // B17 — un .env lisible par group/other fait fuiter ses secrets à tout compte local du
+  // système : warning (le contenu du fichier n'est jamais loggé)
+  try {
+    const st = fs.statSync(dotEnvPath);
+    if ((st.mode & 0o077) !== 0) {
+      console.warn(
+        `[config] ATTENTION — ${dotEnvPath} est lisible par group/other ` +
+          `(mode ${(st.mode & 0o777).toString(8)}) : « chmod 600 .env » recommandé (le fichier contient des secrets).`
+      );
+    }
+  } catch { /* stat impossible : on continue */ }
   for (const line of raw.split('\n')) {
     const t = line.trim();
     if (!t || t.startsWith('#')) continue;
@@ -86,14 +130,25 @@ export function loadConfig(env = process.env) {
     err.code = 'MISSING_TOKEN';
     throw err;
   }
+  // I4 — entropie du token : >= 16 car. exigé ci-dessus, mais < 8 caractères DISTINCTS
+  // = token prévisible (ex. « aaaaaaaaaaaaaaaa ») → warning fort au boot (jamais loggé)
+  const tokenDistinct = new Set(token).size;
+  if (tokenDistinct < 8) {
+    console.error(
+      `[config] WARNING FORT — VIBECODEWEB_TOKEN : entropie très faible ` +
+        `(${tokenDistinct} caractère(s) distinct(s) sur ${token.length}, seuil 8). ` +
+        'Token prévisible : régénérez-le (ex. « openssl rand -base64 32 ») et redémarrez.'
+    );
+  }
 
   const host = env.VIBECODEWEB_HOST || '127.0.0.1';
-  const port = parseIntEnv('VIBECODEWEB_PORT', env.VIBECODEWEB_PORT, 8787, { min: 1 });
-  if (port > 65535) throw new Error('VIBECODEWEB_PORT invalide (> 65535)');
+  // B14 — PORT = entier strict 1–65535 (Number.isInteger via parseIntEnv), sinon erreur
+  const port = parseIntEnv('VIBECODEWEB_PORT', env.VIBECODEWEB_PORT, 8787, { min: 1, max: 65535 });
 
   // Home dédiée (addendum §11.2, style ~/.hermes) : créée au boot, realpath, ajoutée en tête des racines autorisées
   const homeDirRaw = path.resolve(env.VIBECODEWEB_HOME_DIR || path.join(os.homedir(), '.vibecodeweb'));
-  fs.mkdirSync(homeDirRaw, { recursive: true });
+  fs.mkdirSync(homeDirRaw, { recursive: true, mode: 0o700 }); // B16 — home dédiée en 0700
+  try { fs.chmodSync(homeDirRaw, 0o700); } catch { /* resserrage impossible : on continue */ }
   const homeDir = fs.realpathSync(homeDirRaw);
 
   // Racines autorisées pour les workdir : séparées par ':', résolues en realpath. Défaut $HOME + homeDir en tête.
@@ -104,9 +159,24 @@ export function loadConfig(env = process.env) {
   const allowedDirs = [...new Set([homeDir, ...allowedRaw.map((p) => realpathSafe(path.resolve(p)))])];
   if (allowedDirs.length === 0) throw new Error('VIBECODEWEB_ALLOWED_DIRS ne doit pas être vide');
 
-  // dataDir : créé si absent, puis résolu en realpath
+  // B15 — process en root (euid 0) avec « / » dans les racines autorisées (défaut quand HOME=/)
+  // = tout le système de fichiers est un workdir autorisé pour les agents : warning critique
+  if (
+    typeof process.geteuid === 'function' &&
+    process.geteuid() === 0 &&
+    allowedDirs.some((d) => d === '/')
+  ) {
+    console.error(
+      '[config] CRITIQUE — démarrage en ROOT (euid 0) avec « / » dans VIBECODEWEB_ALLOWED_DIRS : ' +
+        'tout répertoire du système est autorisé comme workdir. Lancez le service sous un utilisateur ' +
+        'dédié et restreignez VIBECODEWEB_ALLOWED_DIRS.'
+    );
+  }
+
+  // dataDir : créé si absent (0700), puis résolu en realpath
   const dataDirRaw = path.resolve(env.VIBECODEWEB_DATA_DIR || './data');
-  fs.mkdirSync(dataDirRaw, { recursive: true });
+  fs.mkdirSync(dataDirRaw, { recursive: true, mode: 0o700 }); // B16 — dataDir (logs/audit) en 0700
+  try { fs.chmodSync(dataDirRaw, 0o700); } catch { /* resserrage impossible : on continue */ }
   const dataDir = fs.realpathSync(dataDirRaw);
 
   // Modèle par défaut (addendum §11.1) : env > active_model de la config vibe > repli

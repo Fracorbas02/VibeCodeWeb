@@ -9,10 +9,28 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
+import { assertWorkdir, RE_ID } from './paths.js';
 import { createAcpBridge, applySkillsPrefix } from './vibe-acp.js'; // §16.1.3 — skills préchargées (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
+const NDJSON_MAX = 1024 * 1024; // M14 — plafond du buffer NDJSON en attente (1 Mo)
+
+// M5 — resserre les permissions de tout ce que vibe a écrit dans runsDir/<runId>
+// (fichiers 0600, répertoires 0700 ; symlinks ignorés, jamais suivis)
+function lockDownRunDir(runDir, depth = 0) {
+  try { fs.chmodSync(runDir, 0o700); } catch { /* ignore */ }
+  if (depth > 4) return;
+  let entries = [];
+  try { entries = fs.readdirSync(runDir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    const p = path.join(runDir, e.name);
+    try {
+      if (e.isDirectory()) { fs.chmodSync(p, 0o700); lockDownRunDir(p, depth + 1); }
+      else if (e.isFile()) fs.chmodSync(p, 0o600);
+    } catch { /* ignore */ }
+  }
+}
 
 /* ================= Pont headless (vibe -p --output streaming) — backup ================= */
 
@@ -35,7 +53,7 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       }
       let out = '';
       child.stdout.on('data', (c) => {
-        out += c.toString('utf8');
+        if (out.length < STDERR_MAX) out += c.toString('utf8'); // M14 — buffer de lecture plafonné
       });
       child.stderr.on('data', () => {});
       child.on('error', () => {
@@ -56,12 +74,12 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
 
   // §6 — 1er message : vibe --workdir W -p TEXT --output streaming --max-turns N --approval-policy P
   //        [--model M] [--agent A] --output-dir DATADIR/runs/RUNID ; messages suivants : + --resume SID
-  function buildArgs(session, text, runId) {
+  function buildArgs(session, text, runId, workdirReal) {
     // §16.1.3 — premier run d'une session (!vibeSessionId) : préfixe le prompt des skills
     // préchargées (contenu jamais loggué : elideArgs ne loggue que la longueur du -p)
     const prompt = applySkillsPrefix(session, config, text, !session.vibeSessionId, logger);
     const args = [
-      '--workdir', session.workdir,
+      '--workdir', workdirReal,
       '-p', prompt,
       '--output', 'streaming',
       '--max-turns', String(config.maxTurns),
@@ -86,14 +104,26 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       e.code = 'conflict';
       throw e;
     }
+    // M1 — vibeSessionId (reçu d'un run précédent ou d'un restore) n'est JAMAIS un chemin :
+    // on ne le passe en --resume que s'il matche ^[A-Za-z0-9_-]{1,64}$
+    if (session.vibeSessionId != null && session.vibeSessionId !== '' && !RE_ID.test(String(session.vibeSessionId))) {
+      const e = new Error('vibeSessionId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+      e.status = 400;
+      e.code = 'bad_request';
+      throw e;
+    }
+    // H1 — défense en profondeur : realpath(session.workdir) doit rester dans allowedDirs
+    // avant chaque spawn, sinon on refuse le run (le store a pu être altéré hors UI)
+    const workdirReal = assertWorkdir(config.allowedDirs, session.workdir);
     const runId = crypto.randomUUID();
     const runDir = path.join(config.runsDir, runId);
-    fs.mkdirSync(runDir, { recursive: true });
-    const args = buildArgs(session, text, runId);
+    fs.mkdirSync(runDir, { recursive: true, mode: 0o700 }); // M5 — répertoire run en 0700
+    try { fs.chmodSync(runDir, 0o700); } catch { /* umask permissif */ }
+    const args = buildArgs(session, text, runId, workdirReal);
     logger.info('spawn', config.vibeBin, JSON.stringify(elideArgs(args)));
 
     const child = spawn(config.vibeBin, args, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
-    const run = { child, sessionId: session.id, runId, stopRequested: false, timedOut: false, ip: opts.ip || '-' };
+    const run = { child, sessionId: session.id, runId, stopRequested: false, timedOut: false, ndjsonOverflow: false, ip: opts.ip || '-' };
     runs.set(runId, run);
     session.activeRunId = runId;
     session.updatedAt = new Date().toISOString();
@@ -104,6 +134,19 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
 
     child.stdout.on('data', (chunk) => {
       pending += chunk.toString('utf8');
+      if (pending.length > NDJSON_MAX) {
+        // M14 — ligne NDJSON interminable > 1 Mo : kill du fils (état error) + libération du buffer
+        run.ndjsonOverflow = true;
+        logger.warn('buffer NDJSON > plafond (1 Mo), kill du fils', runId);
+        pending = '';
+        sse.broadcast(session.id, 'error', { runId, message: 'flux vibe trop volumineux (plafond NDJSON dépassé)' });
+        try { child.kill('SIGTERM'); } catch {}
+        const killer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+        }, KILL_GRACE_MS);
+        if (typeof killer.unref === 'function') killer.unref();
+        return;
+      }
       let idx;
       while ((idx = pending.indexOf('\n')) >= 0) {
         const line = pending.slice(0, idx).trim();
@@ -156,7 +199,13 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
       return;
     }
     session.entries.push(entry);
-    if (entry && entry.sessionId) session.vibeSessionId = String(entry.sessionId);
+    if (entry && entry.sessionId) {
+      const sid = String(entry.sessionId);
+      // M1 — un id de session vibe n'est jamais un chemin : on ne le persiste que s'il
+      // matche ^[A-Za-z0-9_-]{1,64}$ (il sert ensuite dans des path.join côté vibe-acp)
+      if (RE_ID.test(sid)) session.vibeSessionId = sid;
+      else logger.warn('sessionId reçu de vibe ignoré (hors ^[A-Za-z0-9_-]{1,64}$), longueur', sid.length);
+    }
     sse.broadcast(session.id, 'entry', entry);
   }
 
@@ -164,11 +213,14 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     const run = runs.get(runId);
     if (!run) return;
     runs.delete(runId);
+    // M5 — fichiers écrits par vibe dans runsDir/<runId> (export.json…) : 0600 explicite
+    lockDownRunDir(path.join(config.runsDir, runId));
     const session = store.getSession(run.sessionId);
 
     let state;
     if (spawnErr) state = 'error';
-    else if (run.stopRequested || run.timedOut) state = run.stopRequested ? 'stopped' : 'error';
+    else if (run.stopRequested) state = 'stopped';
+    else if (run.timedOut || run.ndjsonOverflow) state = 'error'; // M14 — plafond NDJSON dépassé = erreur
     else if (code === 0 || code === 3) state = 'done'; // §6 — exit 0 ou 3 = done
     else state = 'error';
 
@@ -247,6 +299,9 @@ export function createVibeBridge(ctx) {
     },
     async startRun(session, text, opts = {}) {
       if (mode === 'auto') acpReady = await acpReadyP;
+      // H1 — défense en profondeur : realpath(session.workdir) dans allowedDirs avant tout spawn
+      // (les deux ponts re-vérifient aussi juste avant leur spawn respectif)
+      assertWorkdir(config.allowedDirs, session.workdir);
       const bridge = pick();
       return bridge.startRun(session, text, opts);
     },

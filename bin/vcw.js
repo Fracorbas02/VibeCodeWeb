@@ -36,6 +36,26 @@ const args = process.argv.slice(2);
 const BASE = String(process.env.VIBECODEWEB_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
 const TOKEN = String(process.env.VIBECODEWEB_TOKEN || '');
 
+// M11 — http en clair autorisé UNIQUEMENT en loopback (le token Bearer partirait sinon
+// en clair sur le réseau) : hors loopback, https est requis → refus explicite.
+{
+  let baseUrl;
+  try {
+    baseUrl = new URL(BASE);
+  } catch {
+    console.error('vcw: VIBECODEWEB_URL invalide (URL illisible).');
+    process.exit(2);
+  }
+  if (baseUrl.protocol === 'http:') {
+    const host = baseUrl.hostname.replace(/^\[(.*)\]$/, '$1').toLowerCase(); // [::1] → ::1
+    const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+    if (!loopback) {
+      console.error(`vcw: VIBECODEWEB_URL en http:// avec hôte non loopback (« ${host} ») — https requis hors loopback. Refus.`);
+      process.exit(2);
+    }
+  }
+}
+
 const JSON_FLAG = args.includes('--json');
 const cleanArgs = args.filter((a) => a !== '--json');
 
@@ -51,7 +71,8 @@ if (!TOKEN) {
 
 async function api(method, p, body) {
   const headers = { Accept: 'application/json', Authorization: `Bearer ${TOKEN}` };
-  const init = { method, headers };
+  // I5 — jamais de fetch sans timeout : 30 s max, sinon la CLI resterait bloquée indéfiniment
+  const init = { method, headers, signal: AbortSignal.timeout(30_000) };
   if (method !== 'GET' && method !== 'HEAD') headers['X-Requested-With'] = 'vibecodeweb'; // anti-CSRF (contrat §4), même sans body (DELETE)
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -129,11 +150,15 @@ async function cmdSessions(rest) {
     const format = rest.includes('--md') ? 'md' : 'json';
     const r = await fetch(`${BASE}/api/sessions/${encodeURIComponent(id)}/export?format=${format}`, {
       headers: { Authorization: `Bearer ${TOKEN}` },
+      signal: AbortSignal.timeout(30_000), // I5
     });
     if (!r.ok) throw new Error(`export: HTTP ${r.status}`);
     const buf = Buffer.from(await r.arrayBuffer());
-    fs.writeFileSync(path.resolve(file), buf);
-    console.log(`exporté vers ${path.resolve(file)} (${buf.length} octets, format ${format})`);
+    // M10 — un export contient le transcript complet : écrit en 0600, resserré si le fichier existait
+    const dest = path.resolve(file);
+    fs.writeFileSync(dest, buf, { mode: 0o600 });
+    fs.chmodSync(dest, 0o600);
+    console.log(`exporté vers ${dest} (${buf.length} octets, format ${format})`);
     return;
   }
   if (sub === 'fork') {
@@ -173,8 +198,12 @@ async function cmdRun(rest) {
   } else {
     console.error(`session ${sid} — run ${runId}…`);
   }
-  // streaming SSE jusqu'à la fin du run
-  const r = await fetch(`${BASE}/api/sessions/${sid}/stream`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+  // streaming SSE jusqu'à la fin du run — timeout LONG (10 min) : un run peut durer bien plus
+  // que 30 s, le 30 s d'I5 ne s'applique qu'aux requêtes courtes, pas au stream
+  const r = await fetch(`${BASE}/api/sessions/${sid}/stream`, {
+    headers: { Authorization: `Bearer ${TOKEN}` },
+    signal: AbortSignal.timeout(600_000),
+  });
   if (!r.ok || !r.body) throw new Error(`stream: HTTP ${r.status}`);
   const reader = r.body.getReader();
   const dec = new TextDecoder();
@@ -452,11 +481,17 @@ async function main() {
     }
     case 'backup': {
       if (rest[0] !== 'export' || !rest[1]) throw new Error('usage: vcw backup export <fichier>');
-      const r = await fetch(`${BASE}/api/backup/export`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      const r = await fetch(`${BASE}/api/backup/export`, {
+        headers: { Authorization: `Bearer ${TOKEN}` },
+        signal: AbortSignal.timeout(30_000), // I5
+      });
       if (!r.ok) throw new Error(`export: HTTP ${r.status}`);
       const buf = Buffer.from(await r.arrayBuffer());
-      fs.writeFileSync(path.resolve(rest[1]), buf);
-      console.log(`backup exporté vers ${path.resolve(rest[1])} (${buf.length} octets)`);
+      // M10 — le backup contient toutes les données du serveur : écrit en 0600, resserré si existant
+      const dest = path.resolve(rest[1]);
+      fs.writeFileSync(dest, buf, { mode: 0o600 });
+      fs.chmodSync(dest, 0o600);
+      console.log(`backup exporté vers ${dest} (${buf.length} octets)`);
       return;
     }
     default:

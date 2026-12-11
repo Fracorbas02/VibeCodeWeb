@@ -1,5 +1,7 @@
-// src/core/auth.js — token (timingSafeEqual), cookie vcw_session signé HMAC, rate-limit login, middleware auth
+// src/core/auth.js — token (timingSafeEqual), cookie vcw_session signé HMAC, rate-limit login (5/60 s),
+// rate-limit GLOBAL des échecs Bearer par IP (H3, 20/60 s → 429 + Retry-After sur tout /api), middleware auth
 import crypto from 'node:crypto';
+import { clientIp, noteBearerFailure } from './httpd.js'; // M12 (IP client) + H3 (comptage des échecs Bearer)
 
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest();
@@ -112,7 +114,12 @@ export function createAuth(config, logger) {
     const cookies = parseCookies(req);
     if (cookies.vcw_session && verifySessionCookie(cookies.vcw_session)) return { via: 'cookie' };
     const m = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
-    if (m && verifyToken(m[1].trim())) return { via: 'bearer' };
+    if (m) {
+      if (verifyToken(m[1].trim())) return { via: 'bearer' };
+      // H3 — échec Bearer comptabilisé pour l'IP du client (fenêtre 60 s) : au-delà de
+      // 20 échecs, httpd répond 429 + Retry-After sur TOUTES les routes /api avant routage
+      noteBearerFailure(clientIp(req, config.trustProxy));
+    }
     return null;
   }
 

@@ -502,3 +502,15 @@ Voir [**docs/DEPLOY.md**](docs/DEPLOY.md) — guide pas à pas et défensif :
   catégories (Général, Connecteurs MCP, Gateway, Sauvegarde, Outils personnalisés, Serveur & audit) ;
   catégorie active mémorisée, fermeture par ✕/Échap/backdrop. Ajouter une catégorie = 1 bloc
   `.settings-cat` dans `index.html` + 1 entrée dans `SETTINGS_CATS` (`app.js`).
+
+## Durcissement sécurité (v8 §43, branche `v8/security-hardening`)
+
+Suite à un audit complet (0 critique / 3 hautes / 14 moyennes) : revalidation complète au restore de
+backup + `assertWorkdir` avant chaque spawn (H1), allowlist des expéditeurs gateway
+(`VIBECODEWEB_GATEWAY_ALLOWED_CHATS`, H2), rate-limit Bearer global 20/60 s + rotation `audit.log`
+(H3), validation `vibeSessionId`, sync skills en `https:` uniquement anti-SSRF sans symlinks,
+contrôles realpath sur les PJ, filtre générique des secrets dans l'env des process fils, umask 0077,
+HMAC webhook WhatsApp optionnel, plafonds anti-DoS (file gateway, buffers NDJSON), masquage des
+secrets dans le bundle de backup, CLI en 0600 + https hors loopback, HSTS, `/api/meta` épuré.
+Nouvelles variables : `VIBECODEWEB_GATEWAY_ALLOWED_CHATS`, `VIBECODEWEB_WHATSAPP_APP_SECRET` (voir
+`.env.example`). Suite : 78 tests, 0 fail.

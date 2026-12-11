@@ -17,6 +17,11 @@ import { loadFeatures } from './src/core/features.js';
 import { searchSessions, sessionToMarkdown } from './src/core/search.js'; // addendum v8 — recherche/export de sessions
 import { createMistralBridge } from './src/features/mistral.js'; // addendum v3 §12.4
 
+// M5 — umask restrictif posé AU PREMIER OCTET du boot : tout fichier/répertoire créé
+// ensuite par le process (dataDir, runsDir, store, logs, pièces jointes, runs) naît
+// au plus en 0600/0700, même si l'umask système est permissif.
+process.umask(0o077);
+
 const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
 // §5.1 — refus de démarrer sans VIBECODEWEB_TOKEN (>= 16 caractères) : exit 1 + message clair
@@ -28,8 +33,14 @@ try {
   process.exit(1);
 }
 
+// M5 — dataDir et runsDir en 0700 : créés avec ce mode (umask 077 posé plus haut) et
+// resserrés par chmodSync s'ils existaient déjà avec des droits plus larges.
+for (const dir of [config.dataDir, config.runsDir]) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+}
+
 const logger = createLogger(config.dataDir);
-fs.mkdirSync(config.runsDir, { recursive: true });
 
 const store = createStore(config.dataDir);
 
@@ -65,6 +76,7 @@ const mistral = createMistralBridge({ config, store, logger, sse, audit });
 const { app, handle } = createApp({ publicDir: config.publicDir, logger });
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/; // §5.8
+const RE_MODEL = /^[A-Za-z0-9._:/-]{1,64}$/; // B9 — whitelist du nom de modèle (création/import de session)
 const RE_MISTRAL_AGENT_ID = /^ag_[A-Za-z0-9_-]+$/; // addendum v3 §12.4
 const MUTANTS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
@@ -158,19 +170,19 @@ api('POST', '/api/logout', ({ req, res, ip }) => {
 api('GET', '/api/meta', async ({ res }) => {
   const vibeVersion = await vibe.getVersion();
   const eff = effectiveDefaults();
+  // B10 — homeDir et allowedDirs ne sont PLUS exposés ici : ce sont des chemins absolus
+  // du serveur, sans intérêt pour le client authentifié (fuite d'info côté API).
   sendJson(res, 200, {
     ok: true,
     version: pkg.version,
     vibeVersion,
     models: config.models || [],
-    homeDir: config.homeDir,
     defaultModel: eff.defaultModel,
     defaultAgent: eff.defaultAgent,
     defaultApprovalPolicy: eff.defaultApprovalPolicy,
     maxTurns: config.maxTurns,
     runTimeoutSec: config.runTimeoutSec,
     approvalPolicies: APPROVAL_POLICIES,
-    allowedDirs: config.allowedDirs,
   });
 });
 
@@ -276,6 +288,12 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
   const kind = body.kind === undefined ? 'vibe' : body.kind;
   if (kind !== 'vibe' && kind !== 'mistral') {
     return httpError(res, 400, 'bad_request', "kind invalide (attendu 'vibe' | 'mistral')");
+  }
+  // B9 — si body.model est fourni, il doit respecter la whitelist ^[A-Za-z0-9._:/-]{1,64}$ (sinon 400)
+  if (body.model !== undefined && body.model !== null) {
+    if (typeof body.model !== 'string' || !RE_MODEL.test(body.model.trim())) {
+      return httpError(res, 400, 'bad_request', 'model invalide (attendu ^[A-Za-z0-9._:/-]{1,64}$)');
+    }
   }
   const eff = effectiveDefaults(); // addendum §11.4
   let mistralAgentId = null;
@@ -419,6 +437,12 @@ api('POST', '/api/sessions/import', ({ res, body, ip }) => {
   const kind = raw.kind === undefined ? 'vibe' : raw.kind;
   if (kind !== 'vibe' && kind !== 'mistral') {
     return httpError(res, 400, 'bad_request', "kind invalide (attendu 'vibe' | 'mistral')");
+  }
+  // B9 — si un modèle est repris de l'export, même whitelist que la création (sinon 400)
+  if (raw.model !== undefined && raw.model !== null) {
+    if (typeof raw.model !== 'string' || !RE_MODEL.test(raw.model.trim())) {
+      return httpError(res, 400, 'bad_request', 'model invalide (attendu ^[A-Za-z0-9._:/-]{1,64}$)');
+    }
   }
   // workdir : repris de l'export mais REVALIDÉ (l'export peut venir d'ailleurs)
   const w = raw.workdir ? checkWorkdir(raw.workdir) : { real: config.homeDir };
@@ -648,6 +672,10 @@ api('POST', '/api/sessions/:id/attachments', ({ res, params, body, ip }) => {
   for (const seg of segments) {
     if (seg === '' || seg === '.' || seg === '..' || !RE_ATTACH_SEGMENT.test(seg)) {
       return httpError(res, 400, 'bad_request', 'name invalide (segments ^[A-Za-z0-9_.-]{1,80}$, pas de « .. » ni de segment vide)');
+    }
+    // B1 — dotfiles interdits : aucun segment ne doit commencer par « . » (ex. .git/hooks/...)
+    if (seg.startsWith('.')) {
+      return httpError(res, 400, 'bad_request', 'name invalide (dotfiles interdits : aucun segment ne commence par « . »)');
     }
   }
   if (typeof content !== 'string') {
