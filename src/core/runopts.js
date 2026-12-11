@@ -96,7 +96,15 @@ export function resolveRunOptions(args = {}) {
     promptPrefix = ('\n\n[SOUL]\n' + s + '\n[/SOUL]\n').slice(0, SOUL_MAX_CHARS);
   }
 
-  return { source, approvalPolicy, toolGlobs, promptPrefix };
+  // v9.2 — hint de profil : l'agent connaît sa clé de profil sans appeler vcw_profiles_list
+  // (injecté au premier run uniquement, comme le SOUL)
+  let profileHint = '';
+  const agent = typeof sess.agent === 'string' ? sess.agent : '';
+  if (agent && RE_ID.test(agent)) {
+    profileHint = `\n\n[Profil VibeCodeWeb : « ${agent} » — pour vcw_memory_read / vcw_memory_write / vcw_soul_read / vcw_profile_memory, passe profile="${agent}".]`;
+  }
+
+  return { source, approvalPolicy, toolGlobs, promptPrefix, profileHint };
 }
 
 /**

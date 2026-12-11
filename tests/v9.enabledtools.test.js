@@ -61,3 +61,17 @@ test('existingAgentTools renvoie [] si TOML absent ou invalide', () => {
   fs.writeFileSync(path.join(vd.agents, 'casse.toml'), 'enabled_tools = [pas du toml');
   assert.deepEqual(existingAgentTools(vd, 'casse'), []);
 });
+
+test('v9.2 — ensureBundledSkills copie les skills du repo (vcw-tools…) dans ~/.vibe/skills si absentes, sans écraser', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-home2-'));
+  const ctx = { config: { homeDir: home } };
+  const { ensureBundledSkills } = __test;
+  ensureBundledSkills(ctx);
+  const sk = path.join(VIBE_HOME_TMP, '.vibe', 'skills', 'vcw-tools', 'SKILL.md');
+  assert.ok(fs.existsSync(sk), 'vcw-tools installé depuis le repo');
+  assert.equal(fs.statSync(sk).mode & 0o777, 0o600, 'SKILL.md en 0600');
+  // jamais d'écrasement : on modifie la copie, on re-run, le contenu reste
+  fs.appendFileSync(sk, '\nMARQUEUR\n');
+  ensureBundledSkills(ctx);
+  assert.ok(fs.readFileSync(sk, 'utf8').includes('MARQUEUR'), 'pas d’écrasement au 2e appel');
+});

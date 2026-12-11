@@ -40,6 +40,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import {
   HttpError,
   RE_ID,
@@ -226,6 +227,31 @@ function existingAgentTools(vd, name) {
   }
 }
 
+/* v9.2 — installe les skills bundled du repo (répertoire skills/ à la racine) dans
+ * ~/.vibe/skills si absentes (jamais d'écrasement, fichiers copiés sans symlinks en 0600).
+ * Appelé une fois au boot : rend le skill « vcw-tools » (doc de tous les outils MCP vcw_*)
+ * réellement disponible. */
+function ensureBundledSkills(ctx) {
+  try {
+    const repoSkills = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills');
+    const destBase = vibeDirs(ctx).skills[0]; // ~/.vibe/skills (inscriptible)
+    fs.mkdirSync(destBase, { recursive: true });
+    for (const name of fs.readdirSync(repoSkills)) {
+      const srcDir = path.join(repoSkills, name);
+      if (!fs.statSync(srcDir).isDirectory() || !fs.existsSync(path.join(srcDir, 'SKILL.md'))) continue;
+      const destDir = path.join(destBase, name);
+      if (fs.existsSync(path.join(destDir, 'SKILL.md'))) continue; // jamais d'écrasement
+      fs.mkdirSync(destDir, { recursive: true });
+      for (const f of fs.readdirSync(srcDir)) {
+        const s = path.join(srcDir, f);
+        if (!fs.statSync(s).isFile()) continue;
+        fs.copyFileSync(s, path.join(destDir, f));
+        try { fs.chmodSync(path.join(destDir, f), 0o600); } catch { /* best-effort */ }
+      }
+    }
+  } catch { /* best-effort : ne bloque jamais le boot */ }
+}
+
 function vibeAgentToml(p, extraTools = []) {
   // §39 — enabled_tools est une allowlist GLOB (fnmatch, cf. vibe core/utils/matching.py) :
   // on y ajoute toujours '*vcw_*' pour ne jamais bloquer les outils MCP du serveur
@@ -243,7 +269,7 @@ function vibeAgentToml(p, extraTools = []) {
       description: p.description || '',
       system_prompt_id: p.name,
       active_model: p.model || '',
-      enabled_skills: p.skills || [],
+      enabled_skills: (Array.isArray(p.skills) && p.skills.length ? p.skills : ['vcw-tools']), // v9.2 — doc des outils vcw_* par défaut
       enabled_tools: tools,
     })
   );
@@ -596,6 +622,8 @@ function checkModel(ctx, model) {
 export function register(ctx) {
   const { app } = ctx;
 
+  ensureBundledSkills(ctx); // v9.2 — skills bundled du repo (vcw-tools…) installées si absentes
+
   // hook mémoire : indexe chaque session terminée dans la mémoire du profil
   if (ctx.vibe && typeof ctx.vibe.onRunFinished === 'function') {
     ctx.vibe.onRunFinished(sessionMemoryHook(ctx));
@@ -786,4 +814,4 @@ export function register(ctx) {
   }));
 }
 
-export const __test = { vibeAgentToml, existingAgentTools, syncVibe };
+export const __test = { vibeAgentToml, existingAgentTools, syncVibe, ensureBundledSkills };

@@ -700,7 +700,9 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         const imgMention = (Array.isArray(opts.images) && opts.images.length)
           ? '\n\n[Images jointes : ' + opts.images.map((i) => i.name).join(', ') + ']'
           : '';
-        const promptText = applySkillsPrefix(session, config, textWithSoul + imgMention, firstRun, logger);
+        // v9.2 — hint de profil au 1er run (comme le SOUL) : l'agent connaît sa clé de profil
+        const hint = (firstRun && runOpts.profileHint) ? runOpts.profileHint : '';
+        const promptText = applySkillsPrefix(session, config, textWithSoul + imgMention + hint, firstRun, logger);
         const res = await request('session/prompt', { sessionId: acpSessionId, prompt: buildPromptBlocks(promptText, opts.images) });
         // fermeture propre : libère la session dans le catalogue (évite « Session is already open » au run suivant)
         try { await request('session/close', { sessionId: acpSessionId }); } catch {}

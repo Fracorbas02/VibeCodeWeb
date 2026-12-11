@@ -27,7 +27,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('resolveRunOptions — défauts (source web, policy config, pas de toolsets ni SOUL)', () => {
   const r = resolveRunOptions({ session: {}, settings: {}, config: { defaultApproval: 'smart-approve' }, soul: '' });
-  assert.deepEqual(r, { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '' });
+  assert.deepEqual(r, { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '' });
 });
 
 test('resolveRunOptions — matrice des sources', () => {
@@ -41,8 +41,8 @@ test('resolveRunOptions — matrice des sources', () => {
   assert.equal(resolveRunOptions({ session: { gateway: 'TELEGRAM' }, settings: {}, config: cfg, soul: '' }).source, 'web');
   assert.equal(resolveRunOptions({ session: { source: 'x'.repeat(40) }, settings: {}, config: cfg, soul: '' }).source, 'web');
   // entrées non objets → défauts sûrs
-  assert.deepEqual(resolveRunOptions({}), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '' });
-  assert.deepEqual(resolveRunOptions(null), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '' });
+  assert.deepEqual(resolveRunOptions({}), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '' });
+  assert.deepEqual(resolveRunOptions(null), { source: 'web', approvalPolicy: 'smart-approve', toolGlobs: [], promptPrefix: '', profileHint: '' });
 });
 
 test('resolveRunOptions — approvalPolicy : session > platformApprovals[source] > config.defaultApproval', () => {
@@ -407,7 +407,8 @@ test('intégration — session gateway:telegram : --approval-policy ask, --enabl
   assert.ok(p.startsWith('\n\n[SOUL]\n'), 'le -p doit commencer par le bloc [SOUL]');
   assert.ok(p.includes(SOUL_TEXT));
   assert.ok(p.includes('\n[/SOUL]\n'));
-  assert.ok(p.endsWith('salut tg'));
+  assert.ok(p.includes('salut tg'));
+  assert.ok(p.includes('Profil VibeCodeWeb : « neo »'), 'v9.2 — hint de profil au 1er run');
   assert.ok(!args.includes('--resume'));
 
   // le log serveur ne contient JAMAIS le contenu du SOUL ni du prompt (elideArgs sur -p)
@@ -574,7 +575,7 @@ test('intégration ACP — set_mode résolu, enabled_tools, prefix SOUL au 1er p
     assert.deepEqual(toolsOpt.value, ['fs_*', '*vcw_*']); // toolsets par source
     const prompts = reqs.filter((r) => r.method === 'session/prompt').map((r) => r.prompt[0].text);
     assert.equal(prompts.length, 1);
-    assert.ok(prompts[0].startsWith('\n\n[SOUL]\n') && prompts[0].includes(SOUL_TEXT) && prompts[0].endsWith('salut acp'));
+    assert.ok(prompts[0].startsWith('\n\n[SOUL]\n') && prompts[0].includes(SOUL_TEXT) && prompts[0].includes('salut acp') && prompts[0].includes('Profil VibeCodeWeb : « neo »'));
 
     // 2e run : resume (session/load), PAS de SOUL dans le prompt
     const send2 = await api2('POST', '/api/sessions/sess-acp-1/messages', { text: 'deuxième acp' });
@@ -688,4 +689,13 @@ test('QA §48.5 — PUT /api/settings forward la clé v9 (sanitizeV9 via store) 
     v9: { platformApprovals: { telegram: 'ask' }, platformToolsets: { telegram: ['fs_*', '*vcw_*'] }, injectSoul: true },
   });
   assert.equal(restore.status, 200);
+});
+
+test('v9.2 — profileHint : le nom du profil de la session est injecté (agent valide), sinon vide', () => {
+  const r = resolveRunOptions({ session: { agent: 'neo' }, settings: {}, config: {}, soul: '' });
+  assert.ok(r.profileHint.includes('« neo »'), 'hint contient le nom du profil');
+  assert.ok(r.profileHint.includes('profile="neo"'), 'hint donne la valeur du param profile');
+  // agent invalide / absent → pas de hint
+  assert.equal(resolveRunOptions({ session: { agent: '../evil' }, settings: {}, config: {}, soul: '' }).profileHint, '');
+  assert.equal(resolveRunOptions({ session: {}, settings: {}, config: {}, soul: '' }).profileHint, '');
 });

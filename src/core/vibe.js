@@ -129,6 +129,8 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     // §16.1.3 — premier run d'une session (!vibeSessionId) : préfixe le prompt des skills
     // préchargées (contenu jamais loggué : elideArgs ne loggue que la longueur du -p)
     prompt = applySkillsPrefix(session, config, prompt, firstRun, logger);
+    // v9.2 — hint de profil (1er run uniquement, comme le SOUL)
+    if (firstRun && runOpts.profileHint) prompt += runOpts.profileHint;
     // v9 vision — images jointes : déposées dans le workdir par server.js ; le CLI headless
     // n'a pas de bloc image, on les mentionne pour que l'agent les lise via read_file
     if (Array.isArray(opts.images) && opts.images.length) {
