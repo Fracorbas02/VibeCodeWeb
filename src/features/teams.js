@@ -234,6 +234,16 @@ function scanMentionIndexes(team, text) {
   return out;
 }
 
+// §39 — pousse dans la file de parole les membres mentionnés par une RÉPONSE d'agent,
+// en excluant ceux qui ont déjà parlé pendant ce run (anti ping multiple : un membre ne répond
+// qu'une fois par run à une mention d'agent ; les messages humains bypassent via la route /messages)
+function queueMentions(run, team, text) {
+  const q = run.mentionQueue;
+  for (const mi of scanMentionIndexes(team, text)) {
+    if (!q.includes(mi) && !(run.spoken && run.spoken.has(mi))) q.push(mi);
+  }
+}
+
 /* ================= Hub SSE équipes (hello {teamId}, team-entry, status, heartbeat) ================= */
 
 function createTeamHub(logger) {
@@ -438,6 +448,7 @@ export function register(ctx) {
       let pending = '';
       let stderrBuf = '';
       let lastAssistant = '';
+      let lastAssistantId = null; // §39 — id de la dernière entrée assistant (anti-doublon live/final côté UI)
       let lastSessionId = member.vibeSessionId || null;
 
       const handleLine = (line) => {
@@ -461,6 +472,7 @@ export function register(ctx) {
         if (entry && entry.type === 'message' && entry.role === 'assistant') {
           const t = entryText(entry);
           if (t) lastAssistant = t; // dernier message assistant
+          if (entry.id != null) lastAssistantId = String(entry.id); // §39
         }
       };
 
@@ -494,6 +506,7 @@ export function register(ctx) {
       child.on('close', (code) => {
         clearTimeout(timer);
         if (pending.trim()) handleLine(pending.trim());
+        run.lastEntryId = lastAssistantId; // §39 — repris par orchestrate pour l'entrée finale
         if (run.stopRequested) {
           resolve(lastAssistant); // stop : on garde la réponse partielle
           return;
@@ -557,9 +570,11 @@ export function register(ctx) {
       store.saveTeam(team);
     }
     let rr = 0; // index round-robin (membre suivant)
+    if (!run.spoken) run.spoken = new Set(); // §39 — membres ayant déjà parlé pendant ce run (anti ping multiple)
     for (let turn = 0; turn < team.maxRounds; turn++) {
       if (run.stopRequested) return 'stopped';
       const i = mentionQueue.length ? mentionQueue.shift() : (rr++ % team.members.length);
+      run.spoken.add(i); // ce membre a pris la parole
       const member = team.members[i];
       const label = memberLabel(member);
       const prompt = buildPrompt(team, label, roster);
@@ -580,15 +595,23 @@ export function register(ctx) {
       hub.broadcast(team.id, 'team-member-end', { runId, memberIndex: i, label, ok });
       if (run.stopRequested) return 'stopped';
       const mentions = scanHandles(text); // handles trouvés dans la réponse → champ mentions
-      const entry = { ts: new Date().toISOString(), memberIndex: i, label, text, ...(mentions.length ? { mentions } : {}) };
+      // §39 — l'entrée finale porte runId + entryId : l'UI remplace ainsi la bulle live (streamée
+      // via team-member-entry) par le rendu final, au lieu d'afficher la réponse deux fois
+      const entry = {
+        ts: new Date().toISOString(),
+        memberIndex: i,
+        label,
+        text,
+        runId,
+        ...(run.lastEntryId ? { entryId: run.lastEntryId } : {}),
+        ...(mentions.length ? { mentions } : {}),
+      };
       team.transcript.push(entry);
       team.updatedAt = new Date().toISOString();
       store.saveTeam(team); // persist à chaque étape
       hub.broadcast(team.id, 'team-entry', entry);
       // la réponse mentionne peut-être un membre → il parlera en priorité au prochain tour
-      for (const mi of scanMentionIndexes(team, text)) {
-        if (!mentionQueue.includes(mi)) mentionQueue.push(mi);
-      }
+      queueMentions(run, team, text);
       auditCall(ctx, ip, 'team.entry', `${team.id}/${runId}#${i}`, `len:${text.length}`);
       // [TERMINÉ] → done, MAIS si la réponse mentionne un membre (@handle), celui-ci a
       // la parole au prochain tour : on ne s'arrête pas tant que la file de mentions est non vide
@@ -599,7 +622,7 @@ export function register(ctx) {
 
   function startTeamRun(team, ip) {
     const runId = randomUUID();
-    const run = { stopRequested: false, child: null, mentionQueue: [] }; // §15.2 : file de memberIndex
+    const run = { stopRequested: false, child: null, mentionQueue: [], spoken: new Set(), lastEntryId: null }; // §15.2 + §39
     runs.set(runId, run);
     // projet lié : refresh du contexte (AGENTS.md) depuis le disque avant l'orchestration
     if (team.projectId && RE_ID.test(team.projectId)) {
@@ -719,11 +742,51 @@ export function register(ctx) {
     sendJson(res, 200, { ok: true });
   }));
 
-  // POST /api/teams/:id/messages → body { text } : ajoute une entrée « Vous » au transcript
-  // (diffusée en SSE comme les autres) puis relance l'équipe si aucun run n'est actif — permet
-  // de piloter/réorienter une conversation d'équipe comme un chat, pas seulement « Lancer/Stop ».
-  // Si un run est déjà actif, l'entrée est simplement lue par les membres à leur prochain tour
-  // (buildPrompt relit team.transcript à chaque appel, pas de redémarrage nécessaire).
+  // §39 — pièce jointe d'équipe : écrite dans le workdir de la salle (dossier projet si lié,
+  // sinon homeDir), mêmes règles que les PJ de session (segments ^[A-Za-z0-9_.-]{1,80}$, profondeur
+  // ≤ 4, realpath + préfixe, atomique 0600). Le tag « [pièce jointe: <rel>] » est ajouté au texte.
+  const RE_ATTACH_SEG = /^[A-Za-z0-9_.-]{1,80}$/;
+  const MAX_TEAM_ATTACH = 4;
+  const MAX_TEAM_ATTACH_CONTENT = 400_000;
+
+  function teamWorkdirRoot(team) {
+    if (team.projectId && RE_ID.test(team.projectId)) {
+      return path.join(config.homeDir, 'projects', team.projectId);
+    }
+    return config.homeDir;
+  }
+
+  function writeTeamAttachment(team, name, content) {
+    if (typeof name !== 'string' || !name.trim()) throw new HttpError(400, 'bad_request', 'attachments[].name requis');
+    if (name.includes('\\') || name.includes('\0') || name.startsWith('/') || path.isAbsolute(name)) {
+      throw new HttpError(400, 'bad_request', 'name invalide (chemin relatif attendu)');
+    }
+    const segments = name.split('/');
+    if (segments.length < 1 || segments.length > 4 || segments.some((s) => !RE_ATTACH_SEG.test(s))) {
+      throw new HttpError(400, 'bad_request', 'name invalide (segments ^[A-Za-z0-9_.-]{1,80}$, profondeur <= 4)');
+    }
+    if (typeof content !== 'string' || !content.length) throw new HttpError(400, 'bad_request', 'attachments[].content requis (chaîne non vide)');
+    if (content.length > MAX_TEAM_ATTACH_CONTENT) throw new HttpError(400, 'bad_request', `pièce jointe trop grande (> ${MAX_TEAM_ATTACH_CONTENT} car.)`);
+    const root = fs.realpathSync(teamWorkdirRoot(team));
+    const target = path.join(root, ...segments);
+    if (target !== root && !target.startsWith(root + path.sep)) {
+      throw new HttpError(400, 'bad_request', 'name hors du workdir de la salle');
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = target + '.tmp-' + randomUUID();
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, target);
+    fs.chmodSync(target, 0o600);
+    return segments.join('/'); // chemin relatif tel quel (segments déjà validés)
+  }
+
+  // POST /api/teams/:id/messages → body { text, attachments?: [{name, content}] } : ajoute une entrée
+  // « Vous » au transcript (diffusée en SSE comme les autres) puis relance l'équipe si aucun run
+  // n'est actif — permet de piloter/réorienter une conversation d'équipe comme un chat, pas seulement
+  // « Lancer/Stop ». Si un run est déjà actif, l'entrée est simplement lue par les membres à leur
+  // prochain tour (buildPrompt relit team.transcript à chaque appel, pas de redémarrage nécessaire).
+  // §39 — attachments optionnel : fichiers écrits dans le workdir de la salle, taggés dans le texte.
   app.post('/api/teams/:id/messages', wrap(ctx, 'POST', '/api/teams/:id/messages', async (c) => {
     const { res, params, body, ip } = c;
     const team = getTeamOrError(params, res);
@@ -734,7 +797,20 @@ export function register(ctx) {
     if (text.length > MAX_MESSAGE_LEN) {
       throw new HttpError(400, 'bad_request', `text trop long (> ${MAX_MESSAGE_LEN} car.)`);
     }
-    const trimmed = text.trim();
+    // §39 — pièces jointes (max 4) : écrites AVANT l'entrée, taggées dans le texte
+    let tags = [];
+    if (body.attachments !== undefined) {
+      if (!Array.isArray(body.attachments) || body.attachments.length > MAX_TEAM_ATTACH) {
+        throw new HttpError(400, 'bad_request', `attachments: tableau de 1 à ${MAX_TEAM_ATTACH} pièce(s)`);
+      }
+      for (const a of body.attachments) {
+        const rel = writeTeamAttachment(team, a && a.name, a && a.content);
+        tags.push(`[pièce jointe: ${rel}]`);
+        auditCall(ctx, ip, 'team.attachment', team.id, rel); // nom + taille seulement
+      }
+    }
+    let trimmed = text.trim();
+    if (tags.length) trimmed = trimmed + '\n' + tags.join(' ');
     const mentions = scanHandles(trimmed); // handles @ trouvés dans le message humain (§15.2)
     const entry = { ts: new Date().toISOString(), memberIndex: -1, label: 'Vous', text: trimmed, ...(mentions.length ? { mentions } : {}) };
     // §15.2 : les mentions du message humain alimentent la file de parole — directement dans
@@ -746,6 +822,8 @@ export function register(ctx) {
       if (run) {
         for (const mi of mentionIdxs) {
           if (!run.mentionQueue.includes(mi)) run.mentionQueue.push(mi);
+          // §39 — un message HUMAIN explicite re-donne la parole même si le membre a déjà parlé
+          if (run.spoken) run.spoken.delete(mi);
         }
       }
     } else if (mentions.length) {
@@ -780,5 +858,6 @@ export const __test = {
   memberHandle,
   scanHandles,
   scanMentionIndexes,
+  queueMentions,
   entryText,
 };

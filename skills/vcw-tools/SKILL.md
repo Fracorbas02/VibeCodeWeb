@@ -1,0 +1,59 @@
+---
+name: vcw-tools
+description: Tous les outils MCP vcw_* exposés à l'agent par VibeCodeWeb (serveur MCP « vcw-tools » enregistré dans ~/.vibe/config.toml) — mémoire persistante, kanban, sessions, skills, cron, délégation — et quand les utiliser. Indispensable en mode ACP où le prompt harness ne les documente pas.
+---
+
+# Outils MCP vcw_* de VibeCodeWeb (vcw-tools)
+
+VibeCodeWeb enregistre un serveur MCP stdio (`src/mcp-tools-server.js`) dans la config vibe :
+ces outils sont donc disponibles dans **chaque session vibe**, y compris en ACP et pour les membres
+d'équipe. Ils lisent/écrivent directement `data/*.json` et `~/.vibecodeweb/` côté serveur.
+
+## Mémoire persistante (façon Hermes) — à utiliser SANS qu'on te le demande
+
+- `vcw_memory_write {profile, content}` — **écris toi-même** dans ta mémoire
+  (`~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md`) toute info importante : décision prise,
+  préférence de l'utilisateur, config, procédure, URL, bug trouvé. C'est ce qui donne un suivi
+  continu du travail entre sessions.
+- `vcw_memory_search {q}` — recherche plein texte dans la mémoire de **tous** les profils.
+- `vcw_profile_memory {name}` — lit la mémoire complète d'un profil (MEMORY.md + USER.md + SESSIONS.md).
+- `vcw_profiles_list` — liste les profils existants.
+- VibeCodeWeb indexe aussi automatiquement chaque session terminée dans `memory/SESSIONS.md`.
+
+## Conversations (sessions)
+
+- `vcw_sessions_search {q}` — recherche plein texte dans l'historique de toutes les sessions.
+- `vcw_sessions_read {sessionId, maxEntries?}` — lit une session précise.
+- `vcw_sessions_fork {sessionId, title?, maxEntries?}` — fork une conversation (nouvelle session,
+  transcript copié) pour explorer une piste sans perdre le fil.
+
+## Kanban (suivi de tâches façon Hermes)
+
+- `vcw_kanban_list {boardId?, status?}` — tâches d'un board.
+- `vcw_kanban_next {boardId?}` — prochaine tâche à faire.
+- `vcw_kanban_add {title, description?, boardId?, assignee?, priority?}` — nouvelle tâche.
+- `vcw_kanban_claim {taskId, assignee}` — prendre une tâche.
+- `vcw_kanban_move {taskId, status, note?, by?}` — changer de colonne (`todo|in_progress|blocked|done`).
+- `vcw_kanban_read {taskId}` — détail d'une tâche.
+- Statuts : `todo` → `in_progress` → `done` (ou `blocked`). Le board existe aussi en UI (`#/kanban`)
+  et en CLI (`vcw kanban …`) : mêmes données (`data/kanban.json`).
+
+## Skills
+
+- `vcw_skills_list` / `vcw_skills_read {name}` — skills installés (`~/.vibe/skills`, `~/.agents/skills`).
+- UI + CLI pour créer/modifier/synchroniser (`POST /api/skills`, `vcw skills …`).
+
+## Cron (tâches planifiées)
+
+- `vcw_cron_list` — jobs planifiés (le résultat d'un job peut être livré dans une room gateway).
+- UI vue « Tâches » et CLI `vcw cron …` pour créer/éditer/supprimer.
+
+## Délégation
+
+- `vcw_delegate {task, agent?, model?, maxTurns?}` — délègue une sous-tâche à un sous-agent vibe
+  isolé et récupère sa réponse finale (paralléliser, isoler une recherche).
+
+## Règle d'or
+
+Quand un échange contient une info qui doit **survivre à la session**, écris-la toi-même avec
+`vcw_memory_write`. Ne compte pas sur l'utilisateur pour te le demander.

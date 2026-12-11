@@ -178,6 +178,11 @@ function listProfiles(ctx) {
 /* ================= synchro vibe (TOML agent + prompt + AGENTS.md) ================= */
 
 function vibeAgentToml(p) {
+  // §39 — enabled_tools est une allowlist GLOB (fnmatch, cf. vibe core/utils/matching.py) :
+  // on y ajoute toujours '*vcw_*' pour ne jamais bloquer les outils MCP du serveur
+  // « vibecodeweb-tools » (mémoire vcw_memory_write, kanban vcw_kanban_*, sessions, cron…)
+  const tools = [...(p.tools || [])];
+  if (!tools.includes('*vcw_*')) tools.push('*vcw_*');
   return (
     `# Agent généré par VibeCodeWeb depuis le profil ~/.vibecodeweb/profiles/${p.name}/profile.toml\n` +
     `# Éditez le profil dans l'UI (vue Profils), pas ce fichier.\n` +
@@ -188,7 +193,7 @@ function vibeAgentToml(p) {
       system_prompt_id: p.name,
       active_model: p.model || '',
       enabled_skills: p.skills || [],
-      enabled_tools: p.tools || [],
+      enabled_tools: tools,
     })
   );
 }
@@ -212,6 +217,13 @@ function vibePromptMd(p) {
 function contextAgentsMd(p) {
   return (
     `# Contexte du profil « ${p.displayName || p.name} » — généré par VibeCodeWeb\n\n` +
+    `## Outils MCP vcw_* disponibles dans chaque session (serveur « vcw-tools »)\n\n` +
+    `- Mémoire : \`vcw_memory_write {profile, content}\` (écris toi-même les infos importantes),\n` +
+    `  \`vcw_memory_search {q}\`, \`vcw_profile_memory {name}\`, \`vcw_profiles_list\`.\n` +
+    `- Sessions : \`vcw_sessions_search {q}\`, \`vcw_sessions_read {sessionId}\`, \`vcw_sessions_fork {sessionId}\`.\n` +
+    `- Kanban : \`vcw_kanban_list/next/add/claim/move/read\`. Skills : \`vcw_skills_list/read\`.\n` +
+    `- Cron : \`vcw_cron_list\`. Délégation : \`vcw_delegate {task}\`.\n` +
+    `- Détail : skill \`vcw-tools\` (voir ~/.vibe/skills/vcw-tools/SKILL.md).\n\n` +
     `## Mémoire de l'agent (MEMORY.md)\n\n${(p.memory || '').trim() || '(vide)'}\n\n` +
     `## Profil utilisateur (USER.md)\n\n${(p.user || '').trim() || '(vide)'}\n\n` +
     `## Sessions récentes (SESSIONS.md)\n\n${(p.sessions || '').trim() || '(vide)'}\n`

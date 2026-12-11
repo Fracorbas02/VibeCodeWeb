@@ -1336,3 +1336,58 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   honnêtement « compacté automatiquement par vibe » au lieu de simuler une action. `/help` la mentionne.
   **Modifiés** : `src/features/gateway.js`, `tests/api.v8.test.js`. Vérification : suite → 66 tests, 0 fail
   (test `/compact` → réponse « compacté automatiquement »).
+
+## 39. Addendum v8 §39 — Chat d'équipe : anti-doublon, anti ping multiple, pièces jointes, autocomplétion @ + skills ACP
+
+### 39.1 Anti-doublon live/final (`src/features/teams.js` + `public/app.js`)
+
+- Pendant un tour, chaque entrée NDJSON du membre est streamée (`team-member-entry`) et rendue en
+  bulle live ; à la fin du tour, l'entrée finale (`team-entry`) était rendue une **deuxième fois**.
+  Fix : `runVibeMember` mémorise `lastAssistantId` et le pose sur `run.lastEntryId` ; l'entrée finale
+  persistée/diffusée porte désormais **`runId` + `entryId`** ; côté UI, `renderTeamEntry` remplace la
+  bulle live correspondante (`teamMsgEls`, clé `tm:<runId>:<entryId>`) par le rendu final à la même
+  position.
+
+### 39.2 Anti ping multiple (mentions)
+
+- `run.spoken` (Set de memberIndex) : un membre ne répond **qu'une fois par run** à une mention
+  d'agent (`queueMentions` exclut `spoken`) ; les **messages humains** remettent explicitement la
+  parole (route `/messages` fait `spoken.delete(mi)`). L'étiquette est documentée dans le skill
+  embarqué `skills/vcw-team-collab/SKILL.md` (injecté dans chaque prompt d'équipe).
+
+### 39.3 Pièces jointes dans le chat d'équipe
+
+- `POST /api/teams/:id/messages` accepte `attachments: [{name, content}]` (max 4, ≤ 400 000 car.)
+  → écrits dans le workdir de la salle (dossier projet si lié, sinon homeDir) avec les mêmes
+  règles que les PJ de session (segments `^[A-Za-z0-9_.-]{1,80}$`, profondeur ≤ 4, realpath +
+  préfixe, atomique 0600) ; le texte reçoit `\n[pièce jointe: <rel>]`. UI : bouton 📎 + chips dans
+  le composer équipe (`#team-attach-btn`, `#team-attach-file`).
+
+### 39.4 Autocomplétion `@membre` (UI)
+
+- Saisie de `@partiel` dans `#team-composer-input` → popup `#team-mention-pop` (handles des membres
+  de la salle courante), navigation ↑/↓ + Entrée/Tab, clic souris ; insertion de `@handle `.
+
+### 39.5 Skills & visibilité des outils MCP en ACP
+
+- Nouveau skill **`vcw-tools`** (`skills/vcw-tools/SKILL.md`, aussi installé dans `~/.vibe/skills/`) :
+  liste les 18 outils MCP `vcw_*` (mémoire `vcw_memory_write/search`, kanban, sessions, skills,
+  cron, délégation) + règle d'or « écris ta mémoire toi-même ».
+- `contextAgentsMd` (AGENTS.md généré des profils) gains une section « Outils MCP vcw_* » injectée
+  dans **chaque** session (indispensable en ACP où un SOUL.md custom remplace le prompt par défaut).
+- `vibeAgentToml` ajoute le glob **`*vcw_*`** à `enabled_tools` (allowlist glob fnmatch de vibe) :
+  les outils MCP du serveur `vibecodeweb-tools` ne sont plus bloqués par la whitelist des agents.
+- Skill `vcw-ui` et `vcw-memoire` mis à jour (vues v8, kanban, ACP).
+
+### 39.6 Périmètre v8 §39
+
+- **Modifiés** : `src/features/teams.js`, `src/features/profiles.js`, `public/app.js`,
+  `public/index.html`, `public/style.css`, `skills/vcw-team-collab/SKILL.md`,
+  `skills/vcw-tools/SKILL.md` (nouveau), `tests/v8.test.js`, `tests/api.v8.test.js`.
+
+### 39.7 Vérification exigée v8 §39
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 68 tests, 0 fail, dont :
+  unit `queueMentions` (spoken exclu, dedup, handle inconnu ignoré) ; API team avec PJ + `@agentB` →
+  fichier 0600 + tag `[pièce jointe: note.txt]` + `mentions:['agentB']` + entrées membres avec
+  `runId`/`entryId` + validations 400 (`../evil.txt`, content manquant, attachments non tableau).

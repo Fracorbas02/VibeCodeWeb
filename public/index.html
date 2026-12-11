@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: https:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
 <title>VibeCodeWeb — chat Vibe</title>
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -288,10 +288,14 @@
           <div id="team-lastaction" class="team-lastaction" hidden></div>
           <div id="team-transcript" aria-live="polite"></div>
           <form id="team-composer">
+            <div id="team-composer-attachments" class="attachments" hidden></div>
             <div class="composer-pill">
-              <textarea id="team-composer-input" rows="1" placeholder="Intervenir dans la conversation de l'équipe… (Entrée : envoyer)" aria-label="Message à l'équipe"></textarea>
+              <button type="button" id="team-attach-btn" class="attach-btn" title="Joindre un fichier texte (≤ 400 Ko) — écrit dans le workdir de la salle" aria-label="Joindre un fichier à la salle">📎</button>
+              <input type="file" id="team-attach-file" multiple hidden accept="text/*,.md,.txt,.json,.js,.ts,.py,.css,.html,.csv,.log,.yml,.yaml,.toml">
+              <textarea id="team-composer-input" rows="1" placeholder="Intervenir dans la conversation de l'équipe… (@ pour mentionner, Entrée : envoyer)" aria-label="Message à l'équipe"></textarea>
               <button type="submit" class="send-btn" title="Envoyer à l'équipe" aria-label="Envoyer">↑</button>
             </div>
+            <div id="team-mention-pop" class="mention-pop" role="listbox" aria-label="Mentionner un membre" hidden></div>
           </form>
         </div>
       </section>

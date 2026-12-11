@@ -210,3 +210,17 @@ test('entryText/entryRole + sessionToMarkdown : transcript user/assistant unique
   assert.ok(md.includes('Caddy en reverse proxy'));
   assert.ok(!md.includes('tarte aux pommes'));
 });
+
+/* ---------- v8 §39 : dédup des mentions (anti ping multiple) ---------- */
+import { __test as teamTest } from '../src/features/teams.js';
+
+test('teams §39 queueMentions : un membre déjà parlé (spoken) n’est pas re-queue, dedup file', () => {
+  const team = { members: [{ kind: 'vibe', agent: 'agentA' }, { kind: 'vibe', agent: 'agentB' }] };
+  const run = { mentionQueue: [], spoken: new Set([1]) }; // agentB (idx 1) a déjà parlé ce run
+  teamTest.queueMentions(run, team, 'hey @agentB et @agentA');
+  assert.deepEqual(run.mentionQueue, [0], 'agentB exclu (déjà parlé), agentA ajouté');
+  teamTest.queueMentions(run, team, '@agentA encore une fois');
+  assert.deepEqual(run.mentionQueue, [0], 'dedup : pas de doublon dans la file');
+  teamTest.queueMentions(run, team, '@inconnu rien');
+  assert.deepEqual(run.mentionQueue, [0], 'handle inconnu ignoré');
+});

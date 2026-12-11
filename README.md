@@ -254,6 +254,16 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   affiche 📌 et trie les épinglées en premier (bouton ☆/📌 sur chaque conversation).
 - **Commande bot `/compact` (v8 §38)** : réponse honnête — vibe compacte automatiquement le contexte
   quand il approche de la limite.
+- **Chat d'équipe amélioré (v8 §39)** : plus de réponses affichées en double (l'entrée finale
+  remplace la bulle live streamée via `runId`/`entryId`) ; un membre ne répond qu'une fois par run à
+  une mention `@handle` (anti ping multiple, les messages humains re-pinguent librement) ; **pièces
+  jointes** dans le composer équipe (📎, fichiers texte ≤ 400 Ko écrits en 0600 dans le workdir de
+  la salle, tag `[pièce jointe: …]`) ; **autocomplétion `@membre`** (↑/↓/Entrée ou clic).
+- **Skills ACP (v8 §39)** : nouveau skill **`vcw-tools`** (tous les outils MCP `vcw_*` : mémoire,
+  kanban, sessions, cron, délégation) installé dans `~/.vibe/skills/` ; l'AGENTS.md généré des profils
+  liste les outils MCP disponibles à chaque session ; les TOML d'agents incluent le glob `*vcw_*` dans
+  `enabled_tools` pour ne jamais bloquer le serveur MCP `vibecodeweb-tools`. Règle d'or documentée :
+  l'agent écrit lui-même sa mémoire (`vcw_memory_write`) pour un suivi continu.
 - **CLI terminal (v8 §26)** — façon « hermes » CLI : `bin/vcw.js` (binaire `vcw` via `package.json`)
   pilote l'API du serveur en ligne de commande : `vcw sessions [search|read|export]`,
   **`vcw run <texte>`** (nouvelle session + streaming SSE jusqu'à la fin du run), `vcw cron …`,

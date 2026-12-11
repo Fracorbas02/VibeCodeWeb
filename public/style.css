@@ -1247,8 +1247,39 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
   flex-direction: column;
 }
 /* composer de la conversation d'équipe : pleine largeur (pas la colonne centrée du chat 1:1) */
-#team-composer { margin-top: 12px; }
+#team-composer { margin-top: 12px; position: relative; }
 #team-composer .composer-pill { width: 100%; }
+/* §39 — autocomplétion @membre au-dessus du composer équipe */
+.mention-pop {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  min-width: 220px;
+  max-height: 240px;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 10px 34px rgba(2, 4, 10, 0.45);
+  z-index: 30;
+  padding: 4px;
+}
+.mention-pop button {
+  display: flex;
+  width: 100%;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  border-radius: 7px;
+  cursor: pointer;
+  text-align: left;
+}
+.mention-pop button .mention-handle { font-weight: 600; color: var(--accent); }
+.mention-pop button .mention-desc { color: var(--dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mention-pop button.active, .mention-pop button:hover { background: var(--bg-hover, rgba(255, 255, 255, 0.06)); }
 /* chaque membre parle dans sa propre « note » colorée (filet vertical, pas de bulle) */
 .team-msg {
   max-width: min(720px, 90%);

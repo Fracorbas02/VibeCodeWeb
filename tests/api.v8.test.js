@@ -1768,3 +1768,69 @@ test('gateway : /compact répond que vibe compacte automatiquement le contexte',
   assert.match(String(tgSent[n].text), /compacté automatiquement/);
   await api('DELETE', `/api/gateway/telegram/chats/${chatId}`);
 });
+
+/* ---------- v8 §39 : chat d'équipe — pièce jointe, mention, anti-doublon (entryId/runId) ---------- */
+
+test('team §39 : message avec PJ + @mention → PJ écrite 0600 dans le workdir, taggée ; entrées membres avec runId/entryId', async () => {
+  // agents vibe factices (TOML requis par validateTeamPayload)
+  const adir = path.join(vibeHomeDir, '.vibe', 'agents');
+  fs.mkdirSync(adir, { recursive: true });
+  for (const a of ['agentA', 'agentB']) {
+    fs.writeFileSync(path.join(adir, a + '.toml'), '[agent]\nagent_type = "agent"\n', { mode: 0o600 });
+  }
+
+  const created = await api('POST', '/api/teams', {
+    name: 'Salle test 39',
+    task: 'tester la salle §39',
+    members: [{ kind: 'vibe', agent: 'agentA' }, { kind: 'vibe', agent: 'agentB' }],
+    maxRounds: 2, // tour 0 = agentB (mention), tour 1 = agentA (round-robin)
+  });
+  assert.equal(created.status, 201);
+  const tid = created.json.team.id;
+
+  const msg = await api('POST', `/api/teams/${tid}/messages`, {
+    text: '@agentB salut',
+    attachments: [{ name: 'note.txt', content: 'contenu test 39' }],
+  });
+  assert.equal(msg.status, 202);
+  assert.equal(msg.json.started, true, 'le message déclenche un run');
+
+  // attendre la fin du run
+  const deadline = Date.now() + 25_000;
+  let team;
+  while (Date.now() < deadline) {
+    team = (await api('GET', `/api/teams/${tid}`)).json.team;
+    if (team.status !== 'running') break;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  assert.ok(team && team.status !== 'running', 'run terminé');
+
+  // PJ écrite dans le homeDir (salle hors projet) en 0600 + taggée dans l'entrée « Vous »
+  const pj = path.join(base, 'home', 'note.txt');
+  assert.ok(fs.existsSync(pj), 'note.txt écrite dans le workdir de la salle');
+  assert.equal(fs.readFileSync(pj, 'utf8'), 'contenu test 39');
+  assert.equal(fs.statSync(pj).mode & 0o777, 0o600);
+  const vous = team.transcript.find((e) => e.memberIndex === -1);
+  assert.ok(vous, 'entrée humaine dans le transcript');
+  assert.match(vous.text, /\[pièce jointe: note\.txt\]/);
+  assert.deepEqual(vous.mentions, ['agentB']);
+
+  // entrées membres : runId + entryId renseignés (contrat anti-doublon live/final côté UI §39)
+  const memberEntries = team.transcript.filter((e) => e.memberIndex >= 0);
+  assert.ok(memberEntries.length >= 1, 'au moins une réponse de membre');
+  for (const e of memberEntries) {
+    assert.ok(e.runId, 'runId présent');
+    assert.ok(e.entryId, 'entryId présent');
+  }
+  // agentB a été mentionnée → elle a parlé en priorité au tour 0
+  assert.equal(memberEntries[0].memberIndex, 1, 'agentB a pris la parole en premier (mention)');
+  const bCount = memberEntries.filter((e) => e.memberIndex === 1).length;
+  assert.equal(bCount, 1, 'agentB n’a parlé qu’une fois');
+
+  // validations PJ
+  assert.equal((await api('POST', `/api/teams/${tid}/messages`, { text: 'x', attachments: [{ name: '../evil.txt', content: 'x' }] })).status, 400);
+  assert.equal((await api('POST', `/api/teams/${tid}/messages`, { text: 'x', attachments: [{ name: 'ok.txt' }] })).status, 400);
+  assert.equal((await api('POST', `/api/teams/${tid}/messages`, { text: 'x', attachments: 'non' })).status, 400);
+
+  await api('DELETE', `/api/teams/${tid}`);
+});

@@ -2598,6 +2598,7 @@ async function openTeam(id) {
   }
   const t = (data && data.team) || {};
   state.currentTeamId = id;
+  state.currentTeam = t; // §39 — utilisé par l'autocomplétion @membre du composer équipe
   showTeamDetailView();
   byId('team-view-title').textContent = t.name || 'Projet';
   byId('team-view-project').textContent = t.projectId
@@ -2676,6 +2677,24 @@ function renderTeamEntry(te) {
   // mentions de l'entrée : « → @joe » (comme « neo asked joe » chez Hermes)
   if (Array.isArray(te.mentions) && te.mentions.length) {
     wrap.appendChild(el('div', 'team-mention-line', '→ ' + te.mentions.map((m) => '@' + m).join(' ')));
+  }
+  // §39 anti-doublon live/final : si l'entrée finale a un entryId correspondant à une bulle
+  // live streamée (team-member-entry), on REMPLACE la bulle live par ce rendu final
+  // (même position dans le transcript) au lieu d'ajouter la réponse une deuxième fois
+  if (te.entryId) {
+    let replaced = false;
+    for (const [k, node] of Array.from(teamMsgEls.entries())) {
+      if (k.endsWith(':' + te.entryId)) {
+        teamMsgEls.delete(k);
+        state.teamKeys.delete(k);
+        node.replaceWith(wrap);
+        replaced = true;
+      }
+    }
+    if (replaced) {
+      tr.scrollTop = tr.scrollHeight;
+      return;
+    }
   }
   tr.appendChild(wrap);
   tr.scrollTop = tr.scrollHeight;
@@ -2902,16 +2921,92 @@ async function onTeamStop() {
 // Envoyer un message dans la conversation d'équipe (§14.2) : ajoute une entrée « Vous » au
 // transcript côté serveur et relance l'équipe si elle était à l'arrêt — l'entrée et la suite
 // arrivent par le flux SSE déjà ouvert (openTeamStream), pas de rendu optimiste nécessaire.
+/* §39 — pièces jointes du composer équipe : fichiers texte ≤ 400 Ko, envoyés avec le message
+ * (la route /api/teams/:id/messages les écrit dans le workdir de la salle et taggue le texte) */
+const teamPendingFiles = []; // File[] en attente d'envoi
+
+function renderTeamAttachChips() {
+  const box = byId('team-composer-attachments');
+  if (!box) return;
+  box.replaceChildren();
+  for (const f of teamPendingFiles) {
+    const chip = el('span', 'attachment-chip');
+    chip.dataset.name = f.name;
+    chip.appendChild(el('span', 'attachment-name', f.name));
+    const x = el('button', 'attachment-remove', '✕');
+    x.type = 'button';
+    x.dataset.name = f.name;
+    x.title = 'Retirer « ' + f.name + ' »';
+    x.setAttribute('aria-label', 'Retirer la pièce jointe ' + f.name);
+    chip.appendChild(x);
+    box.appendChild(chip);
+  }
+  box.hidden = teamPendingFiles.length === 0;
+}
+
+function onTeamAttachClick() {
+  byId('team-attach-file').click();
+}
+
+function onTeamAttachFiles(ev) {
+  const input = ev.target;
+  const files = Array.from(input.files || []);
+  input.value = '';
+  for (const file of files) {
+    if (!ATTACH_NAME_RE.test(file.name)) {
+      banner('« ' + file.name + ' » ignoré : nom non autorisé (^[A-Za-z0-9_.-]{1,80}$).', true);
+      continue;
+    }
+    if (file.size > ATTACH_MAX_CHARS || /^(image|audio|video)\//.test(file.type || '')) {
+      banner('« ' + file.name + ' » ignoré : fichier texte ≤ 400 000 car. uniquement.', true);
+      continue;
+    }
+    if (teamPendingFiles.some((f) => f.name === file.name)) teamPendingFiles.splice(teamPendingFiles.findIndex((f) => f.name === file.name), 1);
+    teamPendingFiles.push(file);
+  }
+  renderTeamAttachChips();
+}
+
+function onTeamAttachRemove(ev) {
+  const x = ev.target.closest('.attachment-remove');
+  if (!x) return;
+  const i = teamPendingFiles.findIndex((f) => f.name === x.dataset.name);
+  if (i >= 0) teamPendingFiles.splice(i, 1);
+  renderTeamAttachChips();
+}
+
 async function onTeamSend(ev) {
   ev.preventDefault();
   const id = state.currentTeamId;
   if (!id) return;
   const input = byId('team-composer-input');
   const text = input.value.trim();
-  if (!text) return;
+  if (!text && teamPendingFiles.length === 0) return;
+  hideTeamMentionPop();
   input.value = '';
+  // §39 — lit les pièces jointes en texte et les joint au body
+  let attachments;
+  if (teamPendingFiles.length) {
+    attachments = [];
+    for (const f of teamPendingFiles) {
+      try {
+        const content = await readFileAsText(f);
+        if (content.length > ATTACH_MAX_CHARS) {
+          banner('« ' + f.name + ' » ignoré : plus de 400 000 car. une fois lu.', true);
+          continue;
+        }
+        attachments.push({ name: f.name, content });
+      } catch {
+        banner('« ' + f.name + ' » ignoré : lecture impossible.', true);
+      }
+    }
+    teamPendingFiles.length = 0;
+    renderTeamAttachChips();
+  }
+  const body = { text: text || '(pièce(s) jointe(s))' };
+  if (attachments && attachments.length) body.attachments = attachments;
   try {
-    await api('/api/teams/' + encodeURIComponent(id) + '/messages', { method: 'POST', body: { text } });
+    await api('/api/teams/' + encodeURIComponent(id) + '/messages', { method: 'POST', body });
   } catch (e) {
     input.value = text; // échec : on ne perd pas le message tapé
     if (e.status !== 401) banner(e.message, true);
@@ -2919,10 +3014,84 @@ async function onTeamSend(ev) {
 }
 
 function onTeamComposerKeydown(ev) {
+  // §39 — autocomplétion @membre : navigation clavier dans la popup
+  const pop = byId('team-mention-pop');
+  if (pop && !pop.hidden) {
+    const items = Array.from(pop.querySelectorAll('button[data-handle]'));
+    if (!items.length) { hideTeamMentionPop(); }
+    else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      const cur = items.findIndex((b) => b.classList.contains('active'));
+      const next = ev.key === 'ArrowDown' ? (cur + 1) % items.length : (cur - 1 + items.length) % items.length;
+      items.forEach((b, i) => b.classList.toggle('active', i === next));
+      return;
+    } else if (ev.key === 'Enter' || ev.key === 'Tab') {
+      ev.preventDefault();
+      const active = items.find((b) => b.classList.contains('active')) || items[0];
+      if (active) insertTeamMention(active.dataset.handle);
+      return;
+    } else if (ev.key === 'Escape') {
+      hideTeamMentionPop();
+      return;
+    }
+  }
   if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
     ev.preventDefault();
     byId('team-composer').requestSubmit();
   }
+}
+
+/* §39 — autocomplétion @membre dans le composer équipe : détecte « @partiel » en fin de saisie,
+ * propose les handles des membres de la salle courante, clic ou clavier insère « @handle » */
+let teamMentionState = { start: -1, items: [] };
+
+function teamMentionCandidates() {
+  const t = state.currentTeam;
+  if (!t || !Array.isArray(t.members)) return [];
+  return t.members.map((m, i) => ({ handle: teamMemberHandle(m), label: memberLabel(m, i) })).filter((x) => x.handle);
+}
+
+function insertTeamMention(handle) {
+  const input = byId('team-composer-input');
+  if (!input || !handle) return;
+  const v = input.value;
+  const upto = teamMentionState.start >= 0 ? teamMentionState.start : v.length;
+  const before = v.slice(0, upto).replace(/@([A-Za-z0-9_-]*)$/, '');
+  input.value = before + '@' + handle + ' ' + v.slice(upto).replace(/^@([A-Za-z0-9_-]*)/, '');
+  hideTeamMentionPop();
+  input.focus();
+}
+
+function hideTeamMentionPop() {
+  const pop = byId('team-mention-pop');
+  if (pop) pop.hidden = true;
+  teamMentionState = { start: -1, items: [] };
+}
+
+function onTeamComposerInput() {
+  const input = byId('team-composer-input');
+  const pop = byId('team-mention-pop');
+  if (!input || !pop) return;
+  const m = /@([A-Za-z0-9_-]{0,24})$/.exec(input.value);
+  if (!m) { hideTeamMentionPop(); return; }
+  const partial = m[1].toLowerCase();
+  const start = input.value.length - m[0].length;
+  const cands = teamMentionCandidates().filter((c) => c.handle.toLowerCase().startsWith(partial));
+  if (!cands.length) { hideTeamMentionPop(); return; }
+  teamMentionState = { start, items: cands };
+  pop.replaceChildren();
+  cands.slice(0, 8).forEach((c, i) => {
+    const b = el('button', null);
+    b.type = 'button';
+    b.dataset.handle = c.handle;
+    b.setAttribute('role', 'option');
+    if (i === 0) b.classList.add('active');
+    b.appendChild(el('span', 'mention-handle', '@' + c.handle));
+    b.appendChild(el('span', 'mention-desc', c.label));
+    b.addEventListener('mousedown', (ev) => { ev.preventDefault(); insertTeamMention(c.handle); });
+    pop.appendChild(b);
+  });
+  pop.hidden = false;
 }
 
 /* Clic sur un badge membre de #team-members-view (§15.2, délégation top-level de cette section) :
@@ -5896,6 +6065,12 @@ function wireEvents() {
   byId('team-delete-btn').addEventListener('click', () => { if (state.currentTeamId) deleteTeam(state.currentTeamId); });
   byId('team-composer').addEventListener('submit', onTeamSend);
   byId('team-composer-input').addEventListener('keydown', onTeamComposerKeydown);
+  // §39 — pièces jointes + autocomplétion @membre du composer équipe
+  byId('team-composer-input').addEventListener('input', onTeamComposerInput);
+  byId('team-composer-input').addEventListener('blur', () => setTimeout(hideTeamMentionPop, 150));
+  byId('team-attach-btn').addEventListener('click', onTeamAttachClick);
+  byId('team-attach-file').addEventListener('change', onTeamAttachFiles);
+  byId('team-composer-attachments').addEventListener('click', onTeamAttachRemove);
   // projets (liste + réglages + conversations)
   const projectForm = byId('project-form');
   if (projectForm) projectForm.addEventListener('submit', onProjectSubmit);
