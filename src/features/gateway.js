@@ -708,7 +708,12 @@ export function register(ctx) {
       case '/start':
       case '/help':
         ensureRoom(pf, roomId, label);
-        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room), /compact (compacter le contexte). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        break;
+      case '/compact':
+        // §38 — vibe compacte AUTOMATIQUEMENT le contexte quand il déborde : rien à déclencher ici,
+        // on le dit honnêtement plutôt que de simuler
+        await reply('Le contexte est compacté automatiquement par vibe quand il approche de la limite — aucune action nécessaire.');
         break;
       case '/model': {
         // §34 — /model (voir), /model <nom> : vibe n'accepte --model que sur une NOUVELLE session

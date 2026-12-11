@@ -250,6 +250,10 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
 - **CLI gateway complète (v8 §36)** : `vcw gateway chats <platform>`, `link <platform> <chatId>
   [sessionId] [--label X]`, `unlink`, `on|off <platform>`, `test <platform> <chatId> <texte...>`,
   `send` (§32), `status`.
+- **Conversations épinglées (v8 §37)** : `PATCH /api/sessions/:id {pinned:true|false}` ; la sidebar
+  affiche 📌 et trie les épinglées en premier (bouton ☆/📌 sur chaque conversation).
+- **Commande bot `/compact` (v8 §38)** : réponse honnête — vibe compacte automatiquement le contexte
+  quand il approche de la limite.
 - **CLI terminal (v8 §26)** — façon « hermes » CLI : `bin/vcw.js` (binaire `vcw` via `package.json`)
   pilote l'API du serveur en ligne de commande : `vcw sessions [search|read|export]`,
   **`vcw run <texte>`** (nouvelle session + streaming SSE jusqu'à la fin du run), `vcw cron …`,

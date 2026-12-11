@@ -547,9 +547,19 @@ api('GET', '/api/sessions/:id', ({ res, params }) => {
 api('PATCH', '/api/sessions/:id', ({ res, params, body, ip }) => {
   const s = getSessionOrError(params, res);
   if (!s) return;
+  let changed = false;
   if (body && typeof body.title === 'string' && body.title.trim()) {
     s.title = body.title.trim().slice(0, 200);
     s.titleAuto = false; // titre saisi par l'utilisateur : plus de génération auto (§27)
+    changed = true;
+  }
+  // §37 — épinglage d'une conversation (façon Hermes « pin »)
+  if (body && Object.prototype.hasOwnProperty.call(body, 'pinned')) {
+    if (typeof body.pinned !== 'boolean') return httpError(res, 400, 'bad_request', 'pinned doit être un booléen');
+    s.pinned = body.pinned;
+    changed = true;
+  }
+  if (changed) {
     s.updatedAt = new Date().toISOString();
     store.saveSession(s);
     audit(ip, 'session.update', s.id, 'updated');

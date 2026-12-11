@@ -1732,3 +1732,39 @@ test('CLI vcw gateway : chats, link, unlink, off/on, test', async () => {
   const apiChats2 = await api('GET', '/api/gateway/telegram/chats');
   assert.equal(apiChats2.json.chats.find((c) => c.chatId === '999001'), undefined);
 });
+
+/* ---------- v8 §37 : épinglage de sessions (PATCH pinned) ---------- */
+
+test('session : PATCH pinned (épingler/désépingler) + validation 400', async () => {
+  const s = await api('POST', '/api/sessions', { title: 'a épingler' });
+  const sid = s.json.session.id;
+  assert.equal(s.json.session.pinned, undefined);
+
+  const p = await api('PATCH', `/api/sessions/${sid}`, { pinned: true });
+  assert.equal(p.status, 200);
+  assert.equal(p.json.session.pinned, true);
+  const got = await api('GET', `/api/sessions/${sid}`);
+  assert.equal(got.json.session.pinned, true, 'persisté');
+
+  // validation
+  assert.equal((await api('PATCH', `/api/sessions/${sid}`, { pinned: 'oui' })).status, 400);
+
+  const p2 = await api('PATCH', `/api/sessions/${sid}`, { pinned: false });
+  assert.equal(p2.json.session.pinned, false);
+  // PATCH titre coexiste
+  const p3 = await api('PATCH', `/api/sessions/${sid}`, { title: 'titre modifié', pinned: true });
+  assert.equal(p3.json.session.title, 'titre modifié');
+  assert.equal(p3.json.session.pinned, true);
+  await api('DELETE', `/api/sessions/${sid}`);
+});
+
+/* ---------- v8 §38 : commande bot /compact (réponse honnête : compaction auto côté vibe) ---------- */
+
+test('gateway : /compact répond que vibe compacte automatiquement le contexte', async () => {
+  const chatId = '888003';
+  let n = tgSent.length;
+  await api('POST', '/api/gateway/telegram/test', { chatId, text: '/compact' });
+  await waitTgSent(n + 1);
+  assert.match(String(tgSent[n].text), /compacté automatiquement/);
+  await api('DELETE', `/api/gateway/telegram/chats/${chatId}`);
+});

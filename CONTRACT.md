@@ -1314,3 +1314,25 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
 
 - Suite complète → 64 tests, 0 fail, dont : `link` puis `chats` (room + sessionId visibles), `test` via CLI
   → `pong(…)` arrivé sur la room, `off`/`on` (status bascule), `unlink` (room disparue).
+
+## 37. Addendum v8 §37 — Épinglage des conversations (façon Hermes « pin »)
+
+### 37.1 Implémentation
+
+- **API** (`server.js`) : `PATCH /api/sessions/:id` accepte désormais `pinned` (booléen, 400 sinon) en
+  plus de `title` ; persisté dans `sessions.json`.
+- **UI** (`public/app.js`, `index.html` inchangé) : la sidebar trie les épinglées d'abord (📌 dans le
+  titre), bouton ☆/📌 sur chaque item (distingué du ✕ de suppression via `dataset.pin`), handler
+  `togglePinSession` → PATCH + rechargement.
+
+### 37.2 Vérification exigée v8 §37
+
+- Suite complète → 66 tests, 0 fail, dont : PATCH `pinned:true` → persisté au GET, `pinned:'oui'` → 400,
+  `pinned:false`, PATCH title+pinned combinés.
+
+## 38. Addendum v8 §38 — Commande bot `/compact`
+
+- vibe compacte **automatiquement** le contexte quand il approche de la limite : la commande répond
+  honnêtement « compacté automatiquement par vibe » au lieu de simuler une action. `/help` la mentionne.
+  **Modifiés** : `src/features/gateway.js`, `tests/api.v8.test.js`. Vérification : suite → 66 tests, 0 fail
+  (test `/compact` → réponse « compacté automatiquement »).

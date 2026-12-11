@@ -561,6 +561,8 @@ function renderSessionList() {
   ul.replaceChildren();
   const q = state.sessionFilter.trim().toLowerCase();
   const sorted = [...state.sessions].sort((a, b) =>
+    // §37 — conversations épinglées d'abord, puis date de mise à jour décroissante
+    (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) ||
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   const visible = sorted.filter((s) => {
     // les conversations de projet restent dans leur dossier de la sidebar PROJETS :
@@ -578,13 +580,20 @@ function renderSessionList() {
     const btn = el('button', 'session-item' + (s.id === state.currentSessionId ? ' active' : ''));
     btn.type = 'button';
     btn.dataset.id = s.id;
-    btn.appendChild(el('span', 's-title', s.title || 'Session sans titre'));
+    btn.appendChild(el('span', 's-title', (s.pinned ? '📌 ' : '') + (s.title || 'Session sans titre'))); // §37
     const meta = el('span', 's-meta');
     meta.appendChild(el('span', 's-date', fmtRel(s.updatedAt || s.createdAt)));
     if (s.kind === 'mistral') meta.appendChild(el('span', 'badge mistral', 'mistral · ' + (s.mistralAgentId || '')));
     if (s.activeRunId) meta.appendChild(el('span', 'badge run', '● run en cours'));
     btn.appendChild(meta);
     li.appendChild(btn);
+    // §37 — épingler/désépingler
+    const pin = el('button', 'del', s.pinned ? '📌' : '☆');
+    pin.type = 'button';
+    pin.dataset.id = s.id;
+    pin.dataset.pin = s.pinned ? '1' : '0';
+    pin.title = s.pinned ? 'Désépingler la session' : 'Épingler la session';
+    li.appendChild(pin);
     const del = el('button', 'del', '✕');
     del.type = 'button';
     del.dataset.id = s.id;
@@ -1073,6 +1082,18 @@ async function onConvSubmit(ev) {
     }
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* §37 — épingler/désépingler une conversation (PATCH {pinned}) puis recharger la sidebar
+ * (les épinglées remontent en haut de la liste) */
+async function togglePinSession(id, pinned) {
+  try {
+    await api('/api/sessions/' + encodeURIComponent(id), { method: 'PATCH', body: { pinned } });
+    await loadSessions(state.currentSessionId || undefined);
+    banner(pinned ? 'Conversation épinglée.' : 'Conversation désépinglée.', false);
+  } catch (e) {
+    if (e.status !== 401) banner('Épinglage : ' + e.message, true);
   }
 }
 
@@ -2334,7 +2355,13 @@ function onComposerKeydown(ev) {
 
 function onSessionListClick(ev) {
   const del = ev.target.closest('button.del');
-  if (del) { ev.preventDefault(); deleteSession(del.dataset.id); return; }
+  if (del) {
+    ev.preventDefault();
+    // §37 — bouton épingler (dataset.pin présent) vs supprimer (✕)
+    if (del.dataset.pin !== undefined) { togglePinSession(del.dataset.id, del.dataset.pin !== '1'); return; }
+    deleteSession(del.dataset.id);
+    return;
+  }
   const item = ev.target.closest('button.session-item');
   if (item && item.dataset.id !== state.currentSessionId) {
     selectSession(item.dataset.id);
