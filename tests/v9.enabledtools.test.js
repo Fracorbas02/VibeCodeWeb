@@ -1,0 +1,63 @@
+// tests/v9.enabledtools.test.js — correctif v9 : la synchro du TOML agent généré par VibeCodeWeb
+// ne doit JAMAIS rétrécir enabled_tools (préserver les outils builtin ajoutés à la main dans
+// ~/.vibe/agents/<name>.toml, ex. web_search / web_fetch), tout en garantissant '*vcw_*'.
+// Et le script npm test passe par un glob (node --test tests/ échoue sur Node 22 : le dossier
+// est traité comme un module).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// VIBE_HOME bidon AVANT l'import de profiles.js (vibeHome() lit process.env à l'appel)
+const VIBE_HOME_TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-vibehome-'));
+process.env.VIBE_HOME = VIBE_HOME_TMP;
+
+const { __test } = await import('../src/features/profiles.js');
+const { parseToml } = await import('../src/features/mcp.js');
+const { vibeAgentToml, existingAgentTools, syncVibe } = __test;
+
+test('vibeAgentToml fusionne p.tools + outils existants + *vcw_* (dédupliqués)', () => {
+  const toml = vibeAgentToml({ name: 'neo', tools: ['fs_*'] }, ['web_search', 'web_fetch', '*vcw_*']);
+  const doc = parseToml(toml);
+  assert.deepEqual([...doc.enabled_tools].sort(), ['*vcw_*', 'fs_*', 'web_fetch', 'web_search']);
+});
+
+test('vibeAgentToml sans extraTools garde le comportement §39 (p.tools + *vcw_*)', () => {
+  const doc = parseToml(vibeAgentToml({ name: 'neo', tools: ['web_search'] }));
+  assert.deepEqual([...doc.enabled_tools].sort(), ['*vcw_*', 'web_search']);
+});
+
+test('syncVibe préserve les enabled_tools du TOML existant même après 2 synchros', async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-home-'));
+  const ctx = { config: { homeDir } };
+  const vd = { agents: path.join(VIBE_HOME_TMP, '.vibe', 'agents'), prompts: path.join(VIBE_HOME_TMP, '.vibe', 'prompts') };
+  fs.mkdirSync(vd.agents, { recursive: true });
+  fs.mkdirSync(vd.prompts, { recursive: true });
+  // TOML agent pré-existant, édité à la main (ex. web_search ajouté dans le CLI)
+  fs.writeFileSync(
+    path.join(vd.agents, 'neo.toml'),
+    ['agent_type = "agent"', 'enabled_tools = ["web_search", "web_fetch", "*vcw_*"]'].join('\n') + '\n',
+    { mode: 0o600 },
+  );
+  assert.deepEqual(existingAgentTools(vd, 'neo').sort(), ['*vcw_*', 'web_fetch', 'web_search']);
+
+  const p = { name: 'neo', kind: 'vibe', displayName: 'Neo', description: '', model: '', skills: [], tools: [] };
+  await syncVibe(ctx, p); // 1re synchro (profil vide côté vcw)
+  let doc = parseToml(fs.readFileSync(path.join(vd.agents, 'neo.toml'), 'utf8'));
+  assert.ok(doc.enabled_tools.includes('web_search'), 'web_search préservé après synchro 1');
+  assert.ok(doc.enabled_tools.includes('web_fetch'), 'web_fetch préservé après synchro 1');
+  assert.ok(doc.enabled_tools.includes('*vcw_*'), '*vcw_* toujours présent');
+
+  await syncVibe(ctx, p); // 2e synchro (ex. edit du profil dans l'UI)
+  doc = parseToml(fs.readFileSync(path.join(vd.agents, 'neo.toml'), 'utf8'));
+  assert.ok(doc.enabled_tools.includes('web_search'), 'web_search préservé après synchro 2 (pas de rétrécissement)');
+  assert.ok(doc.enabled_tools.includes('*vcw_*'));
+});
+
+test('existingAgentTools renvoie [] si TOML absent ou invalide', () => {
+  const vd = { agents: fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-agents-')) };
+  assert.deepEqual(existingAgentTools(vd, 'inconnu'), []);
+  fs.writeFileSync(path.join(vd.agents, 'casse.toml'), 'enabled_tools = [pas du toml');
+  assert.deepEqual(existingAgentTools(vd, 'casse'), []);
+});

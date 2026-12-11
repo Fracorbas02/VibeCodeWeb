@@ -216,12 +216,24 @@ function listProfiles(ctx) {
 
 /* ================= synchro vibe (TOML agent + prompt + AGENTS.md) ================= */
 
-function vibeAgentToml(p) {
+/** enabled_tools lus dans le TOML agent existant (~/.vibe/agents/<name>.toml) ; [] si absent/invalide. */
+function existingAgentTools(vd, name) {
+  try {
+    const doc = parseToml(fs.readFileSync(path.join(vd.agents, `${name}.toml`), 'utf8'));
+    return Array.isArray(doc.enabled_tools) ? doc.enabled_tools.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function vibeAgentToml(p, extraTools = []) {
   // §39 — enabled_tools est une allowlist GLOB (fnmatch, cf. vibe core/utils/matching.py) :
   // on y ajoute toujours '*vcw_*' pour ne jamais bloquer les outils MCP du serveur
   // « vibecodeweb-tools » (mémoire vcw_memory_write, kanban vcw_kanban_*, sessions, cron…)
-  const tools = [...(p.tools || [])];
-  if (!tools.includes('*vcw_*')) tools.push('*vcw_*');
+  // v9 — on PRÉSERVE aussi les outils déjà présents dans le TOML agent existant (ex.
+  // web_search / web_fetch ajoutés à la main dans ~/.vibe/agents/<name>.toml) :
+  // la synchro du profil ne doit jamais rétrécir la liste d'outils de l'agent.
+  const tools = [...new Set([...(p.tools || []), ...extraTools.filter((t) => typeof t === 'string' && t), '*vcw_*'])].slice(0, 200);
   return (
     `# Agent généré par VibeCodeWeb depuis le profil ~/.vibecodeweb/profiles/${p.name}/profile.toml\n` +
     `# Éditez le profil dans l'UI (vue Profils), pas ce fichier.\n` +
@@ -275,7 +287,7 @@ async function syncVibe(ctx, p) {
   const vd = vibeDirs(ctx);
   fs.mkdirSync(vd.agents, { recursive: true });
   fs.mkdirSync(vd.prompts, { recursive: true });
-  await writeAtomic(path.join(vd.agents, `${p.name}.toml`), vibeAgentToml(p));
+  await writeAtomic(path.join(vd.agents, `${p.name}.toml`), vibeAgentToml(p, existingAgentTools(vd, p.name)));
   await writeAtomic(path.join(vd.prompts, `${p.name}.md`), vibePromptMd(p));
 }
 
@@ -772,3 +784,5 @@ export function register(ctx) {
     });
   }));
 }
+
+export const __test = { vibeAgentToml, existingAgentTools, syncVibe };
