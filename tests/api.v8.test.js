@@ -1561,3 +1561,41 @@ test('gateway : POST /api/gateway/:platform/send (push sans run) + vcw gateway s
   assert.ok(raw.includes('gateway.send'));
   assert.ok(!raw.includes('push manuel') && !raw.includes('push cli'), 'contenu du push jamais audité');
 });
+
+/* ---------- v8 §33 : commande bot /title (renommer la conversation depuis la room) ---------- */
+
+test('gateway : /title — voir, renommer la session de la room (titleAuto figé), persistance', async () => {
+  const chatId = '888001';
+  let n = tgSent.length;
+  const send = async (text) => {
+    await api('POST', '/api/gateway/telegram/test', { chatId, text });
+    await waitTgSent(n + 1);
+    const t = String(tgSent[n].text);
+    n = tgSent.length;
+    return t;
+  };
+
+  // /title sans conversation → invite à créer la conversation d'abord
+  let t = await send('/title');
+  assert.match(t, /Aucune conversation active/);
+
+  // un message crée la room + session
+  t = await send('bonjour pour title');
+  assert.match(t, /pong\(bonjour pour title\)/);
+
+  // /title <texte> renomme
+  t = await send('/title Mon super titre');
+  assert.match(t, /Titre mis à jour : « Mon super titre »/);
+  const chats = await api('GET', '/api/gateway/telegram/chats');
+  const chat = chats.json.chats.find((c) => c.chatId === chatId);
+  assert.equal(chat.title, 'Mon super titre');
+  const sess = await api('GET', `/api/sessions/${chat.sessionId}`);
+  assert.equal(sess.json.session.title, 'Mon super titre');
+  assert.equal(sess.json.session.titleAuto, false);
+
+  // /title seul → titre actuel
+  t = await send('/title');
+  assert.match(t, /Titre actuel : « Mon super titre »/);
+
+  await api('DELETE', `/api/gateway/telegram/chats/${chatId}`);
+});

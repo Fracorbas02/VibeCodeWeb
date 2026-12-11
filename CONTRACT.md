@@ -1226,3 +1226,24 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   `POST send` → `sendMessage` reçu par le mock sans run, 400 (text vide / chatId invalide / chatId
   manquant), 404 plateforme inconnue, CLI `vcw gateway send` (exit 0, message arrivé), audit contient
   `gateway.send` mais jamais le contenu du message.
+
+## 33. Addendum v8 §33 — Commande bot `/title` (renommer la conversation depuis la room)
+
+### 33.1 Concept
+
+- Hermes renomme une conversation depuis le gateway. Ici : **`/title`** → titre actuel + usage ;
+  **`/title <texte>`** → renomme la session de la room (`session.title`, `titleAuto=false` figé —
+  plus de génération auto §27, `updatedAt` maj), met à jour `chats[roomId].title` et persiste
+  (`sessions.json` + `gateway.json`). Sans conversation active : invite à envoyer un message d'abord.
+  `/help` mentionne la commande.
+
+### 33.2 Périmètre v8 §33
+
+- **Modifiés** : `src/features/gateway.js`, `tests/api.v8.test.js`.
+
+### 33.3 Vérification exigée v8 §33
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 61 tests, 0 fail, dont :
+  `/title` sans room → « Aucune conversation active » ; message → `pong(…)` ; `/title Mon super titre`
+  → réponse « Titre mis à jour », mapping `chats` + session `title='Mon super titre'`,
+  `titleAuto:false` ; `/title` seul → « Titre actuel : … ».

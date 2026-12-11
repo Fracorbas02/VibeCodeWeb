@@ -698,8 +698,29 @@ export function register(ctx) {
       case '/start':
       case '/help':
         ensureRoom(pf, roomId, label);
-        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /profile [nom|none] (profil/agent de cette room). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer la conversation), /profile [nom|none] (profil/agent de cette room). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
         break;
+      case '/title': {
+        // §33 — /title (voir), /title <texte> (renommer la session de la room, fige titleAuto)
+        const arg = text.trim().split(/\s+/).slice(1).join(' ').trim();
+        if (!arg) {
+          await reply(session ? `Titre actuel : « ${session.title || 'sans titre'} ». Usage : /title <nouveau titre>.` : 'Aucune conversation active — envoyez un message pour en créer une.');
+          break;
+        }
+        if (!session) {
+          ensureRoom(pf, roomId, label);
+          await reply('Conversation créée — renvoyez /title <texte> pour la renommer.');
+          break;
+        }
+        session.title = arg.slice(0, 200);
+        session.titleAuto = false; // titre choisi via la room : plus de génération auto (§27)
+        session.updatedAt = new Date().toISOString();
+        ctx.store.saveSession(session);
+        chats[roomId].title = session.title;
+        store.persist();
+        await reply(`Titre mis à jour : « ${session.title} ».`);
+        break;
+      }
       case '/profile': {
         // §30 — /profile (voir), /profile <nom> (changer, nouvelle conversation), /profile none (défaut)
         const arg = (text.trim().split(/\s+/)[1] || '').toLowerCase();
