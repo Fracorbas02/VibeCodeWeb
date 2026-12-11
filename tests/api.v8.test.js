@@ -1236,3 +1236,46 @@ test('CLI vcw : health, sessions list/search/read/export, cron list, kanban next
   assert.equal(badTok.code, 1);
   assert.match(badTok.err, /unauthorized|401/);
 });
+
+/* ---------- v8 §27 : titre de session généré par LLM (autotitle) ---------- */
+
+test('autotitle : session sans titre → titre provisoire (60 car.) puis titre LLM après le 1er run ; PATCH manuel fige le titre', async () => {
+  const s = await api('POST', '/api/sessions', {}); // sans titre → titleAuto=true
+  const sid = s.json.session.id;
+  assert.equal(s.json.session.title, null);
+  assert.equal(s.json.session.titleAuto, true);
+
+  await api('POST', `/api/sessions/${sid}/messages`, { text: 'comment déployer un vps avec caddy et nginx en reverse proxy tls' });
+  {
+    const deadline = Date.now() + 5000;
+    let sess;
+    while (Date.now() < deadline) {
+      sess = (await api('GET', `/api/sessions/${sid}`)).json.session;
+      if (!sess.activeRunId && sess.entries.length >= 1) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    // le titre provisoire (60 car.) peut déjà avoir été remplacé par le titre LLM (faux vibe instantané)
+    assert.ok(!sess.title || sess.title.startsWith('comment déployer') || sess.title.startsWith('pong('));
+  }
+
+  // le hook onRunFinished génère le titre (faux vibe → le titre devient « pong(…) »)
+  const deadline = Date.now() + 10_000;
+  let sess;
+  while (Date.now() < deadline) {
+    sess = (await api('GET', `/api/sessions/${sid}`)).json.session;
+    if (sess.titleAuto === false && sess.title && !sess.title.startsWith('comment déployer')) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.equal(sess.titleAuto, false, 'titre LLM généré après le 1er run');
+  assert.match(sess.title, /^pong\(/);
+
+  // PATCH manuel → titleAuto=false, titre conservé
+  await api('PATCH', `/api/sessions/${sid}`, { title: 'Mon titre manuel' });
+  const after = await api('GET', `/api/sessions/${sid}`);
+  assert.equal(after.json.session.title, 'Mon titre manuel');
+  assert.equal(after.json.session.titleAuto, false);
+
+  // pas de tmp restant
+  const leftovers = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('vcw-title-'));
+  assert.equal(leftovers.length, 0, 'workdir temporaire du titre nettoyé');
+});

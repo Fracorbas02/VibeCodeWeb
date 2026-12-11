@@ -1050,3 +1050,30 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   `skills list` (« backup-skill » restaurée), `gateway status` (telegram), `cron add --every 3600`,
   **`run bonjour cli` → streaming SSE → affiche « pong(bonjour cli) »**, token absent → exit 2,
   mauvais token sur route protégée → exit 1.
+
+## 27. Addendum v8 §27 — Titre de session généré par LLM (façon Hermes)
+
+### 27.1 `src/features/autotitle.js` (nouveau, auto-chargée) + flag `titleAuto` (server.js)
+
+- `POST /api/sessions` sans `title` → `titleAuto: true` ; le 1er message pose le titre provisoire
+  (60 premiers car., §11.3) en conservant `titleAuto=true`. `PATCH /api/sessions/:id {title}` et
+  `POST /api/sessions/import` posent `titleAuto=false` (titre figé par l'utilisateur).
+- Hook `vibe.onRunFinished` : à la fin du 1er run `done` d'une session `titleAuto`, un **mini-run vibe
+  isolé** (spawn args tableau, workdir `vcw-title-*` en tmp, `--max-turns 2`, `--approval-policy`
+  `VIBECODEWEB_DELEGATE_APPROVAL|smart-approve`, `--output streaming`, env assaini, timeout 60 s puis
+  SIGKILL, tmp nettoyé en `finally`) reçoit « En 3 à 8 mots, titre court… » + extrait 1er user/1er
+  assistant (500 car. chacun) ; la dernière réponse assistant (≤ 80 car., guillemets retirés) devient
+  le titre, `titleAuto=false`, persisté. Garde anti-réentrance par session. Audit = `len:N` seulement.
+- `VIBECODEWEB_AUTOTITLE=0` désactive la feature (défaut 1).
+
+### 27.2 Périmètre v8 §27
+
+- **Nouveau** : `src/features/autotitle.js`. **Modifiés** : `server.js` (champ `titleAuto` à la
+  création, au titre auto du 1er message, au PATCH, à l'import), `.env.example`, `tests/api.v8.test.js`.
+
+### 27.3 Vérification exigée v8 §27
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 54 tests, 0 fail, dont :
+  session créée sans titre (`titleAuto:true`) → 1er message → run factice terminé → le hook génère le
+  titre (« pong(…) » avec le faux binaire), `titleAuto:false` ; `PATCH {title}` fige le titre manuel ;
+  aucun répertoire `vcw-title-*` restant.

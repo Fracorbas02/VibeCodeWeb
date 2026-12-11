@@ -382,6 +382,9 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
       typeof body.title === 'string' && body.title.trim()
         ? body.title.trim().slice(0, 200)
         : null,
+    // addendum v8 §27 — titleAuto=true si le titre n'a pas été donné par l'utilisateur :
+    // le 1er run terminé déclenche une génération de titre par LLM (feature autotitle.js)
+    titleAuto: !(typeof body.title === 'string' && body.title.trim()),
     workdir: w.real,
     model:
       typeof body.model === 'string' && body.model.trim() ? body.model.trim() : eff.defaultModel,
@@ -467,6 +470,7 @@ api('POST', '/api/sessions/import', ({ res, body, ip }) => {
   const session = {
     id: crypto.randomUUID(), // nouvel id : jamais de collision avec une session existante
     title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 200) : null,
+    titleAuto: false, // session importée : pas de génération auto de titre (§27)
     workdir: w.real,
     model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim().slice(0, 100) : eff.defaultModel,
     agent: kind === 'mistral' ? '' : agentName,
@@ -499,6 +503,7 @@ api('PATCH', '/api/sessions/:id', ({ res, params, body, ip }) => {
   if (!s) return;
   if (body && typeof body.title === 'string' && body.title.trim()) {
     s.title = body.title.trim().slice(0, 200);
+    s.titleAuto = false; // titre saisi par l'utilisateur : plus de génération auto (§27)
     s.updatedAt = new Date().toISOString();
     store.saveSession(s);
     audit(ip, 'session.update', s.id, 'updated');
@@ -524,9 +529,10 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
     return httpError(res, 400, 'bad_request', 'text requis (chaîne non vide)');
   }
   if (text.length > MAX_TEXT_LEN) return httpError(res, 400, 'bad_request', 'text trop long');
-  // addendum §11.3 — titre automatique depuis le premier message
+  // addendum §11.3 — titre automatique depuis le premier message (§27 : titleAuto → titre LLM ensuite)
   if (!s.title) {
     s.title = text.trim().slice(0, 60);
+    s.titleAuto = true;
     s.updatedAt = new Date().toISOString();
     store.saveSession(s);
   }

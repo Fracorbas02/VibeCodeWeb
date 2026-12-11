@@ -1,0 +1,127 @@
+/**
+ * src/features/autotitle.js — Titre de session généré par LLM façon Hermes (auto-chargée).
+ *
+ * Quand une session est créée SANS titre utilisateur (champ `titleAuto: true`, posé par server.js),
+ * le titre provisoire = 60 premiers caractères du 1er message (§11.3). À la fin du 1er run
+ * (hook `vibe.onRunFinished`, state=done), un mini-run vibe isolé (workdir temporaire, max-turns 2,
+ * spawn args tableau + env assaini, timeout 60 s, tmp nettoyé) résume la conversation en 3–8 mots
+ * et le titre définitif est enregistré (`titleAuto=false`, persisté, audit = longueur seulement).
+ * Un titre saisi manuellement (PATCH /api/sessions/:id) ou importé désactive la génération.
+ *
+ * Désactivable : VIBECODEWEB_AUTOTITLE=0. Zéro dépendance.
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { auditCall } from './mcp.js';
+import { sanitizedChildEnv } from '../core/config.js';
+
+const TITLE_TIMEOUT_MS = 60_000;
+const DELEGATE_APPROVALS = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+
+// mini-run vibe isolé → dernière réponse assistant (même contrat que vcw_delegate)
+function summarizeTitle(ctx, task) {
+  return new Promise((resolve) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-title-'));
+    const approval = String(process.env.VIBECODEWEB_DELEGATE_APPROVAL || 'smart-approve');
+    const runArgs = [
+      '--workdir', tmp,
+      '-p', task,
+      '--output', 'streaming',
+      '--max-turns', '2',
+      '--approval-policy', DELEGATE_APPROVALS.includes(approval) ? approval : 'smart-approve',
+      '--output-dir', path.join(tmp, 'runs'),
+    ];
+    const cleanup = () => {
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+    };
+    let child;
+    try {
+      child = spawn(ctx.config.vibeBin, runArgs, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch {
+      cleanup();
+      resolve('');
+      return;
+    }
+    let pending = '';
+    const entries = [];
+    child.stdout.on('data', (d) => {
+      pending += d.toString('utf8');
+      let i;
+      while ((i = pending.indexOf('\n')) >= 0) {
+        const line = pending.slice(0, i).trim();
+        pending = pending.slice(i + 1);
+        if (!line) continue;
+        try { entries.push(JSON.parse(line)); } catch { /* ignore */ }
+      }
+    });
+    child.stderr.on('data', () => {});
+    const killer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }, TITLE_TIMEOUT_MS);
+    if (typeof killer.unref === 'function') killer.unref();
+    child.on('error', () => {
+      clearTimeout(killer);
+      cleanup();
+      resolve('');
+    });
+    child.on('close', (code) => {
+      clearTimeout(killer);
+      if (pending.trim()) {
+        try { entries.push(JSON.parse(pending.trim())); } catch { /* ignore */ }
+      }
+      let last = '';
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (e && e.role === 'assistant' && typeof e.text === 'string' && e.text.trim()) {
+          last = e.text.trim();
+          break;
+        }
+      }
+      cleanup();
+      resolve(code === 0 || code === 3 ? last : '');
+    });
+  });
+}
+
+export function register(ctx) {
+  if (String(process.env.VIBECODEWEB_AUTOTITLE || '1') === '0') return; // désactivé explicitement
+  if (typeof ctx.vibe.onRunFinished !== 'function') return;
+  const running = new Set(); // garde par session (un seul titre généré à la fois)
+
+  ctx.vibe.onRunFinished((session, state) => {
+    try {
+      if (!session || state !== 'done' || !session.titleAuto || running.has(session.id)) return;
+      const entries = session.entries || [];
+      const firstUser = entries.find((e) => e && e.role === 'user' && (e.text || e.content));
+      const firstAssistant = [...entries].reverse().find((e) => e && e.role === 'assistant' && (e.text || e.content));
+      const excerpt = [firstUser, firstAssistant]
+        .filter(Boolean)
+        .map((e) => String(e.text || e.content).slice(0, 500))
+        .join('\n');
+      if (!excerpt) return;
+      running.add(session.id);
+      (async () => {
+        try {
+          const task =
+            'En 3 à 8 mots, donne un titre court pour cette conversation (français, sans ponctuation ' +
+            'finale, sans guillemets, pas de préfixe) :\n\n' + excerpt;
+          const title = (await summarizeTitle(ctx, task)).replace(/^["']|["']$/g, '').trim();
+          if (title) {
+            session.title = title.slice(0, 80);
+            session.titleAuto = false;
+            session.updatedAt = new Date().toISOString();
+            ctx.store.saveSession(session);
+            auditCall(ctx, 'autotitle', session.id, `len:${title.length}`); // jamais le titre dans l'audit
+          }
+        } finally {
+          running.delete(session.id);
+        }
+      })().catch(() => {
+        running.delete(session.id);
+      });
+    } catch { /* ignore */ }
+  });
+}
