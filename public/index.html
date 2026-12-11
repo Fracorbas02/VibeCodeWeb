@@ -490,44 +490,12 @@
           </div>
         </form>
 
-        <!-- Panneau gateway Telegram (addendum v8 §18) : état de la passerelle, toggle,
-             chats mappés (ouvrir / dissocier / lier), message de test -->
-        <h2>Gateway Telegram</h2>
-        <div class="panel" id="gateway-panel">
-          <h3>Passerelle Telegram (bot)</h3>
-          <p class="dim small">Le serveur interroge l’API Telegram en polling (getUpdates, aucun webhook entrant) : chaque chat est mappé vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée au chat. Configuré via <code>TELEGRAM_BOT_TOKEN</code> côté serveur (jamais affiché ici).</p>
-          <dl id="gateway-status" class="kv-list"></dl>
-          <p id="gateway-note" class="banner error" hidden>TELEGRAM_BOT_TOKEN non défini côté serveur — la passerelle est inactive.</p>
-          <div class="btn-row">
-            <button type="button" id="gateway-toggle-btn" class="primary">Activer</button>
-          </div>
-          <h3>Chats mappés</h3>
-          <div id="gateway-chat-list" class="card-list"></div>
-          <form id="gateway-link-form">
-            <h3>Lier un chat</h3>
-            <div class="form-grid">
-              <label for="gateway-link-chatid">Chat ID Telegram</label>
-              <input type="text" id="gateway-link-chatid" required maxlength="20" placeholder="-1001234567890">
-              <label for="gateway-link-session">Session liée (optionnel)</label>
-              <input type="text" id="gateway-link-session" maxlength="64" placeholder="id d’une session existante (sinon session « telegram: … » créée)">
-            </div>
-            <div class="btn-row">
-              <button type="submit" class="primary">Lier le chat</button>
-            </div>
-          </form>
-          <form id="gateway-test-form">
-            <h3>Tester un message</h3>
-            <div class="form-grid">
-              <label for="gateway-test-chatid">Chat ID</label>
-              <input type="text" id="gateway-test-chatid" required maxlength="20" placeholder="-1001234567890">
-              <label for="gateway-test-text">Texte</label>
-              <textarea id="gateway-test-text" rows="3" maxlength="20000" required placeholder="Message simulé, comme s’il venait de Telegram…"></textarea>
-            </div>
-            <div class="btn-row">
-              <button type="submit">Envoyer le test</button>
-            </div>
-          </form>
-        </div>
+        <!-- Panneau gateway multi-plateformes (addendum v8 §18/§20) : app.js rend UN sous-panneau
+             par plateforme exposée par GET /api/gateway/status (telegram, discord…) dans ce
+             conteneur — id="gateway-panel" conservé tel quel (test d’intégration) -->
+        <h2>Gateway</h2>
+        <p class="dim">Passerelles de chat <em>sortantes</em> (polling, aucun webhook entrant) : chaque room est mappée vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Tokens définis côté serveur uniquement (<code>TELEGRAM_BOT_TOKEN</code>, <code>DISCORD_BOT_TOKEN</code> — jamais affichés ici).</p>
+        <div id="gateway-panel"></div>
 
         <!-- Outils personnalisés exposés à vibe via le pont MCP stdio « vibecodeweb-tools » (addendum v4 §13.4) -->
         <h2>Outils personnalisés</h2>

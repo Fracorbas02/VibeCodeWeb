@@ -1398,11 +1398,12 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
 #tool-http-block .form-grid, #tool-command-block .form-grid { margin-top: 4px; }
 #tool-cmd-warning { margin: 12px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; border-bottom: none; }
 
-/* ---------- réglages : panneau gateway Telegram (addendum v8 §18) ---------- */
-#gateway-status { margin: 0 0 4px; }
-#gateway-note { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; border-bottom: none; }
-#gateway-panel form { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
-#gateway-panel form h3 { margin-top: 0; }
+/* ---------- réglages : panneau gateway multi-plateformes (addendum v8 §18/§20) ---------- */
+/* #gateway-panel = conteneur ; chaque sous-panneau .gateway-platform est un .panel rendu à la volée */
+.gateway-status { margin: 0 0 4px; }
+.gateway-note { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; border-bottom: none; }
+.gateway-platform form { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+.gateway-platform form h3 { margin-top: 0; }
 .gateway-chat-card .card-head .btn-row { margin-top: 0; }
 .gateway-chat-card p.dim { margin: 0; }
 

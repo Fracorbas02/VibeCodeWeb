@@ -12,9 +12,10 @@
  *   - §13.4/§13.5 section « Outils personnalisés » dans Réglages : CRUD vcw_*, toggle, exporter
  *     JSON, importer JSON, « (Ré)installer dans vibe » (POST /api/tools/install).
  *   - §13.3 note « contexte auto : <homeDir>/agents/<nom> » sous les agents locaux.
- *   - Addendum v8 §18 (frontend) : panneau « Gateway Telegram » dans Réglages
- *     (GET /api/gateway/status, POST …/telegram/toggle, GET/POST/DELETE …/telegram/chats,
- *     POST …/telegram/test) ; « + Synchroniser un dépôt » dans la section Skills de #/agents
+ *   - Addendum v8 §18/§20 (frontend) : panneau « Gateway » multi-plateformes dans Réglages
+ *     (GET /api/gateway/status → boucle sur les plateformes exposées, telegram/discord… ;
+ *     POST …/:platform/toggle, GET/POST/DELETE …/:platform/chats, POST …/:platform/test) ;
+ *     « + Synchroniser un dépôt » dans la section Skills de #/agents
  *     (POST /api/skills/sync) ; « Importer une session » à côté de la recherche des
  *     conversations (POST /api/sessions/import, contenu du fichier envoyé UNIQUEMENT là).
  *   - Addendum v8 §19 (frontend) : vue « Kanban » (#/kanban) — sélecteur de board (+/modifier/
@@ -107,8 +108,9 @@ const state = {
   skills: [],            // GET /api/skills (skills ~/.vibe/skills)
   mcp: [],
   tools: [],             // GET /api/tools (outils personnalisés, addendum v4 §13.4)
-  gateway: null,         // GET /api/gateway/status → { telegram:{configured,enabled,polling,chats,lastUpdateId} } (addendum v8 §18)
-  gatewayChats: [],      // GET /api/gateway/telegram/chats → { chats:[{chatId,sessionId,title,createdAt}] }
+  gateway: null,         // GET /api/gateway/status → { <platform>:{configured,enabled,polling,chats,lastUpdateId|lastMessageId} } (v8 §18/§20)
+  gatewayChats: {},      // platform → GET /api/gateway/<platform>/chats → chats:[{chatId,sessionId,title,createdAt}] (null = erreur)
+  gatewayChatErrors: {}, // platform → message d’erreur du GET …/chats
   cronJobs: [],          // GET /api/cron (tâches planifiées façon Hermes, addendum v8)
   taskRunSessions: {},   // jobId -> sessionId du dernier run manuel (POST /api/cron/:id/run → 202)
   kanbanBoards: [],      // GET /api/kanban → boards + taskCounts (kanban façon Hermes, addendum v8 §19)
@@ -3996,129 +3998,273 @@ async function loadAuditView() {
   }
 }
 
-/* ---------- panneau « Gateway Telegram » (vue Réglages, addendum v8 §18) ----------
- * Contrat API (src/features/gateway.js) :
- *   GET    /api/gateway/status                    → { telegram:{ configured, enabled, polling, chats, lastUpdateId } }
- *   POST   /api/gateway/telegram/toggle {enabled} → { telegram:{…} } (503 not_configured si TELEGRAM_BOT_TOKEN absent)
- *   GET    /api/gateway/telegram/chats            → { chats:[{ chatId, sessionId, title, createdAt }] }
- *   POST   /api/gateway/telegram/chats {chatId, sessionId?} → 201 { chat }
- *   DELETE /api/gateway/telegram/chats/:chatId    → { ok:true } (unlink ; la session est conservée)
- *   POST   /api/gateway/telegram/test {chatId, text} → 202 { enqueued:true, queueDepth }
- * Toutes les mutations passent par api() (header X-Requested-With). */
-const RE_GW_CHAT_ID = /^-?\d{1,19}$/; // même validation que RE_CHAT_ID côté serveur
+/* ---------- panneau « Gateway » multi-plateformes (vue Réglages, addendum v8 §18/§20) ----------
+ * Contrat API (src/features/gateway.js, routes génériques par plateforme) :
+ *   GET    /api/gateway/status                     → { telegram:{ configured, enabled, polling, chats, lastUpdateId }, discord:{ …, lastMessageId } }
+ *   POST   /api/gateway/:platform/toggle {enabled} → { <platform>:{…} } (503 not_configured si <PLATFORM>_BOT_TOKEN absent)
+ *   GET    /api/gateway/:platform/chats            → { chats:[{ chatId, sessionId, title, createdAt }] }
+ *   POST   /api/gateway/:platform/chats {chatId, sessionId?, label?} → 201 { chat }
+ *   DELETE /api/gateway/:platform/chats/:chatId    → { ok:true } (unlink ; la session est conservée)
+ *   POST   /api/gateway/:platform/test {chatId, text, label?} → 202 { enqueued:true, queueDepth }
+ * Toutes les mutations passent par api() (header X-Requested-With). Le panneau est rendu en
+ * boucle sur les clés de /api/gateway/status : UN sous-panneau par plateforme (ids dynamiques
+ * « gateway-…-<platform> »), dans le conteneur englobant id="gateway-panel" (contrat test). */
+const RE_GW_CHAT_ID = {
+  telegram: /^-?\d{1,19}$/, // même validation que RE_TG_CHAT_ID côté serveur
+  discord: /^\d{1,20}$/,    // snowflake Discord (RE_DC_ROOM_ID côté serveur)
+};
+const RE_GW_CHAT_ID_FALLBACK = /^[^\s]{1,64}$/; // plateforme future : non vide, sans espace (le serveur revalide)
+const GW_PLATFORM_META = {
+  telegram: {
+    label: 'Telegram', icon: '✈️',
+    chatIdLabel: 'Chat ID Telegram', chatIdPlaceholder: '-1001234567890',
+    chatIdHint: 'entier Telegram attendu, ex. -1001234567890',
+    sessionHint: 'id d’une session existante (sinon session « telegram: … » créée)',
+  },
+  discord: {
+    label: 'Discord', icon: '💬',
+    chatIdLabel: 'ID de salon Discord', chatIdPlaceholder: '123456789012345678',
+    chatIdHint: 'snowflake Discord attendu (chiffres uniquement), ex. 123456789012345678',
+    sessionHint: 'id d’une session existante (sinon session « discord: … » créée)',
+  },
+};
+const gwPanels = new Map(); // platform → { root, dl, note, btn, list } (sous-panneaux construits à la volée)
+
+function gwMeta(p) {
+  return GW_PLATFORM_META[p] || {
+    label: p.charAt(0).toUpperCase() + p.slice(1), icon: '🌐',
+    chatIdLabel: 'ID de room', chatIdPlaceholder: '…',
+    chatIdHint: 'identifiant de room attendu par ' + p,
+    sessionHint: 'id d’une session existante (sinon session « ' + p + ': … » créée)',
+  };
+}
+function gwChatIdOk(p, chatId) {
+  return (RE_GW_CHAT_ID[p] || RE_GW_CHAT_ID_FALLBACK).test(chatId);
+}
+function gwCursorKey(t) {
+  // telegram → lastUpdateId, discord → lastMessageId : toute clé /^last[A-Z]/ convient
+  return Object.keys(t).find((k) => /^last[A-Z]/.test(k)) || null;
+}
 
 async function loadGateway() {
   try {
     const data = await api('/api/gateway/status');
-    state.gateway = (data && data.telegram) || null;
+    state.gateway = data && typeof data === 'object' && !Array.isArray(data) ? data : null;
   } catch (e) {
     if (e.status === 401) throw e;
     state.gateway = null; // route absente (backend sans gateway) : panneau inactif, note affichée
   }
-  renderGatewayStatus();
-  try { await loadGatewayChats(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+  state.gatewayChats = {};
+  state.gatewayChatErrors = {};
+  ensureGatewayPanels(); // squelette : un sous-panneau par plateforme (ou note « route absente »)
+  if (!state.gateway) return;
+  for (const p of Object.keys(state.gateway)) renderGatewayStatus(p);
+  await Promise.all(Object.keys(state.gateway).map((p) => loadGatewayChats(p)));
 }
 
-function renderGatewayStatus() {
-  const dl = byId('gateway-status');
-  const note = byId('gateway-note');
-  const btn = byId('gateway-toggle-btn');
-  if (!dl) return;
+function ensureGatewayPanels() {
+  const root = byId('gateway-panel');
+  if (!root) return;
+  const platforms = state.gateway ? Object.keys(state.gateway) : [];
+  for (const [p, refs] of Array.from(gwPanels)) { // sous-panneaux des plateformes disparues
+    if (!platforms.includes(p)) { refs.root.remove(); gwPanels.delete(p); }
+  }
+  if (!platforms.length) {
+    gwPanels.clear();
+    root.replaceChildren();
+    root.appendChild(el('p', 'banner error', state.gateway === null
+      ? 'Route /api/gateway indisponible pour l’instant (backend sans passerelle) — panneau inactif.'
+      : 'Aucune plateforme de passerelle exposée par /api/gateway/status.'));
+    return;
+  }
+  for (const p of platforms) {
+    if (!gwPanels.has(p)) root.appendChild(buildGatewayPlatformPanel(p));
+  }
+}
+
+function buildGatewayPlatformPanel(p) {
+  const meta = gwMeta(p);
+  const root = el('section', 'panel gateway-platform');
+  root.id = 'gateway-panel-' + p;
+  root.dataset.platform = p;
+  root.appendChild(el('h3', null, meta.icon + ' Passerelle ' + meta.label));
+  const desc = el('p', 'dim small');
+  desc.appendChild(document.createTextNode(
+    'Le serveur interroge l’API ' + meta.label + ' en polling (aucun webhook entrant) : chaque room est mappée vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Configuré via '));
+  desc.appendChild(el('code', null, p.toUpperCase() + '_BOT_TOKEN'));
+  desc.appendChild(document.createTextNode(' côté serveur (jamais affiché ici).'));
+  root.appendChild(desc);
+
+  const dl = el('dl', 'kv-list gateway-status');
+  dl.id = 'gateway-status-' + p;
+  root.appendChild(dl);
+  const note = el('p', 'banner error gateway-note');
+  note.id = 'gateway-note-' + p;
+  note.hidden = true;
+  root.appendChild(note);
+  const btnRow = el('div', 'btn-row');
+  const btn = el('button', 'primary', 'Activer');
+  btn.type = 'button';
+  btn.id = 'gateway-toggle-btn-' + p;
+  btn.dataset.gwAction = 'toggle';
+  btn.dataset.platform = p;
+  btnRow.appendChild(btn);
+  root.appendChild(btnRow);
+
+  root.appendChild(el('h3', null, 'Rooms mappées'));
+  const list = el('div', 'card-list gateway-chat-list');
+  list.id = 'gateway-chat-list-' + p;
+  root.appendChild(list);
+
+  const linkForm = el('form');
+  linkForm.id = 'gateway-link-form-' + p;
+  linkForm.dataset.gwForm = 'link';
+  linkForm.dataset.platform = p;
+  linkForm.appendChild(el('h3', null, 'Lier une room'));
+  const gridL = el('div', 'form-grid');
+  const lblChatL = el('label', null, meta.chatIdLabel);
+  lblChatL.htmlFor = 'gateway-link-chatid-' + p;
+  const chatL = el('input');
+  chatL.type = 'text'; chatL.id = 'gateway-link-chatid-' + p; chatL.name = 'chatId';
+  chatL.required = true; chatL.maxLength = 20; chatL.placeholder = meta.chatIdPlaceholder;
+  const lblSess = el('label', null, 'Session liée (optionnel)');
+  lblSess.htmlFor = 'gateway-link-session-' + p;
+  const sessL = el('input');
+  sessL.type = 'text'; sessL.id = 'gateway-link-session-' + p; sessL.name = 'sessionId';
+  sessL.maxLength = 64; sessL.placeholder = meta.sessionHint;
+  gridL.appendChild(lblChatL); gridL.appendChild(chatL);
+  gridL.appendChild(lblSess); gridL.appendChild(sessL);
+  linkForm.appendChild(gridL);
+  const rowL = el('div', 'btn-row');
+  const subL = el('button', 'primary', 'Lier la room');
+  subL.type = 'submit';
+  rowL.appendChild(subL);
+  linkForm.appendChild(rowL);
+  root.appendChild(linkForm);
+
+  const testForm = el('form');
+  testForm.id = 'gateway-test-form-' + p;
+  testForm.dataset.gwForm = 'test';
+  testForm.dataset.platform = p;
+  testForm.appendChild(el('h3', null, 'Tester un message'));
+  const gridT = el('div', 'form-grid');
+  const lblChatT = el('label', null, meta.chatIdLabel);
+  lblChatT.htmlFor = 'gateway-test-chatid-' + p;
+  const chatT = el('input');
+  chatT.type = 'text'; chatT.id = 'gateway-test-chatid-' + p; chatT.name = 'chatId';
+  chatT.required = true; chatT.maxLength = 20; chatT.placeholder = meta.chatIdPlaceholder;
+  const lblText = el('label', null, 'Texte');
+  lblText.htmlFor = 'gateway-test-text-' + p;
+  const textT = el('textarea');
+  textT.id = 'gateway-test-text-' + p; textT.name = 'text';
+  textT.rows = 3; textT.maxLength = 20000; textT.required = true;
+  textT.placeholder = 'Message simulé, comme s’il venait de ' + meta.label + '…';
+  gridT.appendChild(lblChatT); gridT.appendChild(chatT);
+  gridT.appendChild(lblText); gridT.appendChild(textT);
+  testForm.appendChild(gridT);
+  const rowT = el('div', 'btn-row');
+  const subT = el('button', null, 'Envoyer le test');
+  subT.type = 'submit';
+  rowT.appendChild(subT);
+  testForm.appendChild(rowT);
+  root.appendChild(testForm);
+
+  gwPanels.set(p, { root, dl, note, btn, list });
+  return root;
+}
+
+function renderGatewayStatus(p) {
+  const refs = gwPanels.get(p);
+  const t = state.gateway && state.gateway[p];
+  if (!refs || !t) return;
+  const { dl, note, btn } = refs;
   dl.replaceChildren();
-  const t = state.gateway;
   const addRow = (k) => {
     dl.appendChild(el('dt', null, k));
     const dd = el('dd');
     dl.appendChild(dd);
     return dd;
   };
-  if (!t) {
-    addRow('État').textContent = 'indisponible (route /api/gateway/status absente côté serveur)';
-    if (note) {
-      note.hidden = false;
-      note.textContent = 'Route /api/gateway indisponible pour l’instant (backend sans passerelle) — panneau inactif.';
-    }
-    if (btn) { btn.disabled = true; btn.textContent = 'Activer'; btn.classList.remove('danger'); }
-    return;
-  }
   addRow('Configuration').textContent = t.configured ? 'configurée' : 'non configurée';
   const ddEtat = addRow('État');
   ddEtat.appendChild(el('span', 'badge ' + (t.enabled ? 'ok' : 'off'), t.enabled ? 'activée' : 'désactivée'));
   if (t.polling) ddEtat.appendChild(el('span', 'badge run', 'polling actif'));
-  addRow('Chats mappés').textContent = String(t.chats);
-  addRow('lastUpdateId').textContent = t.lastUpdateId == null ? '—' : String(t.lastUpdateId);
-  if (note) {
-    note.hidden = t.configured;
-    if (!t.configured) note.textContent = 'TELEGRAM_BOT_TOKEN non défini côté serveur — la passerelle est inactive.';
-  }
-  if (btn) {
-    btn.disabled = !t.configured;
-    btn.textContent = t.enabled ? 'Désactiver' : 'Activer';
-    btn.classList.toggle('danger', !!t.enabled);
-    btn.classList.toggle('primary', !t.enabled);
-  }
+  addRow('Rooms mappées').textContent = String(t.chats == null ? 0 : t.chats);
+  const ck = gwCursorKey(t);
+  addRow(ck || 'cursor').textContent = ck && t[ck] != null ? String(t[ck]) : '—';
+  note.hidden = !!t.configured;
+  if (!t.configured) note.textContent = p.toUpperCase() + '_BOT_TOKEN non défini côté serveur — la passerelle ' + p + ' est inactive.';
+  btn.disabled = !t.configured;
+  btn.textContent = t.enabled ? 'Désactiver' : 'Activer';
+  btn.classList.toggle('danger', !!t.enabled);
+  btn.classList.toggle('primary', !t.enabled);
 }
 
-async function loadGatewayChats() {
-  const box = byId('gateway-chat-list');
+async function loadGatewayChats(p) {
   try {
-    const data = await api('/api/gateway/telegram/chats');
-    state.gatewayChats = (data && data.chats) || [];
+    const data = await api('/api/gateway/' + encodeURIComponent(p) + '/chats');
+    state.gatewayChats[p] = (data && data.chats) || [];
   } catch (e) {
     if (e.status === 401) throw e;
-    state.gatewayChats = [];
-    if (box) {
-      box.replaceChildren();
-      box.appendChild(el('p', 'empty', 'Chats indisponibles — ' + e.message + '.'));
-    }
-    return;
+    state.gatewayChats[p] = null;
+    state.gatewayChatErrors[p] = e.message;
   }
-  renderGatewayChats();
+  renderGatewayChats(p);
 }
 
-function renderGatewayChats() {
-  const box = byId('gateway-chat-list');
-  if (!box) return;
-  box.replaceChildren();
-  if (!state.gatewayChats.length) {
-    box.appendChild(el('p', 'empty', 'Aucun chat Telegram mappé — liez-en un ci-dessous.'));
+function renderGatewayChats(p) {
+  const refs = gwPanels.get(p);
+  if (!refs) return;
+  const list = refs.list;
+  const chats = state.gatewayChats[p];
+  list.replaceChildren();
+  if (chats == null) {
+    list.appendChild(el('p', 'empty', 'Rooms indisponibles — ' + (state.gatewayChatErrors[p] || 'chargement…') + '.'));
     return;
   }
-  for (const c of state.gatewayChats) {
+  if (!chats.length) {
+    list.appendChild(el('p', 'empty', 'Aucune room ' + p + ' mappée — liez-en une ci-dessous.'));
+    return;
+  }
+  for (const c of chats) {
     const card = el('div', 'card gateway-chat-card');
-    card.dataset.chatid = c.chatId;
     const head = el('div', 'card-head');
-    head.appendChild(el('strong', null, c.title || ('chat ' + c.chatId)));
+    head.appendChild(el('strong', null, c.title || ('room ' + c.chatId)));
     head.appendChild(el('span', 'badge dir', String(c.chatId)));
     const btns = el('div', 'btn-row');
     const open = el('button', 'btn-mini', 'Ouvrir');
     open.type = 'button';
-    open.dataset.action = 'open';
+    open.dataset.gwAction = 'open';
+    open.dataset.platform = p;
     open.dataset.chatid = c.chatId;
     open.dataset.sessionid = c.sessionId || '';
     open.title = 'Ouvrir la session liée dans le chat (' + (c.sessionId || '—') + ')';
     const unlink = el('button', 'btn-mini danger', 'Dissocier');
     unlink.type = 'button';
-    unlink.dataset.action = 'unlink';
+    unlink.dataset.gwAction = 'unlink';
+    unlink.dataset.platform = p;
     unlink.dataset.chatid = c.chatId;
-    unlink.title = 'Dissocier ce chat (la session liée est conservée)';
+    unlink.title = 'Dissocier cette room (la session liée est conservée)';
     btns.appendChild(open);
     btns.appendChild(unlink);
     head.appendChild(btns);
     card.appendChild(head);
     card.appendChild(el('p', 'dim small',
       'session : ' + (c.sessionId || '—') + (c.createdAt ? ' · créé ' + fmtRel(c.createdAt) : '')));
-    box.appendChild(card);
+    list.appendChild(card);
   }
 }
 
-async function onGatewayChatListClick(ev) {
-  const b = ev.target.closest('button[data-action]');
-  if (!b) return;
+/* Délégation sur #gateway-panel : les sous-panneaux sont rendus à la volée (plateformes futures comprises). */
+async function onGatewayClick(ev) {
+  const b = ev.target.closest('button[data-gw-action]');
+  if (!b || !b.dataset.platform) return;
+  const p = b.dataset.platform;
+  if (b.dataset.gwAction === 'toggle') return onGatewayToggle(p);
   const chatId = b.dataset.chatid;
-  if (b.dataset.action === 'open') {
+  if (b.dataset.gwAction === 'open') {
     const sid = b.dataset.sessionid;
-    if (!sid) { banner('Ce chat n’est lié à aucune session.', true); return; }
+    if (!sid) { banner('Cette room n’est liée à aucune session.', true); return; }
     try {
       // même pattern qu’un clic sur la sidebar / qu’une création de chat
       await loadSessions(sid);
@@ -4129,49 +4275,62 @@ async function onGatewayChatListClick(ev) {
     }
     return;
   }
-  if (b.dataset.action === 'unlink') {
-    if (!confirm('Dissocier le chat ' + chatId + ' ? La session liée est conservée.')) return;
+  if (b.dataset.gwAction === 'unlink') {
+    if (!confirm('Dissocier la room ' + chatId + ' (' + p + ') ? La session liée est conservée.')) return;
     try {
-      await api('/api/gateway/telegram/chats/' + encodeURIComponent(chatId), { method: 'DELETE' });
-      banner('Chat ' + chatId + ' dissocié (session conservée).', false);
-      await loadGateway(); // rafraîchit la liste + le panneau d’état (compteur de chats)
+      await api('/api/gateway/' + encodeURIComponent(p) + '/chats/' + encodeURIComponent(chatId), { method: 'DELETE' });
+      banner('Room ' + chatId + ' dissociée sur ' + p + ' (session conservée).', false);
+      await loadGateway(); // rafraîchit tous les panneaux (compteur de rooms + listes)
     } catch (e) {
       if (e.status !== 401) banner(e.message, true);
     }
   }
 }
 
-async function onGatewayToggle() {
-  const t = state.gateway;
+function onGatewaySubmit(ev) {
+  const form = ev.target.closest('form[data-gw-form]');
+  if (!form || !form.dataset.platform) return;
+  ev.preventDefault();
+  const p = form.dataset.platform;
+  if (form.dataset.gwForm === 'link') onGatewayLinkSubmit(p, form);
+  else if (form.dataset.gwForm === 'test') onGatewayTestSubmit(p, form);
+}
+
+async function onGatewayToggle(p) {
+  const t = state.gateway && state.gateway[p];
   if (!t || !t.configured) {
-    banner('Passerelle non configurée : TELEGRAM_BOT_TOKEN non défini côté serveur.', true);
+    banner('Passerelle ' + p + ' non configurée : ' + p.toUpperCase() + '_BOT_TOKEN non défini côté serveur.', true);
     return;
   }
   try {
-    const data = await api('/api/gateway/telegram/toggle', { method: 'POST', body: { enabled: !t.enabled } });
-    state.gateway = (data && data.telegram) || null;
-    banner('Passerelle Telegram ' + (state.gateway && state.gateway.enabled ? 'activée.' : 'désactivée.'), false);
+    const data = await api('/api/gateway/' + encodeURIComponent(p) + '/toggle', { method: 'POST', body: { enabled: !t.enabled } });
+    if (data && data[p]) state.gateway[p] = data[p];
+    banner('Passerelle ' + gwMeta(p).label + ' ' + (state.gateway[p] && state.gateway[p].enabled ? 'activée.' : 'désactivée.'), false);
   } catch (e) {
-    if (e.status === 503 || e.code === 'not_configured') banner('Passerelle non configurée : TELEGRAM_BOT_TOKEN non défini côté serveur.', true);
+    if (e.status === 503 || e.code === 'not_configured') banner('Passerelle ' + p + ' non configurée : ' + p.toUpperCase() + '_BOT_TOKEN non défini côté serveur.', true);
     else if (e.status !== 401) banner(e.message, true);
   }
-  renderGatewayStatus(); // rafraîchit le panneau (bouton Activer/Désactiver, badges)
+  renderGatewayStatus(p); // rafraîchit le sous-panneau (bouton Activer/Désactiver, badges)
 }
 
-async function onGatewayLinkSubmit(ev) {
-  ev.preventDefault();
-  const chatId = byId('gateway-link-chatid').value.trim();
-  const sessionId = byId('gateway-link-session').value.trim();
-  if (!RE_GW_CHAT_ID.test(chatId)) {
-    banner('chatId invalide (entier Telegram attendu, ex. -1001234567890).', true);
+function gwFormValue(form, name) {
+  const input = form.querySelector('[name="' + name + '"]');
+  return input ? input.value : '';
+}
+
+async function onGatewayLinkSubmit(p, form) {
+  const chatId = gwFormValue(form, 'chatId').trim();
+  const sessionId = gwFormValue(form, 'sessionId').trim();
+  if (!gwChatIdOk(p, chatId)) {
+    banner('chatId invalide pour ' + p + ' (' + gwMeta(p).chatIdHint + ').', true);
     return;
   }
   const body = { chatId };
-  if (sessionId) body.sessionId = sessionId; // vide → le serveur crée la session « telegram: … »
+  if (sessionId) body.sessionId = sessionId; // vide → le serveur crée la session « <platform>: … »
   try {
-    const data = await api('/api/gateway/telegram/chats', { method: 'POST', body });
-    ev.target.reset();
-    banner('Chat ' + chatId + ' lié' +
+    const data = await api('/api/gateway/' + encodeURIComponent(p) + '/chats', { method: 'POST', body });
+    form.reset();
+    banner('Room ' + chatId + ' liée sur ' + p +
       (data && data.chat && data.chat.sessionId ? ' à la session ' + data.chat.sessionId : '') + '.', false);
     await loadGateway();
   } catch (e) {
@@ -4179,12 +4338,11 @@ async function onGatewayLinkSubmit(ev) {
   }
 }
 
-async function onGatewayTestSubmit(ev) {
-  ev.preventDefault();
-  const chatId = byId('gateway-test-chatid').value.trim();
-  const text = byId('gateway-test-text').value;
-  if (!RE_GW_CHAT_ID.test(chatId)) {
-    banner('chatId invalide (entier Telegram attendu, ex. -1001234567890).', true);
+async function onGatewayTestSubmit(p, form) {
+  const chatId = gwFormValue(form, 'chatId').trim();
+  const text = gwFormValue(form, 'text');
+  if (!gwChatIdOk(p, chatId)) {
+    banner('chatId invalide pour ' + p + ' (' + gwMeta(p).chatIdHint + ').', true);
     return;
   }
   if (!text.trim() || text.length > 20000) {
@@ -4192,10 +4350,10 @@ async function onGatewayTestSubmit(ev) {
     return;
   }
   try {
-    const data = await api('/api/gateway/telegram/test', { method: 'POST', body: { chatId, text } });
-    ev.target.reset();
+    const data = await api('/api/gateway/' + encodeURIComponent(p) + '/test', { method: 'POST', body: { chatId, text } });
+    form.reset();
     const depth = data && data.queueDepth != null ? ' (file : ' + data.queueDepth + ' message(s))' : '';
-    banner('Message de test mis en file sur le chat ' + chatId + depth + '.', false);
+    banner('Message de test mis en file sur la room ' + chatId + ' (' + p + ')' + depth + '.', false);
     await loadGateway();
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
@@ -5550,11 +5708,13 @@ function wireEvents() {
   byId('mistral-form').addEventListener('submit', onMistralSubmit);
   byId('settings-form').addEventListener('submit', onSettingsSubmit);
   byId('mcp-form').addEventListener('submit', onMcpSubmit);
-  // panneau « Gateway Telegram » (vue Réglages, addendum v8 §18)
-  byId('gateway-toggle-btn').addEventListener('click', onGatewayToggle);
-  byId('gateway-chat-list').addEventListener('click', onGatewayChatListClick);
-  byId('gateway-link-form').addEventListener('submit', onGatewayLinkSubmit);
-  byId('gateway-test-form').addEventListener('submit', onGatewayTestSubmit);
+  // panneau « Gateway » multi-plateformes (vue Réglages, addendum v8 §18/§20) : délégation sur le
+  // conteneur #gateway-panel, les sous-panneaux par plateforme étant rendus à la volée
+  const gwRoot = byId('gateway-panel');
+  if (gwRoot) {
+    gwRoot.addEventListener('click', onGatewayClick);
+    gwRoot.addEventListener('submit', onGatewaySubmit);
+  }
   // §13.4/§13.5 — outils personnalisés
   byId('tool-new').addEventListener('click', onToolNew);
   byId('tool-export').addEventListener('click', onToolExport);
