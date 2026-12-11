@@ -598,10 +598,25 @@ export function register(ctx) {
     return null;
   }
 
-  function ensureRoom(pf, roomId, label) {
+  // §30 — liste des profils disponibles (<homeDir>/profiles/<nom>/profile.toml)
+  function listProfiles() {
+    const dir = path.join(ctx.config.homeDir, 'profiles');
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && fs.existsSync(path.join(dir, d.name, 'profile.toml')))
+        .map((d) => d.name)
+        .sort();
+    } catch {
+      return [];
+    }
+  }
+
+  function ensureRoom(pf, roomId, label, profileOpt) {
     const chats = store.data[pf.key].chats;
     const existing = chats[roomId];
     if (existing && ctx.store.getSession(existing.sessionId)) return existing;
+    // §30 — profil de la room : override explicite, sinon profil déjà mémorisé, sinon défaut
+    const profile = profileOpt !== undefined ? profileOpt : ((existing && existing.profile) || null);
     const eff = effectiveDefaults(ctx);
     const now = new Date().toISOString();
     const title = `${pf.key}: ${String(label || roomId).slice(0, 180)}`;
@@ -610,8 +625,8 @@ export function register(ctx) {
       title,
       workdir: ctx.config.homeDir,
       model: eff.defaultModel,
-      agent: eff.defaultAgent || '',
-      profile: eff.defaultProfile || null,
+      agent: profile || eff.defaultAgent || '',
+      profile: profile || eff.defaultProfile || null,
       projectId: null,
       promptId: null,
       mode: null,
@@ -626,7 +641,7 @@ export function register(ctx) {
       gateway: pf.key,
     };
     ctx.store.insertSession(session);
-    chats[roomId] = { sessionId: session.id, title, createdAt: now };
+    chats[roomId] = { sessionId: session.id, title, createdAt: now, ...(profile ? { profile } : {}) };
     store.persist();
     auditCall(ctx, pf.key, 'gateway.chat.link', roomId, `auto:${session.id}`);
     return chats[roomId];
@@ -681,8 +696,36 @@ export function register(ctx) {
       case '/start':
       case '/help':
         ensureRoom(pf, roomId, label);
-        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status. Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /profile [nom|none] (profil/agent de cette room). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
         break;
+      case '/profile': {
+        // §30 — /profile (voir), /profile <nom> (changer, nouvelle conversation), /profile none (défaut)
+        const arg = (text.trim().split(/\s+/)[1] || '').toLowerCase();
+        if (!arg) {
+          const cur = (chats[roomId] && chats[roomId].profile) || effectiveDefaults(ctx).defaultProfile || null;
+          const avail = listProfiles();
+          await reply(`Profil actuel : ${cur ? `« ${cur} »` : 'défaut'}. Disponibles : ${avail.length ? avail.join(', ') : '(aucun)'}. Usage : /profile <nom> ou /profile none.`);
+          break;
+        }
+        if (arg === 'none') {
+          if (chats[roomId]) delete chats[roomId];
+          ensureRoom(pf, roomId, label, null);
+          await reply('Profil par défaut rétabli (nouvelle conversation).');
+          break;
+        }
+        if (!RE_ID.test(arg)) {
+          await reply('Nom de profil invalide (^ [A-Za-z0-9_-]{1,64} $).');
+          break;
+        }
+        if (!fs.existsSync(path.join(ctx.config.homeDir, 'profiles', arg, 'profile.toml'))) {
+          await reply(`Profil « ${arg} » introuvable. Disponibles : ${listProfiles().join(', ') || '(aucun)'}.`);
+          break;
+        }
+        if (chats[roomId]) delete chats[roomId];
+        ensureRoom(pf, roomId, label, arg);
+        await reply(`Profil « ${arg} » actif pour cette room (nouvelle conversation).`);
+        break;
+      }
       case '/new':
         if (mapping) delete chats[roomId];
         store.persist();
@@ -815,7 +858,7 @@ export function register(ctx) {
     const chats = store.data[pf.key].chats;
     const list = Object.entries(chats)
       .filter(([id]) => pf.validateRoomId(id))
-      .map(([chatId, m]) => ({ chatId, sessionId: m.sessionId, title: m.title || null, createdAt: m.createdAt || null }))
+      .map(([chatId, m]) => ({ chatId, sessionId: m.sessionId, title: m.title || null, createdAt: m.createdAt || null, profile: m.profile || null }))
       .sort((a, b) => a.chatId.localeCompare(b.chatId));
     sendJson(c.res, 200, { chats: list });
   }));

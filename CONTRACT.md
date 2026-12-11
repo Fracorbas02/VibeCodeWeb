@@ -1138,3 +1138,33 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   document Telegram `rapport.txt` → fichier écrit dans le workdir (contenu exact, mode 0600), réponse
   `pong(…\n[pièce jointe: rapport.txt])`, collision → `rapport-1.txt` ; attachment Discord `pic.png` →
   tag `[pièce jointe: pic.png]` + fichier 0600 ; audit contient `gateway.attachment` et jamais le token.
+
+## 30. Addendum v8 §30 — Profil/agent par room gateway (commande `/profile`)
+
+### 30.1 Concept
+
+- Hermes permet de choisir le profil (agent) derrière une room de gateway. Ici : la mapping
+  `chats[roomId]` gagne un champ optionnel **`profile`** ; à la (re)création de la session de la room,
+  `session.agent = profile || defaultAgent` et `session.profile = profile || defaultProfile`.
+
+### 30.2 Implémentation — `src/features/gateway.js`
+
+- `ensureRoom(pf, roomId, label, profileOpt)` : `profileOpt` explicite (chaîne ou `null`) sinon
+  `existing.profile` mémorisé ; persisté dans `chats[roomId] = {…, profile?}`.
+- `listProfiles()` : noms des dossiers `<homeDir>/profiles/<nom>/` possédant un `profile.toml`.
+- Commande bot **`/profile`** : `/profile` → profil actuel + disponibles + usage ;
+  `/profile <nom>` → validation `RE_ID` + existence de `profile.toml` (sinon erreur listant les
+  profils), suppression de l'ancienne mapping, recréation de la session avec ce profil, réponse de
+  confirmation ; `/profile none` → retour au profil par défaut. `/help` mentionne la commande.
+- `GET /api/gateway/:platform/chats` expose désormais `profile` par chat.
+
+### 30.3 Périmètre v8 §30
+
+- **Modifiés** : `src/features/gateway.js`, `tests/api.v8.test.js`.
+
+### 30.4 Vérification exigée v8 §30
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 58 tests, 0 fail, dont :
+  `/profile` (voir), `/profile bogus!!` (400-ish « invalide »), `/profile inexistant` (« introuvable »),
+  `/profile testprof` → mapping `profile:'testprof'` + session `agent:'testprof'` + message suivant →
+  `pong(…)`, `/profile none` → `profile:null`.

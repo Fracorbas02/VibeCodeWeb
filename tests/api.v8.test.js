@@ -1406,3 +1406,53 @@ test('gateway Discord : pièce jointe (attachment url) téléchargée et taggée
   assert.ok(fs.existsSync(target), 'pic.png écrit dans le workdir');
   assert.equal(fs.statSync(target).mode & 0o777, 0o600);
 });
+
+/* ---------- v8 §30 : commande bot /profile (profil/agent par room) ---------- */
+
+test('gateway : /profile — voir, invalide, introuvable, activer (session agent=profil), none', async () => {
+  // profil factice dans le homeDir de test
+  const pdir = path.join(base, 'home', 'profiles', 'testprof');
+  fs.mkdirSync(pdir, { recursive: true });
+  fs.writeFileSync(path.join(pdir, 'profile.toml'), '[profile]\nname = "testprof"\n', { mode: 0o600 });
+
+  const chatId = '777001';
+  let n = tgSent.length;
+  const send = async (text) => {
+    await api('POST', '/api/gateway/telegram/test', { chatId, text });
+    await waitTgSent(n + 1);
+    const t = String(tgSent[n].text);
+    n = tgSent.length;
+    return t;
+  };
+
+  let t = await send('/profile');
+  assert.match(t, /Profil actuel :/);
+  assert.match(t, /testprof/); // listé comme disponible
+  t = await send('/profile bogus!!');
+  assert.match(t, /invalide/);
+  t = await send('/profile inexistant');
+  assert.match(t, /introuvable/);
+
+  t = await send('/profile testprof');
+  assert.match(t, /Profil « testprof » actif/);
+  const chats = await api('GET', '/api/gateway/telegram/chats');
+  const chat = chats.json.chats.find((c) => c.chatId === chatId);
+  assert.ok(chat, 'room mappée');
+  assert.equal(chat.profile, 'testprof');
+  const sess = await api('GET', `/api/sessions/${chat.sessionId}`);
+  assert.equal(sess.status, 200);
+  assert.equal(sess.json.session.agent, 'testprof');
+  assert.equal(sess.json.session.profile, 'testprof');
+
+  // un message normal repart bien sur la session au profil choisi
+  t = await send('salut profil');
+  assert.match(t, /pong\(salut profil\)/);
+
+  t = await send('/profile none');
+  assert.match(t, /défaut rétabli/);
+  const chats2 = await api('GET', '/api/gateway/telegram/chats');
+  const chat2 = chats2.json.chats.find((c) => c.chatId === chatId);
+  assert.equal(chat2.profile, null);
+
+  await api('DELETE', `/api/gateway/telegram/chats/${chatId}`);
+});
