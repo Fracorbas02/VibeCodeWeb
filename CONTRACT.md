@@ -1391,3 +1391,34 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   unit `queueMentions` (spoken exclu, dedup, handle inconnu ignoré) ; API team avec PJ + `@agentB` →
   fichier 0600 + tag `[pièce jointe: note.txt]` + `mentions:['agentB']` + entrées membres avec
   `runId`/`entryId` + validations 400 (`../evil.txt`, content manquant, attachments non tableau).
+
+## 40. Addendum v8 §40 — Cache de descripteurs MCP vibe : purge à l'install du pont (outils vcw_* enfin visibles)
+
+### 40.1 Problème constaté
+
+- vibe met en cache les `tools/list` de chaque serveur MCP sous
+  `<vibeHome>/logs/mcp-descriptors/{unified,legacy}[/v2]/*.json`, clé = **fingerprint de la config du
+  serveur** (nom/commande/args/env) + révision — **pas le contenu du script**, TTL 24 h. Donc un
+  `mcp-tools-server.js` enrichi (nouveaux outils `vcw_kanban_*`, `vcw_cron_list`, `vcw_delegate`…) restait
+  invisible des sessions existantes : seuls les 4 outils d'origine apparaissaient.
+
+### 40.2 Correctif — `src/features/tools.js`
+
+- `purgeMcpDescriptorCache(ctx)` : parcours récursif (profondeur 2) de
+  `<vibeHome>/logs/mcp-descriptors/`, supprime les entrées dont `sourceName === 'vibecodeweb-tools'`,
+  laisse les autres serveurs intacts, loggue le nombre purgé.
+- Appelé dans `POST /api/tools/install` **dans les deux branches** (déjà installé ou non) → la réponse
+  inclut `cachePurged`. Procédure : relancer le serveur, bouton « (ré)installer le pont MCP »
+  (Réglages → Outils), puis **nouvelle session** avec les agents (les processus vibe en cours
+  gardent leur liste d'outils jusqu'à leur propre redémarrage).
+
+### 40.3 Périmètre v8 §40
+
+- **Modifiés** : `src/features/tools.js`, `tests/api.v8.test.js`.
+
+### 40.4 Vérification exigée v8 §40
+
+- Suite complète → 69 tests, 0 fail, dont : faux cache `unified/v2/*.json` (1 entrée
+  `vibecodeweb-tools` + 1 leurre `graphify`) → `POST /api/tools/install` → 200 avec
+  `cachePurged >= 1`, entrée purgée, leurre conservé. Vérifié aussi à la main : `tools/list` sur
+  `src/mcp-tools-server.js` courant → 17 outils `vcw_*`.

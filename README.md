@@ -259,6 +259,10 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   une mention `@handle` (anti ping multiple, les messages humains re-pinguent librement) ; **pièces
   jointes** dans le composer équipe (📎, fichiers texte ≤ 400 Ko écrits en 0600 dans le workdir de
   la salle, tag `[pièce jointe: …]`) ; **autocomplétion `@membre`** (↑/↓/Entrée ou clic).
+- **Cache descripteurs MCP (v8 §40)** : vibe cache les `tools/list` MCP 24 h (clé = config, pas le code) ;
+  `POST /api/tools/install` purge désormais ce cache pour `vibecodeweb-tools` → après une mise à jour de
+  `src/mcp-tools-server.js`, le bouton « (ré)installer le pont MCP » + une **nouvelle session** rendent
+  les nouveaux outils `vcw_*` (kanban, cron, délégation…) visibles des agents.
 - **Skills ACP (v8 §39)** : nouveau skill **`vcw-tools`** (tous les outils MCP `vcw_*` : mémoire,
   kanban, sessions, cron, délégation) installé dans `~/.vibe/skills/` ; l'AGENTS.md généré des profils
   liste les outils MCP disponibles à chaque session ; les TOML d'agents incluent le glob `*vcw_*` dans

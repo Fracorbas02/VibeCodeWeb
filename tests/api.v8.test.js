@@ -1834,3 +1834,21 @@ test('team §39 : message avec PJ + @mention → PJ écrite 0600 dans le workdir
 
   await api('DELETE', `/api/teams/${tid}`);
 });
+
+/* ---------- v8 §40 : install du pont MCP purge le cache de descripteurs vibe (TTL 24 h) ---------- */
+
+test('tools install : purge du cache descripteurs MCP « vibecodeweb-tools » (les nouveaux outils vcw_* seront découverts)', async () => {
+  // faux cache de descripteurs vibe (clé = fingerprint config, TTL 24 h) : 1 entrée notre serveur + 1 leurre
+  const cacheDir = path.join(vibeHomeDir, 'logs', 'mcp-descriptors', 'unified', 'v2');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const mine = path.join(cacheDir, 'aaaa.json');
+  const other = path.join(cacheDir, 'bbbb.json');
+  fs.writeFileSync(mine, JSON.stringify({ sourceName: 'vibecodeweb-tools', descriptors: [{ name: 'vcw_memory_write' }] }));
+  fs.writeFileSync(other, JSON.stringify({ sourceName: 'graphify', descriptors: [{ name: 'query_graph' }] }));
+
+  const r = await api('POST', '/api/tools/install', {});
+  assert.equal(r.status, 200);
+  assert.ok(r.json.cachePurged >= 1, 'cachePurged >= 1: ' + JSON.stringify(r.json));
+  assert.ok(!fs.existsSync(mine), 'entrée vibecodeweb-tools purgée');
+  assert.ok(fs.existsSync(other), 'entrée étrangère (graphify) conservée');
+});

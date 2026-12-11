@@ -67,6 +67,42 @@ const MAX_TOOLS = 500;
 const MAX_IMPORT = 200;
 const INSTALL_NAME = 'vibecodeweb-tools';
 
+/* §40 — purge du cache de descripteurs MCP de vibe pour notre serveur.
+ * vibe met en cache les tools/list de chaque serveur MCP sous
+ * <vibeHome>/logs/mcp-descriptors/{unified,legacy}/… (TTL 24 h), avec une clé =
+ * fingerprint de la CONFIG du serveur (pas du code). Conséquence : si
+ * mcp-tools-server.js évolue (nouvel outil vcw_*), les sessions existantes
+ * continuent de voir les vieux outils jusqu'à expiration du cache.
+ * En purgeant ces entrées à chaque (ré)installation du pont, la prochaine
+ * session vibe re-découvre les outils à jour. */
+function purgeMcpDescriptorCache(ctx) {
+  const root = path.join(vibeHome(), 'logs', 'mcp-descriptors');
+  let purged = 0;
+  const walk = (dir, depth) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (depth < 2) walk(p, depth + 1);
+        continue;
+      }
+      if (!e.name.endsWith('.json')) continue;
+      try {
+        const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+        const src = d.sourceName || d.source_name || '';
+        if (src === INSTALL_NAME) {
+          fs.unlinkSync(p);
+          purged++;
+        }
+      } catch { /* fichier illisible : on ignore */ }
+    }
+  }
+  walk(root, 0);
+  if (purged && ctx.logger) ctx.logger.info(`tools: cache descripteurs MCP « ${INSTALL_NAME} » purgé (${purged} entrée(s)) — les nouveaux outils vcw_* seront découverts à la prochaine session`);
+  return purged;
+}
+
 // Chemin absolu du pont MCP lancé par vibe (<racine>/src/mcp-tools-server.js)
 const MCP_SERVER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp-tools-server.js');
 
@@ -380,8 +416,11 @@ export function register(ctx) {
     // idempotence : même source que GET /api/mcp (config.toml de vibe)
     const already = listMcpServers().find((s) => s.name === INSTALL_NAME);
     if (already) {
-      auditCall(ctx, ip, 'tools.install', INSTALL_NAME, 'already_installed');
-      sendJson(res, 200, { ok: true, installed: false, alreadyInstalled: true, status: 'already_installed', message: 'Le pont « vibecodeweb-tools » est déjà installé dans vibe.', server: already });
+      // §40 — déjà installé : on purge quand même le cache de descripteurs vibe (TTL 24 h)
+      // pour que les outils vcw_* ajoutés depuis soient visibles à la prochaine session
+      const purged = purgeMcpDescriptorCache(ctx);
+      auditCall(ctx, ip, 'tools.install', INSTALL_NAME, `already_installed, cachePurged:${purged}`);
+      sendJson(res, 200, { ok: true, installed: false, alreadyInstalled: true, status: 'already_installed', cachePurged: purged, message: 'Le pont « vibecodeweb-tools » est déjà installé dans vibe ; le cache de descripteurs MCP est purgé (les nouveaux outils vcw_* apparaîtront à la prochaine session).', server: already });
       return;
     }
     // spawn args tableau uniquement (§5.9) : node <abs>/src/mcp-tools-server.js
@@ -402,8 +441,9 @@ export function register(ctx) {
       throw new HttpError(400, 'bad_request', `vibe mcp add a échoué: ${msg}`);
     }
     const server = listMcpServers().find((s) => s.name === INSTALL_NAME) || null;
-    auditCall(ctx, ip, 'tools.install', INSTALL_NAME, 'ok');
-    sendJson(res, 200, { ok: true, installed: true, alreadyInstalled: false, status: 'installed', message: 'Pont « vibecodeweb-tools » installé dans vibe (présent à la prochaine session).', server });
+    const purged = purgeMcpDescriptorCache(ctx); // §40
+    auditCall(ctx, ip, 'tools.install', INSTALL_NAME, `ok, cachePurged:${purged}`);
+    sendJson(res, 200, { ok: true, installed: true, alreadyInstalled: false, status: 'installed', cachePurged: purged, message: 'Pont « vibecodeweb-tools » installé dans vibe (présent à la prochaine session).', server });
   }));
 
   // PUT /api/tools/:id → { tool } (champs partiels ; le name en conflit → 409)
