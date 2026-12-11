@@ -21,8 +21,16 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
   lecture seule) : création/édition/suppression de `SKILL.md` (frontmatter `name`/`description` +
   markdown) ;
 - **Recherche & export (v8)** — recherche plein texte dans toutes les discussions
-  (`GET /api/sessions/search`) et export d'une session en pièce jointe (JSON complet ou transcript
-  markdown).
+  (`GET /api/sessions/search`) et export/import d'une session en pièce jointe (JSON complet ou
+  transcript markdown, `POST /api/sessions/import`) ;
+- **Gateway Telegram (v8 §18)** — façon Hermes : le serveur **poll l'API Telegram en sortant**
+  (`getUpdates`, aucun webhook entrant) et mappe chaque chat à une session de chat VibeCodeWeb
+  (créée auto « telegram: <titre> ») ; la réponse de l'agent est renvoyée au chat à la fin de chaque
+  run. Config : `TELEGRAM_BOT_TOKEN` (+ `VIBECODEWEB_TELEGRAM_API_BASE`, `VIBECODEWEB_GATEWAY_POLL_SEC`),
+  panneau de gestion dans Réglages ;
+- **Sync de skills (v8 §18)** — `POST /api/skills/sync {url}` clone un dépôt de skills
+  (`https:`/`file:`, `git clone --depth 1`) et copie les `SKILL.md` trouvées dans
+  `~/.vibe/skills/` (façon « hermes skills sync » ; les noms existants ne sont jamais écrasés).
 
 > ⚠️ **VibeCodeWeb n'est pas une application web comme les autres** : son interface pilote un agent
 > qui **exécute du code sur le serveur**. Le token d'accès est donc un secret critique — traitez-le
@@ -166,11 +174,22 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   `GET /api/skills/:name`, `PUT /api/skills/:name`, `DELETE /api/skills/:name`
   (`403` sur `~/.agents/skills`, lecture seule). `SKILL.md` = frontmatter `--- name/description ---`
   + corps markdown ; nom `^[a-z0-9][a-z0-9-]{0,63}$`.
-- **Recherche / export de sessions (v8)** : `GET /api/sessions/search?q=` (`q` ≥ 2 caractères,
+- **Recherche / export / import de sessions (v8)** : `GET /api/sessions/search?q=` (`q` ≥ 2 caractères,
   max 20 résultats, audit = longueur de `q` uniquement) → `{q, totalSessions, hits:[{sessionId,
   title, kind, profile, projectId, ts, snippet}]}` ; `GET /api/sessions/:id/export?format=json|md` →
   pièce jointe (`Content-Disposition: attachment`) : JSON complet de la session, ou transcript
-  markdown user/assistant.
+  markdown user/assistant ; `POST /api/sessions/import` (body = export JSON) → `201 {session}`
+  (nouvel id, `workdir` revalidé contre `allowedDirs`, `vibeSessionId` remis à zéro, entries
+  plafonnées à 5000 / 2 Mo).
+- **Gateway Telegram (v8 §18)** : `GET /api/gateway/status` → `{telegram:{configured, enabled,
+  polling, chats, lastUpdateId}}` ; `POST /api/gateway/telegram/toggle {enabled}` (503 si
+  `TELEGRAM_BOT_TOKEN` absent) ; `GET/POST /api/gateway/telegram/chats` (`{chatId, sessionId?}` → 201),
+  `DELETE /api/gateway/telegram/chats/:chatId` (unlink) ; `POST /api/gateway/telegram/test
+  {chatId, text}` → 202 (simule un message entrant). Persistance `data/gateway.json` (0600) ;
+  le token bot n'est jamais loggué ni audité, et est retiré de l'env des process fils.
+- **Sync de skills (v8 §18)** : `POST /api/skills/sync {url}` → `201 {synced, skipped, names}`
+  (`url` `https:`/`file:` sans credentials ; `git clone --depth 1` en args tableau, timeout 90 s ;
+  copie dans `~/.vibe/skills/`, noms existants sautés ; `502 sync_failed` si le clone échoue).
 
 ## Outils personnalisés (v4)
 

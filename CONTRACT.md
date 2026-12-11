@@ -683,3 +683,68 @@ secret loggué) : `vcw_sessions_search` `{q}`, `vcw_profile_memory` `{name}`, `v
 - `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → `tests/v8.test.js` :
   27 tests (parseur cron 5 champs + noms + vixie + cap 5 ans, `parseSchedule` 30..31 536 000,
   skillsmd aller-retour, search q ≥ 2 / max 20 + `sessionToMarkdown` user/assistant uniquement).
+
+## 18. Addendum v8 §18 — gateway Telegram (façon Hermes), import de sessions, sync de skills git
+
+### 18.1 Gateway Telegram — `src/features/gateway.js` (nouveau, auto-chargée)
+
+Le serveur **sort** vers l'API Telegram en polling (`getUpdates`) — **aucun webhook entrant**, donc
+compatible avec le déploiement contractuel (bind `127.0.0.1` + reverse proxy TLS) :
+
+- Env : `TELEGRAM_BOT_TOKEN` (secret : jamais persisté, jamais loggué/audité, **retiré de l'env des
+  process fils** par `sanitizedChildEnv` — CWE-526), `VIBECODEWEB_TELEGRAM_API_BASE` (défaut
+  `https://api.telegram.org`, surchargeable pour tests/mock ; http(s) sans credentials validé au boot),
+  `VIBECODEWEB_GATEWAY_POLL_SEC` (défaut 5, min 1, max 3600).
+- Persistance : `data/gateway.json` (0600, atomique) = `{ telegram:{ enabled, lastUpdateId, chats } }`,
+  `chats = { "<chatId>": { sessionId, title, createdAt } }`. `chatId` validé `^-?\d{1,19}$`.
+- Chaque chat est mappé vers une **session VibeCodeWeb** (créée auto, titre `telegram: <label>`,
+  workdir = homeDir, champ `session.gateway = 'telegram'`) : message entrant → run vibe sur la session
+  (file d'attente en mémoire par chat si un run est actif) ; à la fin du run (**hook
+  `vibe.onRunFinished`**) la dernière réponse assistant (`entryRole==='assistant'` + `entryText`,
+  tronquée à 4096 car.) est envoyée via `sendMessage`. `/start` → message d'accueil, pas de run.
+- Client HTTP : `node:http/https` uniquement (pas de fetch, comme `mistral.js`), timeout 30 s,
+  le token est dans le **path** de l'URL (`/bot<token>/<method>`) — cette URL n'est **jamais logguée**.
+- Messages entrants tronqués à 20 000 car. ; **audit = `len:N` / chatId, jamais le contenu**.
+- Routes : `GET /api/gateway/status` → `{ telegram:{ configured, enabled, polling, chats, lastUpdateId } }` ;
+  `POST /api/gateway/telegram/toggle {enabled}` (503 `not_configured` si pas de token) ;
+  `GET /api/gateway/telegram/chats` ; `POST /api/gateway/telegram/chats {chatId, sessionId?}` → 201
+  (session existante validée, ou créée) ; `DELETE /api/gateway/telegram/chats/:chatId` (unlink, la session
+  est conservée) ; `POST /api/gateway/telegram/test {chatId, text}` → 202 (simule un message entrant).
+- Poller : `setInterval` unref + garde de réentrance ; `lastUpdateId` persisté (offset = last+1).
+
+### 18.2 Import de sessions — `server.js` (1 route)
+
+- `POST /api/sessions/import` — body = export de `GET /api/sessions/:id/export?format=json`
+  (`{ exportedAt, session }`) ou session nue. **Nouvel `id`** (uuid), `vibeSessionId` remis à `null`
+  (la session repart à neuf côté vibe), `activeRunId` à `null`, `workdir` **revalidé** contre
+  `allowedDirs` (realpath + préfixe), `profile`/`projectId` doivent exister sur ce serveur,
+  `mistralAgentId` validé `^ag_…$` si `kind:'mistral'`, `approvalPolicy` whitelist, `entries` =
+  objets uniquement, ≤ 5000 entries et ≤ 2 Mo sérialisées sinon 400. → `201 { session }`, audit
+  `session.import` (`kind` + nombre d'entries).
+
+### 18.3 Sync de skills depuis un dépôt git — `src/features/skills.js` (1 route)
+
+- `POST /api/skills/sync { url }` (façon « hermes skills sync ») : `url` validée (`https:` ou `file:`,
+  **pas de credentials** `user:pass@`), puis `git clone --depth 1 <url> <tmp>` (**args en tableau**,
+  jamais de shell string, env assaini, timeout 90 s). Scan du clone : `<repo>/SKILL.md`,
+  `<repo>/<name>/SKILL.md`, `<repo>/skills/<name>/SKILL.md` → copie dans `~/.vibe/skills/<name>/`
+  (name validé `^[a-z0-9][a-z0-9-]{0,63}$`, **noms existants jamais écrasés** = comptés `skipped`,
+  realpath + contrôle de préfixe après copie, tmp supprimé en `finally`).
+  → `201 { synced, skipped, names }` ; `git clone` en échec → `502 sync_failed`.
+  Audit : **host uniquement** (`skill.sync`), jamais l'URL complète.
+
+### 18.4 Périmètre v8 §18
+
+- **Nouveaux** : `src/features/gateway.js`, `tests/api.v8.test.js` (intégration HTTP).
+- **Modifiés** : `src/core/config.js` (`sanitizedChildEnv` retire `TELEGRAM_BOT_TOKEN`),
+  `server.js` (route `/api/sessions/import`), `src/features/skills.js` (route `/api/skills/sync`),
+  `.env.example` (3 nouvelles variables), `tests/v8.test.js` (test `sanitizedChildEnv`).
+
+### 18.5 Vérification exigée v8 §18
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 39 tests, 0 fail, dont :
+  gateway testée **de bout en bout** (mock de l'API Telegram + faux binaire vibe émettant une entry
+  assistant : polling → run → `sendMessage` reçu par le mock, mapping persisté 0600, audit sans token) ;
+  sync skills via un **vrai repo git local** (`file://`, `git init` + commit dans le test) ;
+  import de session en roundtrip export→import (nouvel id, entries conservées, session retrouvée
+  par `/api/sessions/search`).
