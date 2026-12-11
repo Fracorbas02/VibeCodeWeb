@@ -36,6 +36,8 @@
  *   POST   /api/gateway/:platform/chats  {chatId, sessionId?, label?} → 201 { chat }
  *   DELETE /api/gateway/:platform/chats/:chatId       → { ok:true } (unlink ; la session est conservée)
  *   POST   /api/gateway/:platform/test   {chatId, text, label?} → 202 { enqueued:true, queueDepth }
+ *   POST   /api/gateway/:platform/send   {chatId, text} → 200 { ok:true } (push direct, sans run ; 503 si
+ *        la plateforme n'est pas configurée)
  */
 
 import fs from 'node:fs';
@@ -910,6 +912,20 @@ export function register(ctx) {
     const depth = (queues.get(`${pf.key}:${chatId}`) || []).length;
     auditCall(ctx, c.ip, 'gateway.test', `${pf.key}:${chatId}`, `len:${text.length}`);
     sendJson(c.res, 202, { enqueued: depth > 0, queueDepth: depth });
+  }));
+
+  // §32 — envoi PUSH direct vers une room (sans lancer de run) : le serveur joue le rôle du bot
+  ctx.app.post('/api/gateway/:platform/send', wrap(ctx, 'POST', '/api/gateway/:platform/send', async (c) => {
+    const pf = platformOrThrow(c.params.platform);
+    if (!pf.configured) throw new HttpError(503, 'not_configured', `plateforme ${pf.key} non configurée (token manquant)`);
+    const body = c.body || {};
+    const chatId = String(body.chatId || '');
+    if (!pf.validateRoomId(chatId)) throw new HttpError(400, 'bad_request', 'chatId invalide');
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (!text.trim() || text.length > pf.textMax) throw new HttpError(400, 'bad_request', `text requis (1..${pf.textMax} car.)`);
+    await pf.sendReply(chatId, text);
+    auditCall(ctx, c.ip, 'gateway.send', `${pf.key}:${chatId}`, `len:${text.length}`); // jamais le contenu
+    sendJson(c.res, 200, { ok: true });
   }));
 
   /* ---------- Webhook WhatsApp (routes PUBLIQUES mais protégées : secret de path + verify token,

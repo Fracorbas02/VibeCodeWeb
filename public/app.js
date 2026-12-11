@@ -4328,6 +4328,7 @@ function renderGatewayChats(p) {
     const head = el('div', 'card-head');
     head.appendChild(el('strong', null, c.title || ('room ' + c.chatId)));
     head.appendChild(el('span', 'badge dir', String(c.chatId)));
+    if (c.profile) head.appendChild(el('span', 'badge mistral', 'profil · ' + c.profile)); // v8 §30
     const btns = el('div', 'btn-row');
     const open = el('button', 'btn-mini', 'Ouvrir');
     open.type = 'button';

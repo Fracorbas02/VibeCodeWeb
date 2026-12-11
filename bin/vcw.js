@@ -21,6 +21,7 @@
  *              | move <id> <status> [note...] | read <id> [--json]
  *   vcw skills list [--json] | read <nom> [--json] | sync <url>
  *   vcw gateway status [--json]
+ *   vcw gateway send <platform> <chatId> <texte...>   push direct vers une room (sans run, v8 §32)
  *   vcw backup export <fichier>
  *
  * Sortie lisible par défaut, `--json` = JSON brut. Exit 0 OK, 2 usage/token, 1 erreur API.
@@ -378,6 +379,17 @@ async function main() {
     case 'skills':
       return cmdSkills(rest);
     case 'gateway': {
+      // v8 §32 — vcw gateway send <platform> <chatId> <texte...> : push direct vers une room (sans run)
+      if (rest[0] === 'send') {
+        const platform = rest[1];
+        const chatId = rest[2];
+        const text = rest.slice(3).join(' ').trim();
+        if (!platform || !chatId || !text) throw new Error('usage: vcw gateway send <platform> <chatId> <texte...>');
+        await api('POST', `/api/gateway/${encodeURIComponent(platform)}/send`, { chatId, text });
+        if (JSON_FLAG) return out({ ok: true });
+        console.log(`envoyé sur ${platform}:${chatId} (${text.length} car.)`);
+        return;
+      }
       const { json } = await api('GET', '/api/gateway/status');
       if (JSON_FLAG) return out(json);
       for (const [p, st] of Object.entries(json)) {

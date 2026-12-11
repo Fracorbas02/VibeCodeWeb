@@ -1526,3 +1526,38 @@ test('fork de session : POST /api/sessions/:id/fork (copie transcript, nouvel id
   const resBad = await mcpTools([{ id: 2, name: 'vcw_sessions_fork', arguments: { sessionId: 'bad!!' } }]);
   assert.match(resBad[2].result.content[0].text, /invalide/);
 });
+
+/* ---------- v8 §32 : push direct vers une room gateway (API + CLI) ---------- */
+
+test('gateway : POST /api/gateway/:platform/send (push sans run) + vcw gateway send + validations + audit sans contenu', async () => {
+  const before = tgSent.length;
+  const r = await api('POST', '/api/gateway/telegram/send', { chatId: '424242', text: 'push manuel' });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  const deadline = Date.now() + 5000;
+  while (tgSent.length <= before && Date.now() < deadline) await new Promise((res) => setTimeout(res, 100));
+  assert.ok(tgSent.length > before, 'sendMessage reçu (push direct, sans run)');
+  assert.equal(String(tgSent[tgSent.length - 1].chat_id), '424242');
+  assert.equal(String(tgSent[tgSent.length - 1].text), 'push manuel');
+
+  // validations
+  assert.equal((await api('POST', '/api/gateway/telegram/send', { chatId: '424242', text: '   ' })).status, 400);
+  assert.equal((await api('POST', '/api/gateway/telegram/send', { chatId: 'bad id!', text: 'x' })).status, 400);
+  assert.equal((await api('POST', '/api/gateway/telegram/send', { text: 'x' })).status, 400);
+  assert.equal((await api('POST', '/api/gateway/inconnue/send', { chatId: '1', text: 'x' })).status, 404);
+
+  // CLI : vcw gateway send telegram 424242 push cli
+  const before2 = tgSent.length;
+  const c = await cli(['gateway', 'send', 'telegram', '424242', 'push', 'cli']);
+  assert.equal(c.code, 0, c.err);
+  assert.match(c.out, /envoyé sur telegram:424242/);
+  const deadline2 = Date.now() + 5000;
+  while (tgSent.length <= before2 && Date.now() < deadline2) await new Promise((res) => setTimeout(res, 100));
+  assert.ok(tgSent.length > before2, 'sendMessage reçu via la CLI');
+  assert.equal(String(tgSent[tgSent.length - 1].text), 'push cli');
+
+  // audit : longueur seulement, jamais le contenu du message
+  const raw = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(raw.includes('gateway.send'));
+  assert.ok(!raw.includes('push manuel') && !raw.includes('push cli'), 'contenu du push jamais audité');
+});

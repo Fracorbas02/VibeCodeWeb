@@ -1200,3 +1200,29 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   fork API (201, nouvel id, `vibeSessionId:null`, entries copiées, titre « (fork) », `maxEntries:1` →
   1 entry, 400/404), CLI `vcw sessions fork` (exit 0, fork lisible via API), MCP `vcw_sessions_fork`
   (persisté dans `data/sessions.json`, `sessionId` invalide → erreur propre).
+
+## 32. Addendum v8 §32 — Push direct vers une room gateway (API + CLI) + badge profil dans l'UI
+
+### 32.1 Concept
+
+- Hermes peut pousser un message à une room sans lancer d'agent. Ici : **`POST
+  /api/gateway/:platform/send {chatId, text}`** → `pf.sendReply` directement (aucun run, aucune
+  session) → `200 {ok:true}` ; 400 si `chatId`/`text` invalide (text 1..`platform.textMax`), 404 si
+  plateforme inconnue, 503 si non configurée. Audit `gateway.send` = `len:N` uniquement (jamais le
+  contenu). Côté CLI : **`vcw gateway send <platform> <chatId> <texte...>`**.
+
+### 32.2 UI
+
+- Panneau gateway (Réglages) : badge « profil · <nom> » sur la carte d'une room ayant un profil
+  (§30 exposé par `GET /api/gateway/:platform/chats`).
+
+### 32.3 Périmètre v8 §32
+
+- **Modifiés** : `src/features/gateway.js`, `bin/vcw.js`, `public/app.js`, `tests/api.v8.test.js`.
+
+### 32.4 Vérification exigée v8 §32
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 60 tests, 0 fail, dont :
+  `POST send` → `sendMessage` reçu par le mock sans run, 400 (text vide / chatId invalide / chatId
+  manquant), 404 plateforme inconnue, CLI `vcw gateway send` (exit 0, message arrivé), audit contient
+  `gateway.send` mais jamais le contenu du message.
