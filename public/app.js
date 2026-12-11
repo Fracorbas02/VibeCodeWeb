@@ -1369,7 +1369,7 @@ function openStream(id) {
       } else if (st.state === 'stopped') {
         banner('Run interrompu.', false);
       }
-      refreshSessionQuiet();
+      refreshSessionQuiet().then(() => renderSelfImproveSummary(st.runId));
       loadSessions().catch(() => { /* 401 géré */ });
     }
   });
@@ -2003,7 +2003,29 @@ function thoughtIcon(e, kind) {
 
 /* v9 — auto-amélioration façon Hermes : un appel d'outil vcw_memory_write / vcw_soul_write /
  * vcw_skill_write est signalé dans le transcript par un label dédié + la classe .selfimprove
- * (bordure accentuée), comme le « Self-improvement review » d'Hermes. */
+ * (ligne accentuée ✦), et un bandeau « Self-improvement review » récapitule le run en fin de
+ * transcript (renderSelfImproveSummary, appelé sur le statut terminal du run). */
+function renderSelfImproveSummary(runId) {
+  const log = byId('chat-log');
+  if (!log || !state.currentSession) return;
+  const key = 'si-summary:' + (runId || 'norun');
+  if (state.rendered.has(key)) return;
+  const labels = [];
+  const seen = new Set();
+  for (const e of state.currentSession.entries || []) {
+    if (classifyEntry(e) !== 'tool') continue;
+    const si = selfImproveLabel(e);
+    if (si && !seen.has(si)) { seen.add(si); labels.push(si); }
+  }
+  if (!labels.length) return;
+  state.rendered.add(key);
+  const line = el('div', 'thought selfimprove selfimprove-summary');
+  line.dataset.key = key;
+  line.appendChild(el('span', 'thought-icon', '✦'));
+  line.appendChild(el('span', 'thought-text', 'Self-improvement review — ' + labels.join(' · ')));
+  log.appendChild(line);
+  scrollChat();
+}
 const SELF_IMPROVE_TOOLS = {
   vcw_memory_write: (a) => 'Mémoire mise à jour' + (a && a.profile ? ' — profil ' + a.profile : '') + (a && a.kind && a.kind !== 'memory' ? ' (' + a.kind + ')' : ''),
   vcw_soul_write: (a) => 'Personnalité (SOUL) mise à jour' + (a && a.profile ? ' — profil ' + a.profile : ''),
@@ -2395,7 +2417,13 @@ function renderEntry(entry) {
   else {
     // effect / reasoning / tool / autre → UNE ligne compacte de flux de pensée (§13.2)
     const parts = buildThoughtLine(entry, kind, key);
-    if (kind === 'tool' && selfImproveLabel(entry)) parts.root.classList.add('selfimprove');
+    // v9 — action d'auto-amélioration (mémoire/SOUL/skill) : ligne accentuée + icône ✦
+    const si = kind === 'tool' ? selfImproveLabel(entry) : null;
+    if (si) {
+      parts.root.classList.add('selfimprove');
+      const ic = parts.root.querySelector('.thought-icon');
+      if (ic) ic.textContent = '✦';
+    }
     node = parts.root;
     state.thoughtEls.set(key, parts);
   }

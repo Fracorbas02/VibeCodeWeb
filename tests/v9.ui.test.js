@@ -217,3 +217,12 @@ test('v9 vision — noms d\'images collées assainis (espaces/accents/apostrophe
 test('v9.2 — paste image : dédup items/files (Chrome expose la même image dans les deux)', () => {
   assert.ok(appJs.includes('const seen = new Set();'), 'dédup par name:size:lastModified dans onComposerPaste');
 });
+
+test('v9 self-improvement review — bandeau récap fin de run + lignes ✦ accentuées', () => {
+  assert.ok(appJs.includes('function renderSelfImproveSummary(runId)'), 'renderSelfImproveSummary présent');
+  assert.ok(appJs.includes("'Self-improvement review — '"), 'libellé du bandeau façon Hermes');
+  assert.ok(appJs.includes('renderSelfImproveSummary(st.runId)'), 'appelé sur le statut terminal du run');
+  assert.ok(appJs.includes("ic.textContent = '✦'"), 'icône ✦ sur les lignes selfimprove');
+  assert.ok(css.includes('.thought.selfimprove-summary'), 'style du bandeau dans style.css');
+  assert.ok(css.includes('.thought.selfimprove'), 'style des lignes accentuées dans style.css');
+});

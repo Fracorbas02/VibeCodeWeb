@@ -1457,3 +1457,22 @@ table.audit tbody tr:hover { background: var(--hover); }
   border: 1px solid var(--line-strong);
   background: #000;
 }
+
+/* ---------- v9 — auto-amélioration façon Hermes : lignes ✦ accentuées + bandeau récap ---------- */
+.thought.selfimprove {
+  border-left: 2px solid var(--accent);
+  padding-left: 6px;
+  background: var(--accent-soft);
+  border-radius: 6px;
+}
+.thought.selfimprove .thought-icon { color: var(--accent); }
+.thought.selfimprove .thought-text { color: var(--accent-fg); font-weight: 600; }
+.thought.selfimprove-summary {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--accent-line);
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 8px;
+}
+.thought.selfimprove-summary .thought-text { color: var(--accent-fg); font-weight: 600; }
