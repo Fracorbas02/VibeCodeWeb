@@ -610,11 +610,47 @@ api('DELETE', '/api/sessions/:id', ({ res, params, ip }) => {
 api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
   const s = getSessionOrError(params, res);
   if (!s) return;
-  const text = body && body.text;
-  if (typeof text !== 'string' || !text.trim()) {
-    return httpError(res, 400, 'bad_request', 'text requis (chaîne non vide)');
+  const text = typeof (body && body.text) === 'string' ? body.text : '';
+  // v9 vision — images jointes (Ctrl+V / picker) : base64, plafonds vibe-acp (8 images, 10 MiB encodé)
+  const rawImages = Array.isArray(body && body.images) ? body.images : [];
+  if (!text.trim() && rawImages.length === 0) {
+    return httpError(res, 400, 'bad_request', 'text requis (chaîne non vide) ou images');
   }
   if (text.length > MAX_TEXT_LEN) return httpError(res, 400, 'bad_request', 'text trop long');
+  let images = [];
+  if (rawImages.length) {
+    if (s.kind === 'mistral') {
+      return httpError(res, 400, 'bad_request', 'images non supportées en session managée (mistral) — session vibe uniquement');
+    }
+    if (rawImages.length > MAX_IMAGES_PER_MSG) {
+      return httpError(res, 400, 'bad_request', `trop d'images (max ${MAX_IMAGES_PER_MSG} par message)`);
+    }
+    const workdirReal = fs.realpathSync(s.workdir);
+    for (const im of rawImages) {
+      const name = im && typeof im.name === 'string' ? im.name : '';
+      const mimeType = im && typeof im.mimeType === 'string' ? im.mimeType : '';
+      const dataBase64 = im && typeof im.dataBase64 === 'string' ? im.dataBase64 : '';
+      if (!RE_ATTACH_SEGMENT.test(name)) return httpError(res, 400, 'bad_request', 'image: name invalide');
+      const ext = path.extname(name).toLowerCase();
+      const allowedExt = IMAGE_MIME_EXT[mimeType];
+      if (!allowedExt || !allowedExt.includes(ext)) {
+        return httpError(res, 400, 'bad_request', `image: mimeType ${mimeType || '?'} incompatible avec l'extension ${ext || '?'}`);
+      }
+      if (dataBase64.length > MAX_IMAGE_B64_LEN || !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64) || dataBase64.length % 4 !== 0) {
+        return httpError(res, 400, 'bad_request', 'image: dataBase64 invalide');
+      }
+      const buf = Buffer.from(dataBase64, 'base64');
+      if (buf.length > MAX_IMAGE_BYTES) return httpError(res, 413, 'too_large', `image trop lourde (max ${MAX_IMAGE_BYTES} octets décodés)`);
+      const file = path.join(workdirReal, name);
+      const real = fs.realpathSync(path.dirname(file)) + path.sep + name;
+      if (!real.startsWith(workdirReal + path.sep)) return httpError(res, 403, 'forbidden', 'hors workdir');
+      const tmp = file + '.tmp-' + crypto.randomUUID();
+      fs.writeFileSync(tmp, buf, { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      try { fs.chmodSync(file, 0o600); } catch { /* best-effort */ }
+      images.push({ name, mimeType, dataBase64 });
+    }
+  }
   // addendum §11.3 — titre automatique depuis le premier message (§27 : titleAuto → titre LLM ensuite)
   if (!s.title) {
     s.title = text.trim().slice(0, 60);
@@ -631,15 +667,56 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
   let runId;
   try {
     // vibe.startRun est async (détection ACP en mode auto) ; mistral.startRun reste sync
-    runId = isMistral ? mistral.startRun(s, text, { ip }) : await vibe.startRun(s, text, { ip });
+    runId = isMistral ? mistral.startRun(s, text, { ip }) : await vibe.startRun(s, text, { ip, images });
   } catch (err) {
     if (err && err.code === 'conflict') {
       return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
     }
     throw err; // HttpError duck-typée (ex. 503 no_mistral_key) → gérée par httpd
   }
-  audit(ip, 'message.send', s.id, `accepted:${runId}`);
+  // v9 vision — annote l'entrée user (si déjà pushée) avec les images, pour les vignettes dans l'UI
+  // (sans jamais stocker le base64 dans les entrées)
+  if (images.length) {
+    const meta = images.map(({ name, mimeType }) => ({ name, mimeType }));
+    const lastUser = [...(s.entries || [])].reverse().find((e) => e && (e.role === 'user' || e.type === 'user' || e.type === 'user_message'));
+    if (lastUser && !Array.isArray(lastUser.images)) {
+      lastUser.images = meta;
+      store.saveSession(s);
+    }
+  }
+  audit(ip, 'message.send', s.id, `accepted:${runId}` + (images.length ? `+${images.length}img` : ''));
   sendJson(res, 202, { runId });
+});
+
+// v9 vision — sert une image jointe d'une session (vignettes dans le transcript) : workdir uniquement,
+// extensions image uniquement, taille plafonnée, jamais de contenu loggué.
+const IMAGE_MIME_EXT = { 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'], 'image/webp': ['.webp'], 'image/gif': ['.gif'] };
+const IMAGE_EXT_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+const MAX_IMAGES_PER_MSG = 8; // = MAX_IMAGES_PER_MESSAGE de vibe-acp
+const MAX_IMAGE_B64_LEN = 10 * 1024 * 1024; // = MAX_ENCODED_IMAGE_BYTES de vibe-acp (10 MiB encodés)
+const MAX_IMAGE_BYTES = ((10 * 1024 * 1024) * 3) / 4 | 0; // = MAX_IMAGE_BYTES de vibe-acp (décodés)
+api('GET', '/api/sessions/:id/files/:name', ({ res, params }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  const name = String(params.name || '');
+  if (!RE_ATTACH_SEGMENT.test(name)) return httpError(res, 400, 'bad_request', 'name invalide');
+  const ct = IMAGE_EXT_MIME[path.extname(name).toLowerCase()];
+  if (!ct) return httpError(res, 400, 'bad_request', 'seules les images sont servies (png/jpg/jpeg/webp/gif)');
+  const workdirReal = fs.realpathSync(s.workdir);
+  let real;
+  try {
+    real = fs.realpathSync(path.join(workdirReal, name));
+  } catch {
+    return httpError(res, 404, 'not_found', 'fichier absent');
+  }
+  if (real !== workdirReal && !real.startsWith(workdirReal + path.sep)) {
+    return httpError(res, 403, 'forbidden', 'hors workdir');
+  }
+  let st;
+  try { st = fs.statSync(real); } catch { return httpError(res, 404, 'not_found', 'fichier absent'); }
+  if (!st.isFile() || st.size > MAX_IMAGE_B64_LEN) return httpError(res, 404, 'not_found', 'fichier absent ou trop gros');
+  res.writeHead(200, { 'Content-Type': ct, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' });
+  fs.createReadStream(real).pipe(res);
 });
 
 api('POST', '/api/sessions/:id/stop', ({ res, params, ip }) => {

@@ -191,3 +191,19 @@ test('v9 self-improvement — badges .selfimprove pour vcw_memory_write / vcw_so
   assert.ok(appJs.includes("classList.add('selfimprove')"), 'classe selfimprove appliquée dans renderEntry');
   assert.ok(css.includes('.thought.selfimprove'), 'style .selfimprove dans style.css');
 });
+
+test('v9 vision — composer : paste Ctrl+V image, chips, accept image/*, envoi images en base64', () => {
+  assert.ok(appJs.includes("addEventListener('paste', onComposerPaste)"), 'handler paste sur le composer');
+  assert.ok(appJs.includes('function addPendingImage(file)'), 'addPendingImage présent');
+  assert.ok(appJs.includes('state.pendingImages'), 'pendingImages dans le state');
+  assert.ok(appJs.includes('images: state.pendingImages.map'), 'images envoyées avec le message');
+  assert.ok(html.includes('id="composer-images"'), 'conteneur chips images dans index.html');
+  assert.ok(/accept="[^"]*image\/png/.test(html), 'input file accepte les images');
+  assert.ok(css.includes('.attach-thumb') && css.includes('.msg-img'), 'styles vignettes dans style.css');
+  assert.ok(appJs.includes('buildMsgImages'), 'vignettes rendues dans les messages user');
+  assert.ok(appJs.includes("/files/' + encodeURIComponent(im.name)"), 'src des vignettes = route files');
+});
+
+test('v9 badge selfimprove — le préfixe MCP « mcp_<serveur>. » est retiré avant le matching', () => {
+  assert.ok(/raw\.replace\(\/\^mcp_\[A-Za-z0-9_-\]\+\[\._\]\//.test(appJs), 'toolNameOf strippe le préfixe mcp_serveur.');
+});

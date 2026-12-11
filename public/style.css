@@ -1438,3 +1438,22 @@ table.audit tbody tr:hover { background: var(--hover); }
 .thought.selfimprove { border-left: 2px solid var(--accent); padding-left: 6px; }
 .thought.selfimprove .thought-icon { color: var(--accent); }
 .thought.selfimprove .thought-text { color: var(--accent-fg); }
+
+/* ---------- v9 vision — chips d'images au composer + vignettes dans les messages ---------- */
+.img-chip { align-items: center; }
+.attach-thumb {
+  width: 40px;
+  height: 40px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: #000;
+}
+.msg-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.msg-img {
+  max-width: 280px;
+  max-height: 280px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: #000;
+}

@@ -150,6 +150,7 @@ const state = {
   meta: null,            // GET /api/meta
   chatSticky: true,      // v9 — scroll « sticky » : on ne ramène en bas que si l'utilisateur y est déjà
   teamSticky: true,      // v9 — idem pour le transcript d'équipe
+  pendingImages: [],      // v9 vision — images en attente d'envoi (Ctrl+V / picker) : {name, mimeType, dataUrl, dataBase64}
   settings: null,        // GET /api/settings
   agents: [],            // GET /api/agents (locaux)
   profiles: [],          // GET /api/profiles (profils façon Hermes)
@@ -1922,8 +1923,26 @@ function buildMessage(entry, kind) {
   const body = el('div', 'msg-body');
   renderMarkdown(body, text);
   wrap.appendChild(body);
+  // v9 vision — vignettes des images jointes à un message user
+  if (kind === 'user' && Array.isArray(entry.images) && entry.images.length) {
+    wrap.appendChild(buildMsgImages(entry.images));
+  }
   wrap.appendChild(msgActions(text, ts));
   return wrap;
+}
+
+/* v9 vision — galerie de vignettes d'un message (images servies par /api/sessions/:id/files/:name) */
+function buildMsgImages(images) {
+  const gal = el('div', 'msg-images');
+  for (const im of images) {
+    if (!im || !im.name || !state.currentSessionId) continue;
+    const img = el('img', 'msg-img');
+    img.src = '/api/sessions/' + encodeURIComponent(state.currentSessionId) + '/files/' + encodeURIComponent(im.name);
+    img.alt = im.name;
+    img.loading = 'lazy';
+    gal.appendChild(img);
+  }
+  return gal;
 }
 
 /* v9 — mise à jour en place d'un message existant (deltas de streaming) : seul le .msg-body
@@ -1931,6 +1950,18 @@ function buildMessage(entry, kind) {
 function updateMessageInPlace(node, entry) {
   const body = node.querySelector('.msg-body');
   if (body) renderMarkdown(body, extractText(entry));
+  // v9 vision — refresh des vignettes si l'entrée annotée en porte
+  if (Array.isArray(entry.images) && entry.images.length) {
+    let gal = node.querySelector('.msg-images');
+    if (!gal) {
+      gal = buildMsgImages(entry.images);
+      const actions = node.querySelector('.msg-actions');
+      node.insertBefore(gal, actions || null);
+    } else {
+      gal.replaceChildren();
+      for (const child of buildMsgImages(entry.images).childNodes) gal.appendChild(child);
+    }
+  }
   const ts = entryTs(entry);
   const timeEl = node.querySelector('.msg-time');
   if (ts && timeEl) timeEl.textContent = fmtTime(ts);
@@ -1979,11 +2010,13 @@ const SELF_IMPROVE_TOOLS = {
   vcw_skill_write: (a) => 'Skill écrite' + (a && a.name ? ' — ' + a.name : ''),
 };
 function toolNameOf(e) {
-  return String(
+  const raw = String(
     e.name || e.toolName ||
     (e.tool && typeof e.tool === 'object' && e.tool.name) ||
     (e.function && typeof e.function === 'object' && e.function.name) || '',
   );
+  // v9 — les outils MCP arrivent préfixés « mcp_<serveur>.<outil> » (ex. mcp_vibecodeweb_tools.vcw_memory_write)
+  return raw.replace(/^mcp_[A-Za-z0-9_-]+[._]/, '');
 }
 function toolArgsOf(e) {
   if (e.arguments && typeof e.arguments === 'object') return e.arguments;
@@ -2447,6 +2480,60 @@ function clearAttachments() {
 }
 
 // change de #composer-file : lecture texte (≤ 400 000 car.) → POST /attachments → chip
+/* v9 vision — images collées (Ctrl+V) ou choisies via le picker : aperçu en chip sous le
+ * composer, envoyées en base64 avec le message (blocs ImageContentBlock côté ACP vibe-acp). */
+const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const MAX_IMAGE_BYTES = 7864320; // 10 MiB encodés * 3/4 = plafond décodé de vibe-acp (MAX_IMAGE_BYTES)
+const MAX_IMAGES_PER_MSG = 8;   // = MAX_IMAGES_PER_MESSAGE de vibe-acp
+
+function addPendingImage(file) {
+  if (!file) return;
+  if (!IMAGE_MIMES.includes(file.type)) { banner('Image ignorée : png, jpeg, webp ou gif uniquement.', true); return; }
+  if (!ATTACH_NAME_RE.test(file.name || '')) { banner('« ' + (file.name || '?') + ' » ignoré : nom non autorisé.', true); return; }
+  if (file.size > MAX_IMAGE_BYTES) { banner('Image trop lourde (max ~7,5 MiB décodés).', true); return; }
+  if (state.pendingImages.length >= MAX_IMAGES_PER_MSG) { banner('Max ' + MAX_IMAGES_PER_MSG + ' images par message.', true); return; }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = String(reader.result || '');
+    const dataBase64 = dataUrl.split(',')[1] || '';
+    if (!dataBase64) { banner('Lecture de l’image impossible.', true); return; }
+    state.pendingImages.push({ name: file.name, mimeType: file.type, dataUrl, dataBase64 });
+    renderImageChips();
+  };
+  reader.onerror = () => banner('Lecture de l’image impossible.', true);
+  reader.readAsDataURL(file);
+}
+
+function onComposerPaste(ev) {
+  const items = ev.clipboardData && ev.clipboardData.items ? Array.from(ev.clipboardData.items) : [];
+  const imgs = items.filter((it) => it.kind === 'file' && /^image\//.test(it.type)).map((it) => it.getAsFile()).filter(Boolean);
+  if (!imgs.length) return; // collage de texte : comportement natif
+  ev.preventDefault();
+  for (const f of imgs) addPendingImage(f);
+}
+
+function renderImageChips() {
+  const box = byId('composer-images');
+  if (!box) return;
+  box.replaceChildren();
+  for (const im of state.pendingImages) {
+    const chip = el('span', 'attachment-chip img-chip');
+    chip.dataset.name = im.name;
+    const img = el('img', 'attach-thumb');
+    img.src = im.dataUrl;
+    img.alt = im.name;
+    const label = el('span', 'attach-name', im.name);
+    const rm = el('button', 'attachment-remove', '×');
+    rm.type = 'button';
+    rm.title = 'Retirer cette image';
+    chip.appendChild(img);
+    chip.appendChild(label);
+    chip.appendChild(rm);
+    box.appendChild(chip);
+  }
+  box.hidden = state.pendingImages.length === 0;
+}
+
 async function onComposerFiles(ev) {
   const input = ev.target;
   const files = Array.from(input.files || []);
@@ -2459,8 +2546,9 @@ async function onComposerFiles(ev) {
       banner('« ' + file.name + ' » ignoré : nom non autorisé (^[A-Za-z0-9_.-]{1,80}$).', true);
       continue;
     }
-    if (file.size > ATTACH_MAX_CHARS || /^(image|audio|video)\//.test(file.type || '')) {
-      banner('« ' + file.name + ' » ignoré : fichier texte ≤ 400 000 car. uniquement.', true);
+    if (/^image\//.test(file.type || '')) { addPendingImage(file); continue; } // v9 vision
+    if (file.size > ATTACH_MAX_CHARS || /^(audio|video)\//.test(file.type || '')) {
+      banner('« ' + file.name + ' » ignoré : fichier texte ≤ 400 000 car. ou image uniquement.', true);
       continue;
     }
     let content;
@@ -2496,17 +2584,23 @@ async function onSend(ev) {
   if (attachList.length) {
     text += '\n\n[Pièces jointes déposées dans le workdir de la session : ' + attachList.join(', ') + ']';
   }
-  if (!text) return;
+  if (!text && !state.pendingImages.length) return;
   if (state.busy) { banner('Un run est déjà en cours sur cette conversation (bouton ■).', true); return; }
   try {
     await api('/api/sessions/' + encodeURIComponent(id) + '/messages', {
       method: 'POST',
-      body: { text },
+      body: {
+        text,
+        // v9 vision — images collées/choisies : envoyées en base64 avec le message
+        images: state.pendingImages.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 })),
+      },
     });
     state.chatSticky = true; // v9 — notre propre envoi épingle le scroll en bas
     scrollChat(true);
     input.value = '';
     autoResize();
+    state.pendingImages = []; // v9 vision — chips images vidées après envoi réussi
+    renderImageChips();
     clearAttachments(); // chips vidées après envoi réussi (§16.2.3)
     setBusy(true);
     refreshSessionQuiet();
@@ -6948,6 +7042,15 @@ function wireEvents() {
   byId('composer-stop').addEventListener('click', onStop);
   byId('composer-input').addEventListener('keydown', onComposerKeydown);
   byId('composer-input').addEventListener('input', autoResize);
+  byId('composer-input').addEventListener('paste', onComposerPaste); // v9 vision — Ctrl+V image
+  byId('composer-images').addEventListener('click', (ev) => {
+    const rm = ev.target.closest('button.attachment-remove');
+    if (rm && rm.closest('.img-chip')) {
+      const name = rm.closest('.img-chip').dataset.name;
+      state.pendingImages = state.pendingImages.filter((i) => i.name !== name);
+      renderImageChips();
+    }
+  });
   // pièces jointes du composer (§16.2.3)
   byId('composer-attach').addEventListener('click', openFilePicker);
   byId('composer-file').addEventListener('change', onComposerFiles);

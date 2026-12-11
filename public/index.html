@@ -230,9 +230,10 @@
         </div>
         <form id="composer">
           <div id="composer-attachments" class="attachments" hidden></div>
+          <div id="composer-images" class="attachments" hidden></div>
           <div class="composer-pill">
             <button type="button" id="composer-attach" class="attach-btn" title="Joindre un fichier texte (≤ 400 Ko)" aria-label="Joindre un fichier">+</button>
-            <input type="file" id="composer-file" multiple hidden accept="text/*,.md,.txt,.json,.js,.ts,.py,.css,.html,.csv,.log,.yml,.yaml,.toml">
+            <input type="file" id="composer-file" multiple hidden accept="text/*,.md,.txt,.json,.js,.ts,.py,.css,.html,.csv,.log,.yml,.yaml,.toml,image/png,image/jpeg,image/webp,image/gif">
             <textarea id="composer-input" rows="1" placeholder="Écrivez votre message… (Entrée : envoyer · Maj+Entrée : saut de ligne)" aria-label="Message"></textarea>
             <div class="composer-btns">
               <button type="submit" id="composer-send" class="send-btn" title="Envoyer (Entrée)" aria-label="Envoyer">↑</button>

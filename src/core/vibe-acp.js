@@ -105,6 +105,19 @@ export function buildSkillsPrefix(session, config, logger) {
 
 // Prompt effectif : au premier run d'une session, préfixe le texte du bloc skills + séparateur.
 // firstRun explicite (en mode ACP, session.vibeSessionId est déjà renseigné au moment du prompt).
+/* v9 vision — construit le tableau `prompt` de session/prompt : bloc texte + un bloc
+ * ImageContentBlock par image jointe ({type:'image', data:<base64>, mimeType, uri}),
+ * exactement ce que vibe-acp projette en ImageAttachment (png/jpeg/gif/webp, ≤ 8, ≤ 10 MiB encodé). */
+export function buildPromptBlocks(text, images) {
+  const blocks = [{ type: 'text', text }];
+  for (const im of Array.isArray(images) ? images : []) {
+    if (im && typeof im.dataBase64 === 'string' && im.dataBase64 && typeof im.mimeType === 'string') {
+      blocks.push({ type: 'image', data: im.dataBase64, mimeType: im.mimeType, uri: String(im.name || 'image') });
+    }
+  }
+  return blocks;
+}
+
 export function applySkillsPrefix(session, config, text, firstRun, logger) {
   if (!firstRun) return text;
   const block = buildSkillsPrefix(session, config, logger);
@@ -445,7 +458,11 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     store.saveSession(session);
 
     // entrée user persistée + diffusée (le prompt ACP n'émet pas de user_message_chunk)
-    pushEntry(session, { id: 'user-' + runId, type: 'user', role: 'user', text, ts: Date.now() });
+    // v9 vision — images jointes annotées (métadonnées seulement, jamais le base64)
+    const imgMeta = Array.isArray(opts.images) && opts.images.length
+      ? opts.images.map(({ name, mimeType }) => ({ name, mimeType }))
+      : undefined;
+    pushEntry(session, { id: 'user-' + runId, type: 'user', role: 'user', text, ts: Date.now(), ...(imgMeta ? { images: imgMeta } : {}) });
 
     let stderrBuf = '';
     let child;
@@ -679,8 +696,12 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         // §16.1.3 + §48.5 — au premier session/prompt d'une session neuve, préfixe le prompt
         // du bloc skills ET du bloc SOUL (injecté au premier message du run uniquement)
         const textWithSoul = (firstRun && runOpts.promptPrefix) ? runOpts.promptPrefix + text : text;
-        const promptText = applySkillsPrefix(session, config, textWithSoul, firstRun, logger);
-        const res = await request('session/prompt', { sessionId: acpSessionId, prompt: [{ type: 'text', text: promptText }] });
+        // v9 vision — mentionne les images dans le texte + blocs image ACP (vibe-acp les projette)
+        const imgMention = (Array.isArray(opts.images) && opts.images.length)
+          ? '\n\n[Images jointes : ' + opts.images.map((i) => i.name).join(', ') + ']'
+          : '';
+        const promptText = applySkillsPrefix(session, config, textWithSoul + imgMention, firstRun, logger);
+        const res = await request('session/prompt', { sessionId: acpSessionId, prompt: buildPromptBlocks(promptText, opts.images) });
         // fermeture propre : libère la session dans le catalogue (évite « Session is already open » au run suivant)
         try { await request('session/close', { sessionId: acpSessionId }); } catch {}
         try { child.stdin.end(); } catch {}

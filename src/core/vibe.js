@@ -121,7 +121,7 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   //   --approval-policy (session > platformApprovals[source] > défaut), les toolsets par
   //   source (--enabled-tools <glob> répété, si le binaire l'expose) et le prefix SOUL injecté
   //   dans le -p du PREMIER run uniquement (même condition firstRun que les skills §16.1.3).
-  function buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag) {
+  function buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag, opts = {}) {
     const firstRun = !session.vibeSessionId;
     let prompt = text;
     // §48.5 — injection du SOUL au premier message du run (session neuve) uniquement
@@ -129,6 +129,11 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     // §16.1.3 — premier run d'une session (!vibeSessionId) : préfixe le prompt des skills
     // préchargées (contenu jamais loggué : elideArgs ne loggue que la longueur du -p)
     prompt = applySkillsPrefix(session, config, prompt, firstRun, logger);
+    // v9 vision — images jointes : déposées dans le workdir par server.js ; le CLI headless
+    // n'a pas de bloc image, on les mentionne pour que l'agent les lise via read_file
+    if (Array.isArray(opts.images) && opts.images.length) {
+      prompt += '\n\n[Images jointes dans le workdir : ' + opts.images.map((i) => i.name).join(', ') + ' — lis-les avec read_file]';
+    }
     const args = [
       '--workdir', workdirReal,
       '-p', prompt,
@@ -196,7 +201,7 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     if (runOpts.toolGlobs.length > 0 && !toolsFlag) {
       logger.warn('vibe sans --enabled-tools (vibe --help) : toolsets ignorés pour la source', runOpts.source);
     }
-    const args = buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag);
+    const args = buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag, opts);
     logger.info('spawn', config.vibeBin, JSON.stringify(elideArgs(args)));
 
     let child;
