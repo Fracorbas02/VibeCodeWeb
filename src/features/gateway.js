@@ -754,4 +754,11 @@ export function register(ctx) {
     auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `messages:${n}`); // jamais de contenu
     sendJson(res, 200, { ok: true, processed: n });
   });
+
+  // §24 — notification cross-feature : les jobs cron (champ deliver) envoient leur résultat à une room
+  ctx.gatewaySend = (platform, roomId, text) => {
+    const pf = platforms[String(platform || '')];
+    if (!pf || !pf.configured || !pf.validateRoomId(String(roomId || ''))) return Promise.resolve(false);
+    return pf.sendReply(String(roomId), text).then(() => true).catch(() => false);
+  };
 }

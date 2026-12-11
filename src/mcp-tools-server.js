@@ -443,6 +443,114 @@ function nativeKanbanRead(args) {
   };
 }
 
+/* vcw_delegate : délègue une sous-tâche à un run vibe ISOLÉ (workdir temporaire, propre session) et
+ * retourne sa réponse finale — façon Hermes « delegate ». spawn en args tableau (jamais de shell),
+ * env assaini, timeout VIBECODEWEB_DELEGATE_TIMEOUT_SEC (défaut 300 s) puis SIGKILL, tmp nettoyé
+ * en finally. La tâche n'est jamais logguée (longueur seulement). */
+const DELEGATE_APPROVALS = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+
+function nativeDelegate(args) {
+  return new Promise((resolve) => {
+    const task = String((args && args.task) || '').trim();
+    if (!task || task.length > 20_000) {
+      resolve({ isError: true, text: 'task requis (1..20000 car.)' });
+      return;
+    }
+    const agent = String((args && args.agent) || '').trim();
+    if (agent && !RE_ID.test(agent)) {
+      resolve({ isError: true, text: 'agent invalide (^[A-Za-z0-9_-]{1,64}$)' });
+      return;
+    }
+    const model = String((args && args.model) || '').trim();
+    if (model && model.length > 100) {
+      resolve({ isError: true, text: 'model invalide (> 100 car.)' });
+      return;
+    }
+    let maxTurns = Number.parseInt(String((args && args.maxTurns) || ''), 10);
+    if (!Number.isInteger(maxTurns) || maxTurns < 1) maxTurns = 25;
+    if (maxTurns > 100) maxTurns = 100;
+    const approval = String(process.env.VIBECODEWEB_DELEGATE_APPROVAL || 'smart-approve');
+    if (!DELEGATE_APPROVALS.includes(approval)) {
+      resolve({ isError: true, text: `VIBECODEWEB_DELEGATE_APPROVAL invalide (${DELEGATE_APPROVALS.join('|')})` });
+      return;
+    }
+    const timeoutSec = Number.parseInt(process.env.VIBECODEWEB_DELEGATE_TIMEOUT_SEC || '300', 10);
+    const timeoutMs = (Number.isInteger(timeoutSec) && timeoutSec >= 10 && timeoutSec <= 3600 ? timeoutSec : 300) * 1000;
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-delegate-'));
+    const vibeBin = process.env.VIBECODEWEB_VIBE_BIN || 'vibe';
+    const runArgs = [
+      '--workdir', tmp,
+      '-p', task,
+      '--output', 'streaming',
+      '--max-turns', String(maxTurns),
+      '--approval-policy', approval,
+      '--output-dir', path.join(tmp, 'runs'),
+    ];
+    if (model) runArgs.push('--model', model);
+    if (agent) runArgs.push('--agent', agent);
+
+    const cleanup = () => {
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+    };
+
+    let child;
+    try {
+      child = spawn(vibeBin, runArgs, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      cleanup();
+      resolve({ isError: true, text: 'spawn vibe impossible: ' + String(e.message).slice(0, 120) });
+      return;
+    }
+    let pending = '';
+    let stderrBuf = '';
+    const entries = [];
+    child.stdout.on('data', (d) => {
+      pending += d.toString('utf8');
+      let i;
+      while ((i = pending.indexOf('\n')) >= 0) {
+        const line = pending.slice(0, i).trim();
+        pending = pending.slice(i + 1);
+        if (!line) continue;
+        try { entries.push(JSON.parse(line)); } catch { /* ligne non JSON ignorée */ }
+      }
+    });
+    child.stderr.on('data', (d) => { if (stderrBuf.length < 8000) stderrBuf += d.toString('utf8'); });
+    const killer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }, timeoutMs);
+    if (typeof killer.unref === 'function') killer.unref();
+    child.on('error', (e) => {
+      clearTimeout(killer);
+      cleanup();
+      resolve({ isError: true, text: 'spawn vibe a échoué: ' + String(e.message).slice(0, 120) });
+    });
+    child.on('close', (code) => {
+      clearTimeout(killer);
+      if (pending.trim()) {
+        try { entries.push(JSON.parse(pending.trim())); } catch { /* ignore */ }
+      }
+      let last = '';
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (e && e.role === 'assistant' && typeof e.text === 'string' && e.text.trim()) {
+          last = e.text;
+          break;
+        }
+      }
+      cleanup();
+      if (code === 0 || code === 3) {
+        resolve({ text: last ? last.slice(0, MAX_TEXT) : '(sous-agent terminé sans réponse textuelle)' });
+      } else {
+        resolve({
+          isError: true,
+          text: `sous-agent terminé en erreur (exit ${code})${stderrBuf ? ' — ' + stderrBuf.slice(0, 300) : ''}`,
+        });
+      }
+    });
+  });
+}
+
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
@@ -558,6 +666,21 @@ const NATIVE_TOOLS = [
     description: 'Détail complet d’une tâche du kanban (description + historique).',
     inputSchema: { type: 'object', properties: { taskId: { type: 'string', description: 'id de la tâche' } }, required: ['taskId'] },
     run: nativeKanbanRead,
+  },
+  {
+    name: 'vcw_delegate',
+    description: 'Délègue une sous-tâche à un sous-agent vibe isolé (workdir temporaire, session indépendante, façon Hermes « delegate ») et retourne sa réponse finale. À utiliser pour paralléliser ou isoler une tâche.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: 'consigne complète du sous-agent (1..20000 car.)' },
+        agent: { type: 'string', description: 'agent vibe optionnel (nom ~/.vibe/agents/<nom>.toml)' },
+        model: { type: 'string', description: 'modèle optionnel' },
+        maxTurns: { type: 'integer', description: 'max-turns du sous-agent (défaut 25, max 100)' },
+      },
+      required: ['task'],
+    },
+    run: nativeDelegate,
   },
 ];
 
@@ -857,7 +980,7 @@ async function handleMessage(msg) {
           const native = NATIVE_TOOLS.find((t) => t.name === name);
           if (native) {
             log(`tools/call ${name} (natif)`);
-            const rn = native.run(args) || {};
+            const rn = (await native.run(args)) || {}; // await : certains natifs sont async (vcw_delegate)
             send({
               jsonrpc: '2.0',
               id,

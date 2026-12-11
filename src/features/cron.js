@@ -35,6 +35,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
 import { parseSchedule, nextRunFor } from '../core/cron.js';
+import { entryText, entryRole } from '../core/search.js';
 
 const RE_JOB_NAME = /^[\p{L}\p{N}_ .-]{1,80}$/u;
 const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
@@ -265,12 +266,45 @@ function validateJobFields(ctx, body, { partial = false } = {}) {
   if (body.enabled !== undefined) {
     out.enabled = Boolean(body.enabled);
   }
+  // addendum v8 §24 — livraison du résultat vers une room gateway (telegram/discord/slack/whatsapp)
+  if (body.deliver !== undefined) {
+    if (body.deliver === null || body.deliver === '') {
+      out.deliver = null;
+    } else {
+      const d = body.deliver;
+      if (typeof d !== 'object' || Array.isArray(d)) {
+        throw new HttpError(400, 'bad_request', 'deliver doit être un objet { platform, roomId } ou null');
+      }
+      const platform = String(d.platform || '');
+      const roomId = String(d.roomId || '');
+      if (!/^[a-z][a-z0-9-]{0,19}$/.test(platform)) {
+        throw new HttpError(400, 'bad_request', 'deliver.platform invalide (^[a-z][a-z0-9-]{0,19}$)');
+      }
+      if (!roomId || roomId.length > 64 || !/^[A-Za-z0-9_.:-]{1,64}$/.test(roomId)) {
+        throw new HttpError(400, 'bad_request', 'deliver.roomId invalide (1..64 car. [A-Za-z0-9_.:-])');
+      }
+      out.deliver = { platform, roomId };
+    }
+  }
   return out;
 }
 
 function publicJob(job) {
   // nextRunAt en iso pour l'UI + champ brut ms conservé pour le scheduler
   return { ...job, nextRunAtIso: job.nextRunAt ? new Date(job.nextRunAt).toISOString() : null };
+}
+
+// Dernière réponse assistant d'une session (pour la livraison gateway d'un job cron)
+function lastAssistantText(session) {
+  const entries = (session && session.entries) || [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (entryRole(e) === 'assistant') {
+      const t = entryText(e);
+      if (t && t.trim()) return t;
+    }
+  }
+  return '';
 }
 
 /* ================= Exécution d'un job ================= */
@@ -370,6 +404,25 @@ export function register(ctx) {
   }, TICK_MS);
   if (typeof timer.unref === 'function') timer.unref();
 
+  // §24 — à la fin d'un run de job cron avec deliver, le résultat est envoyé à la room gateway
+  // (ctx.gatewaySend est exposé par gateway.js au boot ; features chargées avant elle, mais le hook
+  // ne s'exécute qu'à runtime, quand gatewaySend est renseigné)
+  if (typeof ctx.vibe.onRunFinished === 'function') {
+    ctx.vibe.onRunFinished((session, state) => {
+      try {
+        if (!session || !session.cronJobId) return;
+        if (state !== 'done' && state !== 'stopped') return;
+        const job = store.get(session.cronJobId);
+        if (!job || !job.deliver) return;
+        if (typeof ctx.gatewaySend !== 'function') return;
+        const text = lastAssistantText(session);
+        Promise.resolve(
+          ctx.gatewaySend(job.deliver.platform, job.deliver.roomId, text || '(run cron terminé sans réponse textuelle)')
+        ).catch(() => {});
+      } catch { /* ignore */ }
+    });
+  }
+
   /* ---------- Routes ---------- */
 
   ctx.app.get('/api/cron', wrap(ctx, 'GET', '/api/cron', async (c) => {
@@ -391,6 +444,7 @@ export function register(ctx) {
     const job = {
       id: randomUUID(),
       ...fields,
+      deliver: fields.deliver !== undefined ? fields.deliver : null, // §24 — livraison gateway
       enabled,
       createdAt: nowIso,
       updatedAt: nowIso,

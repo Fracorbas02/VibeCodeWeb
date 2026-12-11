@@ -459,6 +459,7 @@ function mcpCall(args) {
         VIBE_HOME: vibeHomeDir,
         VIBECODEWEB_DATA_DIR: path.join(base, 'data'),
         VIBECODEWEB_HOME_DIR: path.join(base, 'home'),
+        VIBECODEWEB_VIBE_BIN: fakeVibe, // vcw_delegate spawn le (faux) binaire vibe
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -705,6 +706,7 @@ function mcpTools(calls) {
         VIBE_HOME: vibeHomeDir,
         VIBECODEWEB_DATA_DIR: path.join(base, 'data'),
         VIBECODEWEB_HOME_DIR: path.join(base, 'home'),
+        VIBECODEWEB_VIBE_BIN: fakeVibe, // vcw_delegate spawn le (faux) binaire vibe
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -1008,4 +1010,51 @@ test('backup : export (bundle sans secrets) → wipe data → restore → reboot
     (await api('POST', '/api/backup/restore', { format: 'vibecodeweb-backup', version: 1, profiles: [{ name: 'ok', files: { '../escape': 'y' } }] })).status,
     400
   );
+});
+
+/* ---------- v8 §24 : délégation (vcw_delegate) + livraison cron → gateway ---------- */
+
+test('pont MCP : vcw_delegate spawn un run vibe isolé et retourne sa réponse finale', async () => {
+  const res = await mcpTools([
+    { id: 1, name: 'vcw_delegate', arguments: { task: 'sous-tâche delegate' } },
+    { id: 2, name: 'vcw_delegate', arguments: { task: '' } },
+    { id: 3, name: 'vcw_delegate', arguments: { task: 'x', agent: 'bad agent!' } },
+  ]);
+  assert.ok(!res[1].result.isError, 'délégation OK');
+  assert.match(res[1].result.content[0].text, /pong\(sous-tâche delegate\)/);
+  assert.equal(res[2].result.isError, true); // task vide
+  assert.equal(res[3].result.isError, true); // agent invalide
+  // le tmp de délégation est nettoyé
+  const leftovers = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('vcw-delegate-'));
+  assert.equal(leftovers.length, 0, 'workdir temporaire du delegate nettoyé');
+});
+
+test('cron deliver : le résultat d’un job est envoyé à la room gateway (telegram) à la fin du run', async () => {
+  // job cron avec livraison telegram
+  const created = await api('POST', '/api/cron', {
+    name: 'notif',
+    prompt: 'rappel cron',
+    schedule: { kind: 'interval', everySec: 3600 },
+    deliver: { platform: 'telegram', roomId: '424242' },
+  });
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.json.job.deliver, { platform: 'telegram', roomId: '424242' });
+  // validations deliver
+  assert.equal((await api('POST', '/api/cron', { name: 'x', prompt: 'p', schedule: { kind: 'interval', everySec: 60 }, deliver: { platform: 'Tel!', roomId: '1' } })).status, 400);
+  assert.equal((await api('POST', '/api/cron', { name: 'x', prompt: 'p', schedule: { kind: 'interval', everySec: 60 }, deliver: { platform: 'telegram', roomId: '../x' } })).status, 400);
+
+  const before = tgSent.length;
+  const run = await api('POST', `/api/cron/${created.json.job.id}/run`, {});
+  assert.equal(run.status, 202);
+  const deadline = Date.now() + 10_000;
+  while (tgSent.length === before && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(tgSent.length > before, 'la room telegram a reçu la livraison du cron');
+  assert.equal(String(tgSent[tgSent.length - 1].chat_id), '424242');
+  assert.match(String(tgSent[tgSent.length - 1].text), /pong\(rappel cron\)/);
+
+  // PUT partiel : retirer la livraison
+  const upd = await api('PUT', `/api/cron/${created.json.job.id}`, { deliver: null });
+  assert.equal(upd.status, 200);
+  assert.equal(upd.json.job.deliver, null);
+  await api('DELETE', `/api/cron/${created.json.job.id}`);
 });
