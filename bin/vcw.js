@@ -22,6 +22,8 @@
  *   vcw skills list [--json] | read <nom> [--json] | sync <url>
  *   vcw gateway status [--json]
  *   vcw gateway send <platform> <chatId> <texte...>   push direct vers une room (sans run, v8 §32)
+ *   vcw gateway chats <platform> [--json] | link <platform> <chatId> [sessionId] [--label X]
+ *              | unlink <platform> <chatId> | on|off <platform> | test <platform> <chatId> <texte...>
  *   vcw backup export <fichier>
  *
  * Sortie lisible par défaut, `--json` = JSON brut. Exit 0 OK, 2 usage/token, 1 erreur API.
@@ -50,9 +52,9 @@ if (!TOKEN) {
 async function api(method, p, body) {
   const headers = { Accept: 'application/json', Authorization: `Bearer ${TOKEN}` };
   const init = { method, headers };
+  if (method !== 'GET' && method !== 'HEAD') headers['X-Requested-With'] = 'vibecodeweb'; // anti-CSRF (contrat §4), même sans body (DELETE)
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
-    headers['X-Requested-With'] = 'vibecodeweb'; // anti-CSRF (contrat §4)
     init.body = JSON.stringify(body);
   }
   const r = await fetch(BASE + p, init);
@@ -388,6 +390,57 @@ async function main() {
         await api('POST', `/api/gateway/${encodeURIComponent(platform)}/send`, { chatId, text });
         if (JSON_FLAG) return out({ ok: true });
         console.log(`envoyé sur ${platform}:${chatId} (${text.length} car.)`);
+        return;
+      }
+      // v8 §36 — gestion des rooms / du polling
+      if (rest[0] === 'chats') {
+        const platform = rest[1];
+        if (!platform) throw new Error('usage: vcw gateway chats <platform> [--json]');
+        const { json } = await api('GET', `/api/gateway/${encodeURIComponent(platform)}/chats`);
+        if (JSON_FLAG) return out(json);
+        if (!json.chats.length) { console.log(`aucune room ${platform} mappée`); return; }
+        for (const c of json.chats) {
+          console.log(`${c.chatId}  ${c.title || ''}  session=${c.sessionId}${c.profile ? '  profil=' + c.profile : ''}${c.createdAt ? '  (' + fmtDate(c.createdAt) + ')' : ''}`);
+        }
+        return;
+      }
+      if (rest[0] === 'link') {
+        const platform = rest[1];
+        const chatId = rest[2];
+        const sessionId = rest[3] && !rest[3].startsWith('--') ? rest[3] : undefined;
+        const li = rest.indexOf('--label');
+        const label = li >= 0 ? rest[li + 1] : undefined;
+        if (!platform || !chatId) throw new Error('usage: vcw gateway link <platform> <chatId> [sessionId] [--label <label>]');
+        const { json } = await api('POST', `/api/gateway/${encodeURIComponent(platform)}/chats`, { chatId, sessionId, label });
+        if (JSON_FLAG) return out(json);
+        console.log(`room ${chatId} liée sur ${platform} → session ${json.chat.sessionId}`);
+        return;
+      }
+      if (rest[0] === 'unlink') {
+        const platform = rest[1];
+        const chatId = rest[2];
+        if (!platform || !chatId) throw new Error('usage: vcw gateway unlink <platform> <chatId>');
+        await api('DELETE', `/api/gateway/${encodeURIComponent(platform)}/chats/${encodeURIComponent(chatId)}`);
+        if (JSON_FLAG) return out({ ok: true });
+        console.log(`room ${chatId} dissociée sur ${platform}`);
+        return;
+      }
+      if (rest[0] === 'on' || rest[0] === 'off') {
+        const platform = rest[1];
+        if (!platform) throw new Error(`usage: vcw gateway ${rest[0]} <platform>`);
+        const { json } = await api('POST', `/api/gateway/${encodeURIComponent(platform)}/toggle`, { enabled: rest[0] === 'on' });
+        if (JSON_FLAG) return out(json);
+        console.log(`${platform}: ${rest[0] === 'on' ? 'polling ON' : 'polling OFF'}`);
+        return;
+      }
+      if (rest[0] === 'test') {
+        const platform = rest[1];
+        const chatId = rest[2];
+        const text = rest.slice(3).join(' ').trim();
+        if (!platform || !chatId || !text) throw new Error('usage: vcw gateway test <platform> <chatId> <texte...>');
+        const { json } = await api('POST', `/api/gateway/${encodeURIComponent(platform)}/test`, { chatId, text });
+        if (JSON_FLAG) return out(json);
+        console.log(`message de test enfilé sur ${platform}:${chatId} (queue=${json.queueDepth})`);
         return;
       }
       const { json } = await api('GET', '/api/gateway/status');

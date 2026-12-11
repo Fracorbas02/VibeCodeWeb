@@ -245,6 +245,11 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
 - **Commande bot `/model` (v8 §34)** : `/model <nom>` applique un modèle à la room — comme vibe
   n'accepte `--model` que sur une nouvelle session, la conversation est recréée avec ce modèle ;
   `/model` seul affiche le modèle actuel.
+- **Indicateur « écrit… » (v8 §35)** : à chaque message entrant, `sendChatAction typing` (Telegram) /
+  `POST /channels/<id>/typing` (Discord) pendant que le run tourne.
+- **CLI gateway complète (v8 §36)** : `vcw gateway chats <platform>`, `link <platform> <chatId>
+  [sessionId] [--label X]`, `unlink`, `on|off <platform>`, `test <platform> <chatId> <texte...>`,
+  `send` (§32), `status`.
 - **CLI terminal (v8 §26)** — façon « hermes » CLI : `bin/vcw.js` (binaire `vcw` via `package.json`)
   pilote l'API du serveur en ligne de commande : `vcw sessions [search|read|export]`,
   **`vcw run <texte>`** (nouvelle session + streaming SSE jusqu'à la fin du run), `vcw cron …`,

@@ -315,6 +315,11 @@ export function register(ctx) {
         const r = await call('sendMessage', { payload: { chat_id: roomId, text: String(text).slice(0, TG_TEXT_MAX), disable_web_page_preview: true } });
         if (!r.json || r.json.ok !== true) logger.warn('gateway telegram: sendMessage a échoué (status HTTP', r.status + ')');
       },
+      // §35 — indicateur « écrit… » pendant que le run tourne
+      async sendTyping(roomId) {
+        const r = await call('sendChatAction', { payload: { chat_id: roomId, action: 'typing' } });
+        if (!r.json || r.json.ok !== true) logger.warn('gateway telegram: sendChatAction a échoué (status HTTP', r.status + ')');
+      },
     };
   })();
 
@@ -404,6 +409,11 @@ export function register(ctx) {
       async sendReply(roomId, text) {
         const r = await post(`/channels/${roomId}/messages`, { content: String(text).slice(0, DC_TEXT_MAX) });
         if (r.status < 200 || r.status >= 300) logger.warn('gateway discord: sendMessage a échoué (status HTTP', r.status + ')');
+      },
+      // §35 — indicateur « écrit… » (POST /channels/<id>/typing, 204)
+      async sendTyping(roomId) {
+        const r = await post(`/channels/${roomId}/typing`, {});
+        if (r.status < 200 || r.status >= 300) logger.warn('gateway discord: typing a échoué (status HTTP', r.status + ')');
       },
     };
   })();
@@ -837,6 +847,7 @@ export function register(ctx) {
     }
     if (!text.trim()) return;
     enqueue(pf, inc.roomId, text);
+    if (typeof pf.sendTyping === 'function') pf.sendTyping(inc.roomId).catch(() => {}); // §35 — « écrit… » pendant le run
     await drain(pf, inc.roomId);
   }
 

@@ -1270,3 +1270,47 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
 - `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 62 tests, 0 fail, dont :
   `/model` (voir), `/model bad model!!` (« invalide »), `/model test-model-x` → nouvelle session avec
   `model:'test-model-x'`, message suivant → `pong(…)` sur cette session.
+
+## 35. Addendum v8 §35 — Indicateur « écrit… » pendant le run (typing)
+
+### 35.1 Concept
+
+- À la réception d'un message (non commande), la gateway signale à la plateforme que le bot « écrit »
+  pendant que le run tourne : **Telegram** `sendChatAction {action:'typing'}`, **Discord**
+  `POST /channels/<id>/typing` (204). Slack/WhatsApp : pas d'équivalent simple, hook absent.
+
+### 35.2 Implémentation — `src/features/gateway.js`
+
+- Chaque plateforme expose optionnellement `sendTyping(roomId)` ; `handleIncoming` l'appelle
+  (fire-and-forget, erreurs logguées sans casser le flux) juste après `enqueue`, avant `drain`.
+
+### 35.3 Périmètre v8 §35
+
+- **Modifiés** : `src/features/gateway.js`, `tests/api.v8.test.js` (mocks `sendChatAction` / `/typing`).
+
+### 35.4 Vérification exigée v8 §35
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 64 tests, 0 fail, dont :
+  message Telegram → `sendChatAction typing` reçu par le mock pour le chat + `pong(…)` ; message
+  Discord → `POST /typing` reçu pour le salon + réponse.
+
+## 36. Addendum v8 §36 — CLI `vcw gateway` complète (chats/link/unlink/on/off/test)
+
+### 36.1 Commandes (`bin/vcw.js`)
+
+- `vcw gateway chats <platform> [--json]` (liste des rooms mappées, avec `profile` §30) ;
+  `vcw gateway link <platform> <chatId> [sessionId] [--label <label>]` (POST chats → 201) ;
+  `vcw gateway unlink <platform> <chatId>` (DELETE) ;
+  `vcw gateway on|off <platform>` (toggle polling) ; `vcw gateway test <platform> <chatId> <texte...>`
+  (POST test → message enfilé, run) ; `vcw gateway send …` (§32) et `status` inchangés.
+- Correction : le header anti-CSRF `X-Requested-With` est désormais posé sur **toute** méthode non
+  GET/HEAD, même sans body (DELETE était rejeté 403 auparavant).
+
+### 36.2 Périmètre v8 §36
+
+- **Modifiés** : `bin/vcw.js`, `tests/api.v8.test.js`.
+
+### 36.3 Vérification exigée v8 §36
+
+- Suite complète → 64 tests, 0 fail, dont : `link` puis `chats` (room + sessionId visibles), `test` via CLI
+  → `pong(…)` arrivé sur la room, `off`/`on` (status bascule), `unlink` (room disparue).

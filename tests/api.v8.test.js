@@ -25,9 +25,11 @@ let tgServer; // mock de l'API Telegram
 let tgPort;
 const tgQueue = []; // updates en attente côté mock getUpdates
 const tgSent = []; // sendMessage reçus côté mock
+const tgActions = []; // sendChatAction reçus côté mock (v8 §35 « écrit… »)
 let dcServer; // mock de l'API Discord
 let dcPort;
 const dcQueue = []; // messages en attente côté mock GET messages
+const dcTyping = []; // salons ayant reçu POST /typing (v8 §35)
 const dcSent = []; // POST messages reçus côté mock
 const DC_TOKEN = 'dc-bot-token-456';
 const DC_CHANNEL = '555000111222333444';
@@ -130,6 +132,12 @@ function startDiscordMock() {
         });
         return;
       }
+      if (req.method === 'POST' && parts[0] === 'channels' && parts[2] === 'typing') {
+        dcTyping.push(String(parts[1])); // v8 §35 — indicateur « écrit… »
+        res.writeHead(204);
+        res.end();
+        return;
+      }
       json({ message: 'not found' }, 404);
     });
     srv.listen(0, '127.0.0.1', () => resolve(srv));
@@ -166,6 +174,16 @@ function startTgMock() {
           try { tgSent.push(JSON.parse(b)); } catch { /* ignore */ }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, result: { message_id: tgSent.length } }));
+        });
+        return;
+      }
+      if (method === 'sendChatAction') {
+        let b = '';
+        req.on('data', (c) => { b += c; });
+        req.on('end', () => {
+          try { tgActions.push(JSON.parse(b)); } catch { /* ignore */ }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: true }));
         });
         return;
       }
@@ -1634,4 +1652,83 @@ test('gateway : /model — voir, invalide, activer (nouvelle session avec model=
   assert.match(t, /pong\(avec le nouveau modèle\)/);
 
   await api('DELETE', `/api/gateway/telegram/chats/${chatId}`);
+});
+
+/* ---------- v8 §35 : indicateur « écrit… » pendant le run (Telegram sendChatAction, Discord /typing) ---------- */
+
+test('gateway : typing — sendChatAction (tg) et POST /typing (discord) émis à la réception d’un message', async () => {
+  const st = await api('GET', '/api/gateway/status');
+  if (!st.json.telegram.enabled) await api('POST', '/api/gateway/telegram/toggle', { enabled: true });
+  if (!st.json.discord.enabled) await api('POST', '/api/gateway/discord/toggle', { enabled: true });
+
+  // Telegram : un message entrant déclenche sendChatAction typing
+  const a0 = tgActions.length;
+  const s0 = tgSent.length;
+  tgQueue.push({
+    update_id: 9501,
+    message: { message_id: 9501, date: 1, chat: { id: 424244, type: 'private' }, from: { id: 3 }, text: 'avec typing' },
+  });
+  let deadline = Date.now() + 20_000;
+  while (tgSent.length <= s0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(tgSent.length > s0, 'réponse reçue');
+  assert.match(String(tgSent[tgSent.length - 1].text), /pong\(avec typing\)/);
+  const act = tgActions.slice(a0).find((a) => String(a.chat_id) === '424244' && a.action === 'typing');
+  assert.ok(act, 'sendChatAction typing envoyé pour 424244');
+
+  // Discord : POST /channels/<id>/typing
+  const t0 = dcTyping.length;
+  const d0 = dcSent.length;
+  dcQueue.push({ id: '95' + Date.now(), channel_id: DC_CHANNEL, content: 'typing dc', author: { id: 'user1', bot: false } });
+  deadline = Date.now() + 20_000;
+  while (dcSent.length <= d0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(dcSent.length > d0, 'réponse discord reçue');
+  assert.ok(dcTyping.slice(t0).includes(DC_CHANNEL), 'POST /typing reçu pour le salon discord');
+
+  await api('DELETE', '/api/gateway/telegram/chats/424244').catch(() => {});
+});
+
+/* ---------- v8 §36 : CLI vcw gateway chats / link / unlink / on / off / test ---------- */
+
+test('CLI vcw gateway : chats, link, unlink, off/on, test', async () => {
+  // session à lier
+  const s = await api('POST', '/api/sessions', { title: 'cli-gw-link' });
+  const sid = s.json.session.id;
+
+  const link = await cli(['gateway', 'link', 'telegram', '999001', sid, '--label', 'Test CLI']);
+  assert.equal(link.code, 0, link.err);
+  assert.match(link.out, /999001.*liée/);
+
+  const chats = await cli(['gateway', 'chats', 'telegram']);
+  assert.equal(chats.code, 0, chats.err);
+  assert.match(chats.out, /999001/);
+  assert.match(chats.out, new RegExp(sid));
+
+  // la room liée pointe bien sur la session voulue côté API
+  const apiChats = await api('GET', '/api/gateway/telegram/chats');
+  assert.equal(apiChats.json.chats.find((c) => c.chatId === '999001').sessionId, sid);
+
+  // test via CLI → message enfilé → run → pong
+  const s0 = tgSent.length;
+  const t = await cli(['gateway', 'test', 'telegram', '999001', 'via cli gateway test']);
+  assert.equal(t.code, 0, t.err);
+  assert.match(t.out, /enfilé/);
+  const deadline = Date.now() + 20_000;
+  while (tgSent.length <= s0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(tgSent.length > s0);
+  assert.match(String(tgSent[tgSent.length - 1].text), /pong\(via cli gateway test\)/);
+
+  // off puis on
+  const off = await cli(['gateway', 'off', 'telegram']);
+  assert.equal(off.code, 0, off.err);
+  assert.equal((await api('GET', '/api/gateway/status')).json.telegram.enabled, false);
+  const on = await cli(['gateway', 'on', 'telegram']);
+  assert.equal(on.code, 0, on.err);
+  assert.equal((await api('GET', '/api/gateway/status')).json.telegram.enabled, true);
+
+  // unlink
+  const un = await cli(['gateway', 'unlink', 'telegram', '999001']);
+  assert.equal(un.code, 0, un.err);
+  assert.match(un.out, /dissociée/);
+  const apiChats2 = await api('GET', '/api/gateway/telegram/chats');
+  assert.equal(apiChats2.json.chats.find((c) => c.chatId === '999001'), undefined);
 });
