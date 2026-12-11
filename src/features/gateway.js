@@ -51,6 +51,20 @@
  *     X-Hub-Signature-256: sha256=<HMAC-SHA256(body)> valide (comparaison en temps constant). Limitation : le core
  *     consomme le body avant dispatch (pas de body brut dans le wrapper) → HMAC calculé sur JSON.stringify(body)
  *     (JSON compact envoyé par Meta = octets identiques en pratique) ; req.rawBody utilisé en priorité si exposé.
+ *
+ * Addendum v9 §48.2 — Pairing & ACL façon Hermes (`allow_all_users:false` + pairing) :
+ *   - data/pairing.json (0600, atomique) = { migrated, config:{allowAllUsers,pairingRequired,dmOnly},
+ *     pending:{…}, approved:{…} } — helpers purs dans src/core/pairing.js.
+ *   - Migration au boot : si !migrated, tous les chats déjà connus de gateway.json passent en approved
+ *     (by "migration") → les rooms existantes continuent de fonctionner sans ré-approbation.
+ *   - Barrière : message entrant d'un chat NON approuvé, si pairingRequired && !allowAllUsers &&
+ *     (dmOnly ? chat privé : tout chat) → on enregistre/met à jour pending (code 6 car. alphanum, affiché
+ *     dans l'UI admin, JAMAIS loggué), on répond UNE fois « Message bien reçu — en attente d'approbation… »
+ *     et AUCUN run n'est lancé (pas de ensureRoom, pas de commande bot). VIBECODEWEB_PAIRING=0 désactive.
+ *   - Routes : GET /api/pairing ; PATCH /api/pairing/config ; POST /api/pairing/approve {platform,chatId}
+ *     (+ message de bienvenue au chat) ; POST /api/pairing/reject ; DELETE /api/pairing/approved/:platform/:chatId.
+ *   - export sendToPlatform(ctx, platform, chatId, text, opts) — réexport de la logique d'envoi interne,
+ *     importé en lecture seule par le bloc B3 (cron delivery).
  */
 
 import fs from 'node:fs';
@@ -60,6 +74,22 @@ import https from 'node:https';
 import crypto, { randomUUID } from 'node:crypto';
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
 import { entryText, entryRole } from '../core/search.js';
+import {
+  PAIRING_PLATFORMS,
+  createPairingStore,
+  pairingKey,
+  isPairingPlatform,
+  isApproved,
+  gateApplies,
+  registerPending,
+  approveChat,
+  rejectPending,
+  revokeApproved,
+  migrateFromGateway,
+  applyConfigPatch,
+  listPending,
+  listApproved,
+} from '../core/pairing.js';
 
 const RE_TG_CHAT_ID = /^-?\d{1,19}$/;
 const RE_DC_ROOM_ID = /^\d{1,20}$/; // snowflake Discord
@@ -73,6 +103,43 @@ const MAX_QUEUE_PER_ROOM = 5; // M8 — plafond de la file par room (au-delà, l
 const MIN_RUN_INTERVAL_MS = 3_000; // M8 — délai minimum entre deux runs d'une même room
 const WA_WEBHOOK_RL_WINDOW_MS = 60_000; // M8 — fenêtre du rate-limit webhook WhatsApp par IP
 const WA_WEBHOOK_RL_MAX = 30; // M8 — 30 requêtes/min/IP sur le webhook WhatsApp → 429 au-delà
+
+/* ================= B2 §48.2 — export sendToPlatform (importé en lecture seule par B3) ================= */
+
+// Runtime du dernier register() : permet à sendToPlatform (export de module, donc hors de la closure
+// de register) d'atteindre les plateformes construites au boot. Le module étant chargé une fois par
+// process, il n'y a qu'un seul runtime actif.
+let gatewayRuntime = null;
+
+/**
+ * Envoi d'un texte vers une room d'une plateforme (telegram|discord|slack|whatsapp) — logique
+ * interne de la gateway rendue publique pour les autres blocs (B3 : livraison cron → gateway).
+ * - platform inconnue → 404 ; plateforme non configurée (token absent) → 503 ;
+ *   chatId invalide pour la plateforme → 400 ; text vide ou > maxLen (défaut platform.textMax) → 400.
+ * - succès → true ; échec réseau de l'envoi → false (jamais de throw réseau, jamais de secret loggué).
+ */
+export async function sendToPlatform(ctx, platform, chatId, text, opts = {}) {
+  const rt = gatewayRuntime;
+  const c = ctx || (rt && rt.ctx) || null;
+  if (!rt) throw new HttpError(503, 'not_configured', 'gateway non initialisée (register non appelé)');
+  const pf = rt.platforms[String(platform || '')];
+  if (!pf) throw new HttpError(404, 'not_found', `plateforme inconnue (${PAIRING_PLATFORMS.join('|')})`);
+  if (!pf.configured) throw new HttpError(503, 'not_configured', `plateforme ${pf.key} non configurée (token manquant)`);
+  const roomId = String(chatId || '');
+  if (!pf.validateRoomId(roomId)) throw new HttpError(400, 'bad_request', `chatId invalide pour ${pf.key}`);
+  const t = String(text ?? '');
+  const maxLen = Number.isInteger(opts.maxLen) && opts.maxLen > 0 ? opts.maxLen : pf.textMax;
+  if (!t.trim() || t.length > maxLen) throw new HttpError(400, 'bad_request', `text requis (1..${maxLen} car.)`);
+  try {
+    await pf.sendReply(roomId, t);
+    return true;
+  } catch (e) {
+    if (c && c.logger && typeof c.logger.warn === 'function') {
+      try { c.logger.warn(`gateway ${pf.key}: sendToPlatform a échoué:`, String((e && e.message) || e).slice(0, 120)); } catch { /* ignore */ }
+    }
+    return false;
+  }
+}
 
 /* ================= Persistance data/gateway.json (0600, atomique) ================= */
 
@@ -264,6 +331,35 @@ export function register(ctx) {
   const store = createGatewayStore(ctx);
   const pollSec = parsePollSec(process.env.VIBECODEWEB_GATEWAY_POLL_SEC) || 5;
 
+  /* ---------- B2 §48.2 — pairing & ACL façon Hermes (data/pairing.json, 0600) ---------- */
+  const pairing = createPairingStore(path.join(dataDir(ctx), 'pairing.json'));
+  {
+    // Migration au boot : les chats déjà connus de gateway.json sont pré-approuvés (by "migration")
+    const wasMigrated = pairing.data.migrated;
+    const n = migrateFromGateway(pairing.data, store.data);
+    if (!wasMigrated) {
+      pairing.persist();
+      if (n > 0) logger.info(`gateway pairing: migration — ${n} chat(s) existant(s) pré-approuvé(s) (by migration)`);
+    }
+  }
+  // VIBECODEWEB_PAIRING=0 → barrière désactivée (escape hatch, ex. tests de régression v8)
+  const pairingDisabled = String(process.env.VIBECODEWEB_PAIRING || '') === '0';
+  if (pairingDisabled) logger.warn('gateway pairing: DÉSACTIVÉ (VIBECODEWEB_PAIRING=0) — tout chat peut déclencher un run');
+  else if (pairing.data.config.pairingRequired && !pairing.data.config.allowAllUsers) {
+    logger.info(`gateway pairing: actif (pairingRequired=${pairing.data.config.pairingRequired}, allowAllUsers=${pairing.data.config.allowAllUsers}, dmOnly=${pairing.data.config.dmOnly}) — chats non approuvés en attente d'approbation admin`);
+  }
+  // rooms ayant déjà reçu l'acquittement « en attente d'approbation » (réponse UNE fois par demande)
+  const ackedPairing = new Set();
+  const PAIRING_ACK = 'Message bien reçu — en attente d\'approbation par l\'administrateur VibeCodeWeb.';
+  const PAIRING_WELCOME = 'Chat approuvé par l\'administrateur VibeCodeWeb — vous pouvez maintenant dialoguer avec l’agent.';
+  // Barrière : chat non approuvé + config active (+ dmOnly ? chat privé : tout chat) → pending + ack, aucun run
+  function pairingGate(pf, inc) {
+    if (pairingDisabled) return false;
+    if (isApproved(pairing.data, pf.key, inc.roomId)) return false;
+    const isPrivate = inc.isPrivate !== undefined ? Boolean(inc.isPrivate) : true;
+    return gateApplies(pairing.data, isPrivate);
+  }
+
   /* ---------- Plateformes ---------- */
 
   const platforms = {};
@@ -324,7 +420,14 @@ export function register(ctx) {
           const text = typeof message.text === 'string' ? message.text : (typeof message.caption === 'string' ? message.caption : '');
           if (!text.trim() && attachments.length === 0) continue;
           const label = message.chat.title || [message.from && message.from.first_name, message.from && message.from.last_name].filter(Boolean).join(' ') || roomId;
-          await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label, attachments });
+          await onIncoming({
+            roomId,
+            text: text.slice(0, MAX_IN_TEXT),
+            label,
+            attachments,
+            isPrivate: message.chat.type === 'private', // B2 §48.2 — dmOnly
+            userId: message.from && message.from.id != null ? String(message.from.id) : undefined,
+          });
         }
         if (changed) store.persist();
       },
@@ -418,7 +521,14 @@ export function register(ctx) {
             const content = typeof m.content === 'string' ? m.content : '';
             if (!content.trim() && attachments.length === 0) continue;
             const roomId = String(m.channel_id || ch.id);
-            await onIncoming({ roomId, text: content.slice(0, MAX_IN_TEXT), label: ch.name || roomId, attachments });
+            await onIncoming({
+              roomId,
+              text: content.slice(0, MAX_IN_TEXT),
+              label: ch.name || roomId,
+              attachments,
+              isPrivate: ch.type === 1, // B2 §48.2 — salon Discord de type DM
+              userId: author.id ? String(author.id) : undefined,
+            });
           }
         }
         if (changed) store.persist();
@@ -513,7 +623,14 @@ export function register(ctx) {
               .filter((f) => f && f.url_private_download)
               .map((f) => ({ name: f.name || 'file', download: () => httpBuffer(f.url_private_download, { headers: auth }) }));
             if (!text && attachments.length === 0) continue;
-            await onIncoming({ roomId: ch.id, text: text.slice(0, MAX_IN_TEXT), label: ch.name || ch.id, attachments });
+            await onIncoming({
+              roomId: ch.id,
+              text: text.slice(0, MAX_IN_TEXT),
+              label: ch.name || ch.id,
+              attachments,
+              isPrivate: String(ch.id).startsWith('D'), // B2 §48.2 — id Slack en « D… » = DM
+              userId: m.user ? String(m.user) : undefined,
+            });
           }
         }
         if (changed) store.persist();
@@ -599,7 +716,8 @@ export function register(ctx) {
               }
               if (!text && attachments.length === 0) continue;
               n++;
-              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments });
+              // B2 §48.2 — WhatsApp = toujours un chat privé (wa_id), userId = wa_id
+              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments, isPrivate: true, userId: roomId });
             }
           }
         }
@@ -892,6 +1010,26 @@ export function register(ctx) {
       auditCall(ctx, pf.key, 'gateway.message.denied', `${pf.key}:${inc.roomId}`, 'not-allowed'); // jamais de contenu
       return;
     }
+    // B2 §48.2 — pairing/ACL : chat non approuvé + barrière active → pending + acquittement UNE fois,
+    // AUCUN run (pas de ensureRoom, pas de commande bot, pas de pièce jointe)
+    if (pairingGate(pf, inc)) {
+      const key = pairingKey(pf.key, inc.roomId);
+      const { entry, created } = registerPending(pairing.data, {
+        platform: pf.key,
+        chatId: inc.roomId,
+        label: inc.label,
+        userId: inc.userId,
+      });
+      pairing.persist();
+      // audit : jamais le code, jamais le contenu du message
+      auditCall(ctx, pf.key, 'gateway.pairing.pending', key, created ? 'new' : 'seen');
+      logger.info(`gateway ${pf.key}: chat ${inc.roomId} en attente d'approbation admin (demande ${created ? 'créée' : 'mise à jour'})`);
+      if (created || !ackedPairing.has(key)) {
+        ackedPairing.add(key);
+        await pf.sendReply(inc.roomId, PAIRING_ACK).catch(() => {});
+      }
+      return;
+    }
     const rawText = String(inc.text || '');
     if (rawText.trim().startsWith('/')) {
       // commande bot (pas de run) — détectée ici pour toutes les plateformes
@@ -1048,7 +1186,14 @@ export function register(ctx) {
     const text = typeof body.text === 'string' ? body.text : '';
     if (!text.trim() || text.length > MAX_IN_TEXT) throw new HttpError(400, 'bad_request', `text requis (1..${MAX_IN_TEXT} car.)`);
     // passe par handleIncoming : les « /commandes » bot sont traitées, le reste est enfilé
-    await handleIncoming(pf, { roomId: chatId, text: text.slice(0, MAX_IN_TEXT), label: body.label || chatId });
+    // B2 §48.2 — isPrivate/userId optionnels (défaut : chat privé) pour simuler privé vs groupe
+    await handleIncoming(pf, {
+      roomId: chatId,
+      text: text.slice(0, MAX_IN_TEXT),
+      label: body.label || chatId,
+      isPrivate: body.isPrivate !== undefined ? Boolean(body.isPrivate) : true,
+      userId: body.userId !== undefined ? String(body.userId) : undefined,
+    });
     const depth = (queues.get(`${pf.key}:${chatId}`) || []).length;
     auditCall(ctx, c.ip, 'gateway.test', `${pf.key}:${chatId}`, `len:${text.length}`);
     sendJson(c.res, 202, { enqueued: depth > 0, queueDepth: depth });
@@ -1065,6 +1210,81 @@ export function register(ctx) {
     if (!text.trim() || text.length > pf.textMax) throw new HttpError(400, 'bad_request', `text requis (1..${pf.textMax} car.)`);
     await pf.sendReply(chatId, text);
     auditCall(ctx, c.ip, 'gateway.send', `${pf.key}:${chatId}`, `len:${text.length}`); // jamais le contenu
+    sendJson(c.res, 200, { ok: true });
+  }));
+
+  /* ---------- B2 §48.2 — routes pairing / ACL (façon Hermes) ---------- */
+
+  // Valide le corps { platform, chatId } des routes pairing : whitelist de plateformes + chatId RE_ID
+  // (et valide pour la plateforme : telegram ^-?\d{1,19}$, discord snowflake, slack ^[A-Za-z0-9]{1,24}$, whatsapp wa_id)
+  function pairingBody(c) {
+    const body = c.body || {};
+    const platform = String(body.platform || '');
+    if (!isPairingPlatform(platform)) {
+      throw new HttpError(400, 'bad_request', `platform invalide (attendu ${PAIRING_PLATFORMS.join('|')})`);
+    }
+    const chatId = String(body.chatId || '');
+    if (!RE_ID.test(chatId) || !platforms[platform].validateRoomId(chatId)) {
+      throw new HttpError(400, 'bad_request', `chatId invalide pour ${platform}`);
+    }
+    return { platform, chatId };
+  }
+
+  // GET /api/pairing → { config, pending:[…] (avec code, UI admin), approved:[…] }
+  ctx.app.get('/api/pairing', wrap(ctx, 'GET', '/api/pairing', async (c) => {
+    sendJson(c.res, 200, {
+      config: pairing.data.config,
+      pending: listPending(pairing.data),
+      approved: listApproved(pairing.data),
+    });
+  }));
+
+  // PATCH /api/pairing/config { allowAllUsers?, pairingRequired?, dmOnly? } (booléens stricts) → { config }
+  ctx.app.patch('/api/pairing/config', wrap(ctx, 'PATCH', '/api/pairing/config', async (c) => {
+    const r = applyConfigPatch(pairing.data.config, c.body);
+    if (!r.ok) throw new HttpError(400, 'bad_request', r.error);
+    pairing.data.config = r.config;
+    pairing.persist();
+    auditCall(ctx, c.ip, 'pairing.config', Object.keys(c.body || {}).join(',') || '-', 'ok');
+    if (pairingDisabled) logger.warn('gateway pairing: config modifiée MAIS barrière désactivée (VIBECODEWEB_PAIRING=0)');
+    sendJson(c.res, 200, { config: pairing.data.config });
+  }));
+
+  // POST /api/pairing/approve { platform, chatId } → 200 { approved } + message de bienvenue envoyé au chat
+  ctx.app.post('/api/pairing/approve', wrap(ctx, 'POST', '/api/pairing/approve', async (c) => {
+    const { platform, chatId } = pairingBody(c);
+    const key = pairingKey(platform, chatId);
+    const entry = approveChat(pairing.data, platform, chatId, { by: 'admin' });
+    pairing.persist();
+    // audit : la clé platform:chatId uniquement — JAMAIS le code du pending
+    auditCall(ctx, c.ip, 'pairing.approve', key, 'ok');
+    const pf = platforms[platform];
+    if (pf.configured) await pf.sendReply(chatId, PAIRING_WELCOME).catch(() => {});
+    sendJson(c.res, 200, { approved: entry });
+  }));
+
+  // POST /api/pairing/reject { platform, chatId } → { ok:true } (supprime le pending, pas de run, pas de message)
+  ctx.app.post('/api/pairing/reject', wrap(ctx, 'POST', '/api/pairing/reject', async (c) => {
+    const { platform, chatId } = pairingBody(c);
+    const key = pairingKey(platform, chatId);
+    rejectPending(pairing.data, platform, chatId);
+    ackedPairing.delete(key); // une nouvelle demande devra être acquittée à nouveau
+    pairing.persist();
+    auditCall(ctx, c.ip, 'pairing.reject', key, 'ok');
+    sendJson(c.res, 200, { ok: true });
+  }));
+
+  // DELETE /api/pairing/approved/:platform/:chatId → { ok:true } (révoque l'approbation ; 404 si non approuvé)
+  ctx.app.delete('/api/pairing/approved/:platform/:chatId', wrap(ctx, 'DELETE', '/api/pairing/approved/:platform/:chatId', async (c) => {
+    const platform = String(c.params.platform || '');
+    if (!isPairingPlatform(platform)) throw new HttpError(404, 'not_found', `plateforme inconnue (${PAIRING_PLATFORMS.join('|')})`);
+    const chatId = String(c.params.chatId || '');
+    if (!RE_ID.test(chatId)) throw new HttpError(400, 'bad_request', 'chatId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+    const key = pairingKey(platform, chatId);
+    if (!revokeApproved(pairing.data, platform, chatId)) throw new HttpError(404, 'not_found', 'chat non approuvé');
+    ackedPairing.delete(key);
+    pairing.persist();
+    auditCall(ctx, c.ip, 'pairing.revoke', key, 'ok');
     sendJson(c.res, 200, { ok: true });
   }));
 
@@ -1201,4 +1421,7 @@ export function register(ctx) {
     if (!pf || !pf.configured || !pf.validateRoomId(String(roomId || ''))) return Promise.resolve(false);
     return pf.sendReply(String(roomId), text).then(() => true).catch(() => false);
   };
+
+  // B2 §48.2 — runtime exposé à l'export de module sendToPlatform (B3 l'importe en lecture seule)
+  gatewayRuntime = { ctx, platforms, store, pairing };
 }

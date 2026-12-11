@@ -11,6 +11,8 @@ import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
 import { createAcpBridge, applySkillsPrefix } from './vibe-acp.js'; // §16.1.3 — skills préchargées (helper partagé, aucun cycle : vibe-acp n'importe pas vibe)
+import { resolveSessionRunOptions } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur)
+import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
@@ -35,8 +37,48 @@ function lockDownRunDir(runDir, depth = 0) {
 /* ================= Pont headless (vibe -p --output streaming) — backup ================= */
 
 function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
-  const runs = new Map(); // runId -> { child, sessionId, stopRequested, timedOut, ip }
+  const runs = new Map(); // runId -> { child, sessionId, stopRequested, timedOut, ip, runOpts }
   let versionCache = null;
+
+  // addendum v9 §48.5 (B5) — options de run « façon Hermes » résolues pour chaque run.
+  // readSoul lit le SOUL.md du profil de l'agent (readProfileSoul, lecture seule) ;
+  // toute erreur → '' (un SOUL illisible ne bloque jamais le run).
+  const readSoul = (name) => {
+    try { return readProfileSoul({ config }, name); } catch { return ''; }
+  };
+  function runOptsFor(session, opts = {}) {
+    return resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+  }
+
+  // §48.5 — toolsets par source : appliqués via `--enabled-tools <glob>` (répété) SI le
+  // binaire l'expose (`vibe --help` contient --enabled-tools). Détection mise en cache au
+  // 1er besoin ; si le flag est absent, les toolsets sont ignorés (warn) plutôt que de
+  // casser le spawn avec un flag inconnu sur un vibe ancien.
+  let enabledToolsFlagP = null;
+  function enabledToolsFlagSupported() {
+    if (!enabledToolsFlagP) {
+      enabledToolsFlagP = new Promise((resolve) => {
+        let child;
+        try {
+          child = spawn(config.vibeBin, ['--help'], { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch {
+          resolve(false);
+          return;
+        }
+        let out = '';
+        const to = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+          resolve(false);
+        }, 8000);
+        if (typeof to.unref === 'function') to.unref();
+        child.stdout.on('data', (c) => { if (out.length < 256 * 1024) out += c.toString('utf8'); });
+        child.stderr.on('data', () => {});
+        child.on('error', () => { clearTimeout(to); resolve(false); });
+        child.on('close', () => { clearTimeout(to); resolve(out.includes('--enabled-tools')); });
+      });
+    }
+    return enabledToolsFlagP;
+  }
 
   // Version mise en cache au démarrage
   function getVersion() {
@@ -73,23 +115,34 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
   }
 
   // §6 — 1er message : vibe --workdir W -p TEXT --output streaming --max-turns N --approval-policy P
-  //        [--model M] [--agent A] --output-dir DATADIR/runs/RUNID ; messages suivants : + --resume SID
-  function buildArgs(session, text, runId, workdirReal) {
+  //        [--model M] [--agent A] [--enabled-tools G]… --output-dir DATADIR/runs/RUNID ;
+  //        messages suivants : + --resume SID.
+  // addendum v9 §48.5 (B5) : `runOpts` (résolu par startRun via resolveSessionRunOptions) pilote
+  //   --approval-policy (session > platformApprovals[source] > défaut), les toolsets par
+  //   source (--enabled-tools <glob> répété, si le binaire l'expose) et le prefix SOUL injecté
+  //   dans le -p du PREMIER run uniquement (même condition firstRun que les skills §16.1.3).
+  function buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag) {
+    const firstRun = !session.vibeSessionId;
+    let prompt = text;
+    // §48.5 — injection du SOUL au premier message du run (session neuve) uniquement
+    if (firstRun && runOpts.promptPrefix) prompt = runOpts.promptPrefix + prompt;
     // §16.1.3 — premier run d'une session (!vibeSessionId) : préfixe le prompt des skills
     // préchargées (contenu jamais loggué : elideArgs ne loggue que la longueur du -p)
-    const prompt = applySkillsPrefix(session, config, text, !session.vibeSessionId, logger);
+    prompt = applySkillsPrefix(session, config, prompt, firstRun, logger);
     const args = [
       '--workdir', workdirReal,
       '-p', prompt,
       '--output', 'streaming',
       '--max-turns', String(config.maxTurns),
-      '--approval-policy', session.approvalPolicy || config.defaultApproval,
+      '--approval-policy', runOpts.approvalPolicy, // §48.5 — policy résolue (session > source > config.defaultApproval)
     ];
     // /!\t--model n'est accepté par vibe que pour une NOUVELLE session
     // ("Error: --model only applies to a new session") : on ne le passe pas avec --resume.
     if (session.model && !session.vibeSessionId) args.push('--model', session.model);
     if (session.agent) args.push('--agent', session.agent);
     if (session.vibeSessionId) args.push('--resume', session.vibeSessionId);
+    // §48.5 — toolsets par source : --enabled-tools <glob> (répété) si `vibe --help` l'expose
+    if (toolsFlag) for (const g of runOpts.toolGlobs) args.push('--enabled-tools', g);
     args.push('--output-dir', path.join(config.runsDir, runId));
     return args;
   }
@@ -98,7 +151,9 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     return Boolean(session.activeRunId && runs.has(session.activeRunId));
   }
 
-  function startRun(session, text, opts = {}) {
+  // async (détection mise en cache du flag --enabled-tools, §48.5) : l'API du wrapper
+  // createVibeBridge reste inchangée (startRun était déjà awaité par tous les appelants).
+  async function startRun(session, text, opts = {}) {
     if (hasActiveRun(session)) {
       const e = new Error('un run est déjà actif sur cette session');
       e.code = 'conflict';
@@ -115,19 +170,43 @@ function createHeadlessBridge({ config, store, logger, sse, audit, emit }) {
     // H1 — défense en profondeur : realpath(session.workdir) doit rester dans allowedDirs
     // avant chaque spawn, sinon on refuse le run (le store a pu être altéré hors UI)
     const workdirReal = assertWorkdir(config.allowedDirs, session.workdir);
+    // addendum v9 §48.5 (B5) — options de run résolues pour cette session
+    // (source = session.gateway || opts.gateway || session.source || 'web')
+    const runOpts = runOptsFor(session, opts);
+    logger.info(
+      'run options',
+      'source=' + runOpts.source,
+      'policy=' + runOpts.approvalPolicy,
+      'toolsets=' + runOpts.toolGlobs.length,
+      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non')
+    ); // jamais de contenu (SOUL, prompt, globs) loggué — le spawn loggue le -p élidé
     const runId = crypto.randomUUID();
     const runDir = path.join(config.runsDir, runId);
     fs.mkdirSync(runDir, { recursive: true, mode: 0o700 }); // M5 — répertoire run en 0700
     try { fs.chmodSync(runDir, 0o700); } catch { /* umask permissif */ }
-    const args = buildArgs(session, text, runId, workdirReal);
-    logger.info('spawn', config.vibeBin, JSON.stringify(elideArgs(args)));
-
-    const child = spawn(config.vibeBin, args, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
-    const run = { child, sessionId: session.id, runId, stopRequested: false, timedOut: false, ndjsonOverflow: false, ip: opts.ip || '-' };
+    const run = { child: null, sessionId: session.id, runId, stopRequested: false, timedOut: false, ndjsonOverflow: false, ip: opts.ip || '-', runOpts };
+    // posé AVANT le 1er await ci-dessous → un 2e startRun concurrent reste bien en 409 conflict
     runs.set(runId, run);
     session.activeRunId = runId;
     session.updatedAt = new Date().toISOString();
     store.saveSession(session);
+
+    // §48.5 — toolsets par source : appliqués seulement si `vibe --help` expose --enabled-tools
+    const toolsFlag = runOpts.toolGlobs.length > 0 ? await enabledToolsFlagSupported() : false;
+    if (runOpts.toolGlobs.length > 0 && !toolsFlag) {
+      logger.warn('vibe sans --enabled-tools (vibe --help) : toolsets ignorés pour la source', runOpts.source);
+    }
+    const args = buildArgs(session, text, runId, workdirReal, runOpts, toolsFlag);
+    logger.info('spawn', config.vibeBin, JSON.stringify(elideArgs(args)));
+
+    let child;
+    try {
+      child = spawn(config.vibeBin, args, { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      finish(runId, null, null, err, '');
+      throw err;
+    }
+    run.child = child;
 
     let stderrBuf = '';
     let pending = '';

@@ -129,3 +129,145 @@ export function nextRunFor(schedule, fromMs = Date.now()) {
   if (schedule.kind === 'interval') return fromMs + schedule.everySec * 1000;
   return nextRunAfter(schedule.parsed, fromMs);
 }
+
+/* ================= Addendum v9 §48.3 (bloc B3) — livraison + historique d'exécutions =================
+ * Fonctions pures (aucune I/O) pour :
+ *  - `delivery` d'un job : { type:'session', sessionId? } (défaut) | { type:'gateway', platform, chatId, label? }
+ *  - l'historique des exécutions (ring buffer plafonné) : data/cron-executions.json côté feature.
+ */
+
+// Miroir local de RE_ID (src/features/mcp.js, contrat §5.8) — core ne doit pas importer une feature.
+export const RE_ID_CORE = /^[A-Za-z0-9_-]{1,64}$/;
+
+// Plateformes gateway connues (src/features/gateway.js) — whitelist (contrat §48.3).
+export const DELIVERY_PLATFORMS = ['telegram', 'discord', 'slack', 'whatsapp'];
+export const DELIVERY_TYPES = ['session', 'gateway'];
+
+const MAX_DELIVERY_LABEL = 120;
+
+// Valide/normalise le champ `delivery` d'un job cron. Lève Error si invalide.
+//   null/undefined        → { type:'session', sessionId:null }   (défaut, rétrocompatible)
+//   { type:'session', sessionId? } → sessionId validé RE_ID_CORE si présent
+//   { type:'gateway', platform, chatId, label? } → platform whitelist, chatId RE_ID_CORE
+// Les clés inconnues sont ignorées (forme normalisée en sortie).
+export function validateDelivery(raw) {
+  if (raw === null || raw === undefined || raw === '') {
+    return { type: 'session', sessionId: null };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('delivery doit être un objet { type, … } ou null');
+  }
+  const type = String(raw.type || '');
+  if (!DELIVERY_TYPES.includes(type)) {
+    throw new Error(`delivery.type invalide (attendu ${DELIVERY_TYPES.join('|')})`);
+  }
+  if (type === 'session') {
+    let sessionId = null;
+    if (raw.sessionId !== undefined && raw.sessionId !== null && raw.sessionId !== '') {
+      if (typeof raw.sessionId !== 'string' || !RE_ID_CORE.test(raw.sessionId)) {
+        throw new Error('delivery.sessionId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+      }
+      sessionId = raw.sessionId;
+    }
+    return { type: 'session', sessionId };
+  }
+  // type === 'gateway'
+  const platform = String(raw.platform || '');
+  if (!DELIVERY_PLATFORMS.includes(platform)) {
+    throw new Error(`delivery.platform invalide (whitelist: ${DELIVERY_PLATFORMS.join('|')})`);
+  }
+  const chatId = String(raw.chatId || '');
+  if (!RE_ID_CORE.test(chatId)) {
+    throw new Error('delivery.chatId invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+  }
+  let label;
+  if (raw.label !== undefined && raw.label !== null && raw.label !== '') {
+    if (typeof raw.label !== 'string') throw new Error('delivery.label doit être une chaîne');
+    label = raw.label.trim().slice(0, MAX_DELIVERY_LABEL);
+    if (!label) throw new Error('delivery.label vide après trim');
+    if (raw.label.length > MAX_DELIVERY_LABEL + 200) throw new Error(`delivery.label trop long (> ${MAX_DELIVERY_LABEL} car. utiles)`);
+  }
+  const out = { type: 'gateway', platform, chatId };
+  if (label) out.label = label;
+  return out;
+}
+
+/* ---------- Historique d'exécutions (ring buffer) ---------- */
+
+export const EXECUTION_STATUSES = ['done', 'error', 'stopped'];
+export const EXECUTIONS_MAX = 500; // ring buffer, contrat §48.3
+export const EXECUTION_ERROR_MAX = 300;
+
+// Crée une exécution « en cours » (status null tant que non finalisée — jamais persistée telle quelle).
+// startedAt/endedAt en ISO ; durationMs en ms.
+export function createExecution({ id, jobId, sessionId, runId, manual = false, startedAtMs = Date.now() }) {
+  if (typeof id !== 'string' || !RE_ID_CORE.test(id)) throw new Error('execution.id invalide (RE_ID)');
+  if (typeof jobId !== 'string' || !RE_ID_CORE.test(jobId)) throw new Error('execution.jobId invalide (RE_ID)');
+  if (typeof runId !== 'string' || !RE_ID_CORE.test(runId)) throw new Error('execution.runId invalide (RE_ID)');
+  if (sessionId != null && (typeof sessionId !== 'string' || !RE_ID_CORE.test(sessionId))) throw new Error('execution.sessionId invalide (RE_ID)');
+  return {
+    id,
+    jobId,
+    sessionId: sessionId || null,
+    runId,
+    manual: Boolean(manual),
+    startedAt: new Date(startedAtMs).toISOString(),
+    endedAt: null,
+    durationMs: null,
+    status: null, // 'done'|'error'|'stopped' une fois finalisée
+    error: null,
+  };
+}
+
+// Finalise une exécution : status ∈ EXECUTION_STATUSES, endedAt ISO, durationMs, error tronqué.
+// Retourne une NOUVELLE entrée (immuable). Lève Error si status invalide.
+export function finalizeExecution(exec, status, { error = null, endedAtMs = Date.now() } = {}) {
+  if (!EXECUTION_STATUSES.includes(status)) {
+    throw new Error(`status invalide (attendu ${EXECUTION_STATUSES.join('|')})`);
+  }
+  if (!exec || typeof exec !== 'object' || typeof exec.startedAt !== 'string') {
+    throw new Error('exécution invalide (startedAt requis)');
+  }
+  const startedMs = Date.parse(exec.startedAt);
+  const endedMs = Number.isFinite(endedAtMs) ? endedAtMs : Date.now();
+  const out = {
+    ...exec,
+    endedAt: new Date(endedMs).toISOString(),
+    durationMs: Number.isFinite(startedMs) ? Math.max(0, endedMs - startedMs) : null,
+    status,
+  };
+  if (error != null && error !== '') {
+    out.error = String(error).slice(0, EXECUTION_ERROR_MAX); // jamais de contenu de message
+  } else {
+    delete out.error;
+  }
+  return out;
+}
+
+// Pousse une exécution dans le ring buffer (immuable) : conserve les max dernières entrées.
+export function pushExecution(list, exec, max = EXECUTIONS_MAX) {
+  const arr = Array.isArray(list) ? list : [];
+  return [...arr, exec].slice(-Math.max(1, max));
+}
+
+// Filtre les exécutions d'un job, plus récentes d'abord, limité à `limit` entrées.
+export function filterExecutionsByJob(list, jobId, limit = 50) {
+  const arr = Array.isArray(list) ? list : [];
+  const n = Number.isInteger(limit) && limit > 0 ? limit : 50;
+  return arr.filter((e) => e && e.jobId === jobId).slice(-n).reverse();
+}
+
+// Assainissement défensif à la lecture de data/cron-executions.json (fichier externe, ne pas faire confiance).
+export function sanitizeExecutions(raw) {
+  const arr = Array.isArray(raw) ? raw : raw && Array.isArray(raw.executions) ? raw.executions : [];
+  return arr.filter((e) => {
+    if (!e || typeof e !== 'object') return false;
+    if (typeof e.id !== 'string' || !RE_ID_CORE.test(e.id)) return false;
+    if (typeof e.jobId !== 'string' || !RE_ID_CORE.test(e.jobId)) return false;
+    if (typeof e.runId !== 'string' || !RE_ID_CORE.test(e.runId)) return false;
+    if (e.sessionId != null && (typeof e.sessionId !== 'string' || !RE_ID_CORE.test(e.sessionId))) return false;
+    if (typeof e.startedAt !== 'string' || !Number.isFinite(Date.parse(e.startedAt))) return false;
+    if (e.status != null && !EXECUTION_STATUSES.includes(e.status)) return false;
+    return true;
+  });
+}

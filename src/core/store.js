@@ -3,6 +3,7 @@
 // chargement (durcit les perms héritées d'une version antérieure du fichier sur disque).
 import fs from 'node:fs';
 import path from 'node:path';
+import { sanitizeV9 } from './runopts.js'; // addendum v9 §48.5 — normalisation de settings.v9 (module pur, aucun cycle)
 
 export function createStore(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -110,7 +111,17 @@ export function createStore(dataDir) {
     // settings (addendum §11.4)
     getSettings: () => settings,
     saveSettings(patch) {
-      Object.assign(settings, patch);
+      const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? { ...patch } : {};
+      // addendum v9 §48.5 (bloc B5) — la clé `v9` (options de run façon Hermes :
+      // platformApprovals / platformToolsets / injectSoul) est normalisée avant persistance
+      // (sanitizeV9 : whitelists + plafonds, ne throw jamais) ; `v9: null` supprime la clé.
+      if (Object.prototype.hasOwnProperty.call(p, 'v9')) {
+        const v = sanitizeV9(p.v9);
+        delete p.v9;
+        if (v === null) delete settings.v9;
+        else settings.v9 = v;
+      }
+      Object.assign(settings, p);
       persist(settingsFile, settings);
     },
   };

@@ -40,6 +40,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
+import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
 
 /* ================= Config ================= */
 
@@ -56,6 +57,9 @@ try {
   fs.mkdirSync(HOME_DIR_RAW, { recursive: true });
 } catch { /* ignore */ }
 const HOME_DIR = fs.realpathSync(HOME_DIR_RAW);
+// v9 §48.1 — contexte minimal pour les helpers purs de core/memory.js (qui ne lisent que
+// ctx.config.homeDir) : permet de réutiliser readDoc/writeDoc (validation + atomique 0600)
+const MEM_CTX = { config: { homeDir: HOME_DIR } };
 
 const PROTOCOL_VERSION = '2024-11-05';
 const SERVER_NAME = 'vibecodeweb-tools';
@@ -93,6 +97,8 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
  * - vcw_sessions_read   : lit une session par id ; vcw_sessions_fork : fork (copie le transcript)
  * - vcw_profile_memory  : lit la mémoire d'un profil (profiles/<nom>/memory/)
  * - vcw_profiles_list   : liste les profils disponibles
+ * - vcw_memory_read / vcw_soul_read (v9 §48.1) : lisent MEMORY.md / USER.md / SOUL.md d'un profil ;
+ *   vcw_memory_write accepte un kind? optionnel (memory|user|soul, défaut memory)
  * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu). */
 const RE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -156,39 +162,100 @@ function nativeProfileMemory(args) {
   };
 }
 
-/* vcw_memory_write : l'agent écrit lui-même dans la mémoire persistante de son profil
- * (append dans memory/MEMORY.md + régénère context/AGENTS.md, lu par vibe à la session suivante). */
-const MEMORY_MAX = 100_000;
+/* vcw_memory_read (v9 §48.1) : lit un document de mémoire/persona d'un profil.
+ * kind ∈ memory|user|soul (défaut memory) → profiles/<name>/memory/MEMORY.md | memory/USER.md | SOUL.md.
+ * Réponse : JSON { profile, kind, content }. */
+function nativeMemoryRead(args) {
+  const profile = String((args && args.profile) || '').trim();
+  if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
+  const kind = args && args.kind !== undefined && args.kind !== null && args.kind !== '' ? String(args.kind) : 'memory';
+  if (!RE_KIND.test(kind)) return { isError: true, text: `kind invalide (attendu ${MEMORY_KINDS.join('|')}, défaut memory)` };
+  let content;
+  try {
+    content = readDoc(MEM_CTX, profile, kind); // helpers purs core/memory.js (realpath + préfixe)
+  } catch (e) {
+    return { isError: true, text: String((e && e.message) || e).slice(0, 200) };
+  }
+  if (content === null) return { isError: true, text: `profil « ${profile} » introuvable` };
+  return { text: JSON.stringify({ profile, kind, content }) };
+}
 
-function nativeMemoryWrite(args) {
+/* vcw_soul_read (v9 §48.1) : lit la persona (SOUL.md) d'un profil → JSON { profile, content }. */
+function nativeSoulRead(args) {
+  const profile = String((args && args.profile) || '').trim();
+  if (!RE_ID.test(profile)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
+  let content;
+  try {
+    content = readDoc(MEM_CTX, profile, 'soul');
+  } catch (e) {
+    return { isError: true, text: String((e && e.message) || e).slice(0, 200) };
+  }
+  if (content === null) return { isError: true, text: `profil « ${profile} » introuvable` };
+  return { text: JSON.stringify({ profile, content }) };
+}
+
+/* vcw_memory_write (v8, étendu v9 §48.1) : l'agent écrit lui-même dans la mémoire persistante de
+ * son profil. kind optionnel (défaut "memory", rétrocompatible) :
+ *   - kind "memory" | "user" → append dans memory/MEMORY.md / memory/USER.md (plafond 100 000 car.)
+ *     + régénère context/AGENTS.md (lu par vibe à la session suivante) ;
+ *   - kind "soul" → remplace SOUL.md (persona) + resynchronise le prompt vibe si l'agent est sync.
+ * L'écriture elle-même passe par writeDoc (core/memory.js : atomique tmp+rename, mode 0600). */
+const MEMORY_MAX = 100_000;
+const KIND_LABEL = { memory: 'MEMORY.md', user: 'USER.md', soul: 'SOUL.md' };
+
+async function nativeMemoryWrite(args) {
   const name = String((args && args.profile) || '').trim();
   const content = String((args && args.content) || '').trim();
+  const kind = args && args.kind !== undefined && args.kind !== null && args.kind !== '' ? String(args.kind) : 'memory';
   if (!RE_ID.test(name)) return { isError: true, text: 'profile invalide (attendu ^[A-Za-z0-9_-]{1,64}$)' };
+  if (!RE_KIND.test(kind)) return { isError: true, text: `kind invalide (attendu ${MEMORY_KINDS.join('|')}, défaut memory)` };
   if (!content || content.length > 8000) return { isError: true, text: 'content requis (1..8000 caractères)' };
-  const dir = path.join(HOME_DIR, 'profiles', name);
-  if (!fs.existsSync(path.join(dir, 'profile.toml'))) {
-    return { isError: true, text: `profil « ${name} » introuvable` };
+  let current;
+  try {
+    current = readDoc(MEM_CTX, name, kind);
+  } catch (e) {
+    return { isError: true, text: String((e && e.message) || e).slice(0, 200) };
+  }
+  if (current === null) return { isError: true, text: `profil « ${name} » introuvable` };
+  // soul → remplacement de la persona ; memory/user → append (rétrocompatible v8)
+  let next;
+  if (kind === 'soul') {
+    next = content + '\n';
+  } else {
+    next = (current ? current.replace(/\s*$/, '') + '\n\n' : '') + content + '\n';
+    if (next.length > MEMORY_MAX) next = next.slice(next.length - MEMORY_MAX);
   }
   try {
-    const memDir = path.join(dir, 'memory');
-    fs.mkdirSync(memDir, { recursive: true });
-    const memFile = path.join(memDir, 'MEMORY.md');
-    const cur = readTextSafe(memFile, MEMORY_MAX);
-    let next = (cur ? cur.replace(/\s*$/, '') + '\n\n' : '') + content + '\n';
-    if (next.length > MEMORY_MAX) next = next.slice(next.length - MEMORY_MAX);
-    fs.writeFileSync(memFile, next, { mode: 0o600 });
-    // régénère context/AGENTS.md (la mémoire sera injectée à la prochaine session)
-    const toml = readTextSafe(path.join(dir, 'profile.toml'), 4000);
-    const dm = /display_name\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(toml);
-    const display = dm ? dm[1] : name;
-    const agentsMd =
-      `# Contexte du profil « ${display} » — généré par VibeCodeWeb\n\n` +
-      `## Mémoire de l'agent (MEMORY.md)\n\n${readTextSafe(memFile) || '(vide)'}\n\n` +
-      `## Profil utilisateur (USER.md)\n\n${readTextSafe(path.join(memDir, 'USER.md')) || '(vide)'}\n\n` +
-      `## Sessions récentes (SESSIONS.md)\n\n${readTextSafe(path.join(memDir, 'SESSIONS.md')) || '(vide)'}\n`;
-    fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), agentsMd, { mode: 0o600 });
-    return { text: `Mémoire du profil « ${name} » mise à jour (MEMORY.md, ${next.length} car.) ; AGENTS.md régénéré, la mémoire sera injectée à la prochaine session.` };
+    await writeDoc(MEM_CTX, name, kind, next); // atomique 0600
+    const dir = path.join(HOME_DIR, 'profiles', name);
+    if (kind === 'soul') {
+      // resync du prompt vibe (~/.vibe/prompts/<name>.md) si l'agent vibe est synchronisé
+      const agentToml = path.join(VIBE_HOME_DIR, '.vibe', 'agents', `${name}.toml`);
+      if (fs.existsSync(agentToml)) {
+        const promptsDir = path.join(VIBE_HOME_DIR, '.vibe', 'prompts');
+        fs.mkdirSync(promptsDir, { recursive: true });
+        const pf = path.join(promptsDir, `${name}.md`);
+        const tmp = `${pf}.tmp-${randomUUID()}`;
+        fs.writeFileSync(tmp, next, { mode: 0o600 });
+        fs.chmodSync(tmp, 0o600);
+        fs.renameSync(tmp, pf);
+      }
+    } else {
+      // régénère context/AGENTS.md (la mémoire sera injectée à la prochaine session)
+      const toml = readTextSafe(path.join(dir, 'profile.toml'), 4000);
+      const dm = /display_name\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(toml);
+      const display = dm ? dm[1] : name;
+      const memDir = path.join(dir, 'memory');
+      const agentsMd =
+        `# Contexte du profil « ${display} » — généré par VibeCodeWeb\n\n` +
+        `## Mémoire de l'agent (MEMORY.md)\n\n${readTextSafe(path.join(memDir, 'MEMORY.md')) || '(vide)'}\n\n` +
+        `## Profil utilisateur (USER.md)\n\n${readTextSafe(path.join(memDir, 'USER.md')) || '(vide)'}\n\n` +
+        `## Sessions récentes (SESSIONS.md)\n\n${readTextSafe(path.join(memDir, 'SESSIONS.md')) || '(vide)'}\n`;
+      fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'context', 'AGENTS.md'), agentsMd, { mode: 0o600 });
+    }
+    const extra = kind === 'soul' ? ' ; prompt vibe resynchronisé' : ' ; AGENTS.md régénéré, injecté à la prochaine session';
+    return { text: `Document « ${KIND_LABEL[kind]} » du profil « ${name} » mis à jour (${Buffer.byteLength(next, 'utf8')} octets, mode 0600)${extra}.` };
   } catch (e) {
     return { isError: true, text: 'écriture mémoire impossible: ' + String((e && e.message) || e).slice(0, 120) };
   }
@@ -704,16 +771,42 @@ const NATIVE_TOOLS = [
   },
   {
     name: 'vcw_memory_write',
-    description: 'Écrit dans la mémoire persistante d\'un profil (append dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md + régénère context/AGENTS.md). À utiliser dès qu\'une info importante apparaît (décision, config, préférence, procédure) pour être retrouvé dans les prochaines sessions.',
+    description: 'Écrit dans la mémoire persistante d\'un profil (v9 §48.1 : kind optionnel). kind="memory" (défaut, rétrocompatible) ou "user" → append dans ~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md | USER.md + régénère context/AGENTS.md ; kind="soul" → remplace SOUL.md (persona) + resynchronise le prompt vibe. À utiliser dès qu\'une info importante apparaît (décision, config, préférence, procédure) pour être retrouvé dans les prochaines sessions.',
     inputSchema: {
       type: 'object',
       properties: {
         profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
         content: { type: 'string', description: 'texte à mémoriser (markdown, <= 8000 car.)' },
+        kind: { type: 'string', enum: MEMORY_KINDS, description: 'document cible : memory (MEMORY.md, défaut) | user (USER.md) | soul (SOUL.md, remplacement)' },
       },
       required: ['profile', 'content'],
     },
     run: nativeMemoryWrite,
+  },
+  {
+    name: 'vcw_memory_read',
+    description: 'Lit un document de mémoire d\'un profil (v9 §48.1) : profiles/<profile>/memory/MEMORY.md (kind "memory", défaut), memory/USER.md (kind "user") ou SOUL.md (kind "soul"). Réponse JSON { profile, kind, content }.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
+        kind: { type: 'string', enum: MEMORY_KINDS, description: 'document à lire (défaut "memory")' },
+      },
+      required: ['profile'],
+    },
+    run: nativeMemoryRead,
+  },
+  {
+    name: 'vcw_soul_read',
+    description: 'Lit la persona (SOUL.md) d\'un profil (v9 §48.1). Réponse JSON { profile, content }.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profile: { type: 'string', description: 'nom du profil (ex. Neo)' },
+      },
+      required: ['profile'],
+    },
+    run: nativeSoulRead,
   },
   {
     name: 'vcw_skills_list',

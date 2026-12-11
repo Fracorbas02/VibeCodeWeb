@@ -1,0 +1,595 @@
+// tests/v9.pairing.test.js — bloc B2 (addendum v9 §48.2) : pairing & ACL gateway façon Hermes.
+// - tests unitaires purs de src/core/pairing.js (gate, pending/approve/reject/revoke, migration, store 0600)
+// - test de l'export sendToPlatform (importé en lecture seule par B3) dans le process de test
+// - intégration : boot du vrai serveur (process fils) + mock de l'API Telegram + faux binaire vibe :
+//   message d'un chat inconnu → pending + acquittement UNE fois + AUCUN run ; approve → bienvenue + run ;
+//   reject ; revoke ; allowAllUsers:true → run direct ; dmOnly (privé vs groupe) ; migration au boot
+//   (pairing.json absent + chats déjà dans gateway.json → approved by "migration") ;
+//   validations 400/401/403/404 ; pairing.json en 0600 ; code jamais loggué (audit + logs serveur).
+// Lancer : env -u LD_LIBRARY_PATH /usr/bin/node --test tests/v9.pairing.test.js
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as pairingCore from '../src/core/pairing.js';
+import * as gatewayMod from '../src/features/gateway.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PORT = 18943;
+const BASE = `http://127.0.0.1:${PORT}`;
+const TOKEN = 'P'.repeat(32);
+const TG_TOKEN = 'test-bot-token-v9-pairing';
+
+let base; // répertoire temporaire racine
+let server; // process fils server.js
+let serverLog; // fichier log du serveur courant
+let vibeHomeDir;
+let tgServer; // mock de l'API Telegram
+let tgPort;
+const tgQueue = []; // updates en attente côté mock getUpdates
+const tgSent = []; // sendMessage reçus côté mock
+let fakeVibe;
+
+/* ================= Mock de l'API Telegram ================= */
+
+function startTgMock() {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://localhost');
+      const parts = u.pathname.split('/').filter(Boolean); // ['bot<token>', method]
+      const method = parts[1] || '';
+      const json = (obj, status = 200) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (method === 'getUpdates') {
+        return json({ ok: true, result: tgQueue.splice(0, tgQueue.length) });
+      }
+      if (method === 'sendMessage' || method === 'sendChatAction') {
+        let b = '';
+        req.on('data', (c) => { b += c; });
+        req.on('end', () => {
+          try { tgSent.push(JSON.parse(b)); } catch { /* ignore */ }
+          json({ ok: true, result: { message_id: tgSent.length } });
+        });
+        return;
+      }
+      json({ ok: false, error: 'not found' }, 404);
+    });
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+}
+
+/* ================= Harnais serveur (style tests/api.v8.test.js) ================= */
+
+function serverEnv() {
+  return {
+    PATH: process.env.PATH || '/usr/bin:/bin',
+    HOME: base,
+    VIBE_HOME: vibeHomeDir,
+    VIBECODEWEB_TOKEN: TOKEN,
+    VIBECODEWEB_DATA_DIR: path.join(base, 'data'),
+    VIBECODEWEB_HOME_DIR: path.join(base, 'home'),
+    VIBECODEWEB_ALLOWED_DIRS: base,
+    VIBECODEWEB_PORT: String(PORT),
+    VIBECODEWEB_HOST: '127.0.0.1',
+    VIBECODEWEB_VIBE_BIN: fakeVibe,
+    VIBECODEWEB_VIBE_MODE: 'headless',
+    TELEGRAM_BOT_TOKEN: TG_TOKEN,
+    VIBECODEWEB_TELEGRAM_API_BASE: `http://127.0.0.1:${tgPort}`,
+    VIBECODEWEB_GATEWAY_POLL_SEC: '1',
+  };
+}
+
+async function waitHealth(timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${BASE}/api/health`);
+      if (r.ok) return;
+    } catch { /* pas encore prêt */ }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error('serveur non joignable sur ' + BASE);
+}
+
+async function spawnServer(extraEnv = {}) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    server = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: { ...serverEnv(), ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+    serverLog = path.join(base, `server-${Date.now()}-${attempt}.log`);
+    const srvLog = fs.createWriteStream(serverLog);
+    server.stdout.on('data', (d) => srvLog.write(d));
+    server.stderr.on('data', (d) => srvLog.write(d));
+    try {
+      await waitHealth(8000);
+      return;
+    } catch (e) {
+      try { server.kill('SIGKILL'); } catch { /* ignore */ }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  throw new Error('boot du serveur de test impossible');
+}
+
+async function stopServer() {
+  if (!server) return;
+  const p = server;
+  await new Promise((resolve) => {
+    p.once('exit', resolve);
+    try { p.kill('SIGKILL'); } catch { /* ignore */ }
+    setTimeout(resolve, 3000);
+  });
+  server = null;
+}
+
+async function api(method, p, body, { auth = true, xw = true } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (auth) headers.Authorization = `Bearer ${TOKEN}`;
+  if (xw && method !== 'GET') headers['X-Requested-With'] = 'vibecodeweb';
+  const r = await fetch(BASE + p, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await r.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* ignore */ }
+  return { status: r.status, json, text };
+}
+
+async function waitFor(cond, timeoutMs = 20000, step = 200) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try { if (await cond()) return true; } catch { /* ignore */ }
+    await new Promise((r) => setTimeout(r, step));
+  }
+  return false;
+}
+
+let tgUpdateId = 0;
+function pushTg(chatId, text, { type = 'private', label = 'T' } = {}) {
+  tgUpdateId += 1;
+  tgQueue.push({
+    update_id: tgUpdateId,
+    message: {
+      message_id: tgUpdateId,
+      date: 1,
+      chat: { id: chatId, type, first_name: label, title: type === 'group' ? 'Groupe test' : undefined },
+      from: { id: 42, first_name: label },
+      text,
+    },
+  });
+}
+
+const acks = () => tgSent.filter((m) => /en attente d'approbation/.test(String(m.text)));
+const pongs = () => tgSent.filter((m) => /pong\(/.test(String(m.text)));
+
+test.before(async () => {
+  base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-v9-pairing-'));
+  vibeHomeDir = path.join(base, 'vibehome');
+  fs.mkdirSync(vibeHomeDir, { recursive: true });
+  // faux binaire vibe headless : émet UNE entry assistant qui fait écho au prompt (-p), exit 0
+  fakeVibe = path.join(base, 'fake-vibe');
+  fs.writeFileSync(
+    fakeVibe,
+    '#!/usr/bin/node\n' +
+      'const i = process.argv.indexOf("-p");\n' +
+      'const p = i >= 0 ? String(process.argv[i + 1]) : "";\n' +
+      'const entry = { id: "e1", sessionId: "fake-sess-1", turnId: "t1", type: "message", role: "assistant", text: "pong(" + p.slice(0, 60) + ")" };\n' +
+      'process.stdout.write(JSON.stringify(entry) + "\\n");\n',
+    { mode: 0o755 }
+  );
+  tgServer = await startTgMock();
+  tgPort = tgServer.address().port;
+  await spawnServer();
+});
+
+test.after(async () => {
+  await stopServer();
+  try { tgServer.close(); } catch { /* ignore */ }
+  if (!process.env.VCW_KEEP_TMP) {
+    try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
+  } else {
+    console.log('TMP conservé:', base);
+  }
+});
+
+/* ================= Tests unitaires purs — src/core/pairing.js ================= */
+
+test('core/pairing (unit) : gateApplies — matrice pairingRequired × allowAllUsers × dmOnly × privé/groupe', () => {
+  const st = (config) => ({ ...pairingCore.defaultPairingState(), config });
+  // défaut : pairingRequired=true, allowAllUsers=false, dmOnly=true → seul le privé est verrouillé
+  let s = st({ allowAllUsers: false, pairingRequired: true, dmOnly: true });
+  assert.equal(pairingCore.gateApplies(s, true), true);
+  assert.equal(pairingCore.gateApplies(s, false), false);
+  // dmOnly=false → tout chat est verrouillé
+  s = st({ allowAllUsers: false, pairingRequired: true, dmOnly: false });
+  assert.equal(pairingCore.gateApplies(s, true), true);
+  assert.equal(pairingCore.gateApplies(s, false), true);
+  // allowAllUsers=true → plus de barrière
+  s = st({ allowAllUsers: true, pairingRequired: true, dmOnly: true });
+  assert.equal(pairingCore.gateApplies(s, true), false);
+  assert.equal(pairingCore.gateApplies(s, false), false);
+  // pairingRequired=false → plus de barrière
+  s = st({ allowAllUsers: false, pairingRequired: false, dmOnly: true });
+  assert.equal(pairingCore.gateApplies(s, true), false);
+});
+
+test('core/pairing (unit) : registerPending (code stable, created), approveChat, rejectPending, revokeApproved', () => {
+  const s = pairingCore.defaultPairingState();
+  const r1 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '424242', label: 'T', userId: '42' }, '2026-01-01T00:00:00.000Z');
+  assert.equal(r1.created, true);
+  assert.match(r1.entry.code, pairingCore.RE_PAIRING_CODE);
+  assert.equal(r1.entry.id, 'telegram:424242');
+  assert.equal(r1.entry.firstSeenAt, '2026-01-01T00:00:00.000Z');
+  // 2ᵉ message : même code, firstSeenAt conservé, label rafraîchi
+  const r2 = pairingCore.registerPending(s, { platform: 'telegram', chatId: '424242', label: 'T2', userId: '42' }, '2026-01-02T00:00:00.000Z');
+  assert.equal(r2.created, false);
+  assert.equal(r2.entry.code, r1.entry.code);
+  assert.equal(r2.entry.firstSeenAt, '2026-01-01T00:00:00.000Z');
+  assert.equal(r2.entry.label, 'T2');
+  assert.equal(pairingCore.isApproved(s, 'telegram', '424242'), false);
+  // approve : pending → approved (by admin), label repris du pending
+  const ap = pairingCore.approveChat(s, 'telegram', '424242', { by: 'admin', now: '2026-01-03T00:00:00.000Z' });
+  assert.equal(ap.by, 'admin');
+  assert.equal(ap.label, 'T2');
+  assert.equal(ap.approvedAt, '2026-01-03T00:00:00.000Z');
+  assert.equal(pairingCore.isApproved(s, 'telegram', '424242'), true);
+  assert.equal(Object.keys(s.pending).length, 0);
+  // revoke
+  assert.equal(pairingCore.revokeApproved(s, 'telegram', '424242'), true);
+  assert.equal(pairingCore.isApproved(s, 'telegram', '424242'), false);
+  assert.equal(pairingCore.revokeApproved(s, 'telegram', '424242'), false);
+  // reject
+  pairingCore.registerPending(s, { platform: 'discord', chatId: '555' });
+  assert.equal(pairingCore.rejectPending(s, 'discord', '555'), true);
+  assert.equal(pairingCore.rejectPending(s, 'discord', '555'), false);
+  assert.equal(Object.keys(s.pending).length, 0);
+});
+
+test('core/pairing (unit) : migrateFromGateway — chats gateway.json pré-approuvés by "migration", idempotent', () => {
+  const s = pairingCore.defaultPairingState();
+  const gw = {
+    telegram: { chats: { '111': { sessionId: 's1', title: 'telegram: A' }, '-200': { sessionId: 's2' } } },
+    discord: { chats: { '333': { sessionId: 's3', title: 'discord: C' } } },
+    slack: { chats: {} },
+    whatsapp: { chats: { '33612345678': { sessionId: 's4' } } },
+  };
+  const n = pairingCore.migrateFromGateway(s, gw, '2026-01-01T00:00:00.000Z');
+  assert.equal(n, 4);
+  assert.equal(s.migrated, true);
+  assert.equal(s.approved['telegram:111'].by, 'migration');
+  assert.equal(s.approved['telegram:111'].label, 'telegram: A');
+  assert.equal(s.approved['telegram:-200'].chatId, '-200');
+  assert.equal(s.approved['discord:333'].platform, 'discord');
+  assert.equal(s.approved['whatsapp:33612345678'].by, 'migration');
+  // idempotent : 2ᵉ appel → 0, rien de changé
+  assert.equal(pairingCore.migrateFromGateway(s, gw), 0);
+  assert.equal(Object.keys(s.approved).length, 4);
+});
+
+test('core/pairing (unit) : applyConfigPatch — booléens stricts, champs inconnus refusés', () => {
+  const cfg = pairingCore.defaultPairingConfig();
+  assert.deepEqual(pairingCore.applyConfigPatch(cfg, { allowAllUsers: true }).config, { allowAllUsers: true, pairingRequired: true, dmOnly: true });
+  assert.equal(pairingCore.applyConfigPatch(cfg, { allowAllUsers: 'oui' }).ok, false);
+  assert.equal(pairingCore.applyConfigPatch(cfg, { inconnu: true }).ok, false);
+  assert.equal(pairingCore.applyConfigPatch(cfg, 'x').ok, false);
+  assert.equal(pairingCore.applyConfigPatch(cfg, {}).ok, true);
+  // le config d'origine n'est pas muté
+  assert.deepEqual(cfg, { allowAllUsers: false, pairingRequired: true, dmOnly: true });
+});
+
+test('core/pairing (unit) : generateCode — 6 car. alphanum ; store : roundtrip 0600 atomique + normalize stricte', () => {
+  for (let i = 0; i < 200; i++) assert.match(pairingCore.generateCode(), pairingCore.RE_PAIRING_CODE);
+  assert.equal(pairingCore.isPairingPlatform('telegram'), true);
+  assert.equal(pairingCore.isPairingPlatform('signal'), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-pairing-store-'));
+  try {
+    const file = path.join(dir, 'pairing.json');
+    const st = pairingCore.createPairingStore(file);
+    assert.equal(st.data.migrated, false); // fichier absent → défaut
+    pairingCore.registerPending(st.data, { platform: 'telegram', chatId: '9', label: 'x' });
+    pairingCore.approveChat(st.data, 'slack', 'C01', { by: 'admin' });
+    st.persist();
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    // roundtrip
+    const st2 = pairingCore.createPairingStore(file);
+    assert.equal(Object.keys(st2.data.pending).length, 1);
+    assert.equal(st2.data.approved['slack:C01'].by, 'admin');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    // JSON invalide → défaut ; entrée mal formée (mauvais code) ignorée par normalize
+    fs.writeFileSync(file, '{ pas du json', { mode: 0o600 });
+    const st3 = pairingCore.createPairingStore(file);
+    assert.deepEqual(st3.data, pairingCore.defaultPairingState());
+    fs.writeFileSync(file, JSON.stringify({
+      migrated: true,
+      config: { allowAllUsers: true, pairingRequired: 'oui', dmOnly: false },
+      pending: { 'telegram:9': { id: 'telegram:9', platform: 'telegram', chatId: '9', code: '!!bad', firstSeenAt: 'x' }, 'evil': { platform: 'telegram', chatId: '9', code: 'ABC123' } },
+      approved: { 'telegram:9': { platform: 'telegram', chatId: '9', label: 'ok', approvedAt: 't', by: 'migration' } },
+    }), { mode: 0o600 });
+    const st4 = pairingCore.createPairingStore(file);
+    assert.equal(st4.data.migrated, true);
+    assert.equal(st4.data.config.allowAllUsers, true);
+    assert.equal(st4.data.config.pairingRequired, true); // non-booléen → défaut
+    assert.equal(st4.data.config.dmOnly, false);
+    assert.equal(Object.keys(st4.data.pending).length, 0); // code invalide / clé incohérente → ignorés
+    assert.equal(st4.data.approved['telegram:9'].by, 'migration');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* ================= Export sendToPlatform (B3 l'importe en lecture seule) ================= */
+
+test('sendToPlatform (export gateway.js) : envoi OK + 404/503/400', async () => {
+  // register dans le process de test avec un ctx mock (les plateformes lisent l'env à ce moment)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-gw-unit-'));
+  const savedEnv = { ...process.env };
+  process.env.TELEGRAM_BOT_TOKEN = 'unit-tok';
+  process.env.VIBECODEWEB_TELEGRAM_API_BASE = `http://127.0.0.1:${tgPort}`;
+  process.env.VIBECODEWEB_GATEWAY_POLL_SEC = '1';
+  delete process.env.DISCORD_BOT_TOKEN;
+  delete process.env.SLACK_BOT_TOKEN;
+  try {
+    const mock = {
+      app: { get() {}, post() {}, put() {}, patch() {}, delete() {} },
+      config: { homeDir: path.join(dir, 'home'), dataDir: path.join(dir, 'data'), defaultModel: 'm', defaultAgent: '', defaultApproval: 'smart-approve' },
+      store: { getSettings: () => ({}), getSession: () => null, insertSession() {}, saveSession() {} },
+      logger: { info() {}, warn() {}, error() {}, audit() {} },
+      vibe: { onRunFinished() {}, hasActiveRun: () => false, startRun: async () => ({}), stopSession: () => false },
+      auth: { authenticate: () => true },
+    };
+    gatewayMod.register(mock);
+    // envoi OK vers le mock Telegram
+    const before = tgSent.length;
+    const ok = await gatewayMod.sendToPlatform(mock, 'telegram', '424242', 'hello depuis sendToPlatform');
+    assert.equal(ok, true);
+    assert.ok(tgSent.length > before);
+    assert.equal(String(tgSent[tgSent.length - 1].chat_id), '424242');
+    assert.equal(String(tgSent[tgSent.length - 1].text), 'hello depuis sendToPlatform');
+    // plateforme inconnue → 404
+    await assert.rejects(() => gatewayMod.sendToPlatform(mock, 'signal', '1', 'x'), (e) => e.status === 404 && e.code === 'not_found');
+    // plateforme non configurée (pas de token discord) → 503
+    await assert.rejects(() => gatewayMod.sendToPlatform(mock, 'discord', '123', 'x'), (e) => e.status === 503 && e.code === 'not_configured');
+    // chatId invalide → 400 ; texte vide → 400 ; maxLen optionnel → 400
+    await assert.rejects(() => gatewayMod.sendToPlatform(mock, 'telegram', 'bad!!', 'x'), (e) => e.status === 400);
+    await assert.rejects(() => gatewayMod.sendToPlatform(mock, 'telegram', '424242', '   '), (e) => e.status === 400);
+    await assert.rejects(() => gatewayMod.sendToPlatform(mock, 'telegram', '424242', 'abcdef', { maxLen: 3 }), (e) => e.status === 400);
+  } finally {
+    for (const k of ['TELEGRAM_BOT_TOKEN', 'VIBECODEWEB_TELEGRAM_API_BASE', 'VIBECODEWEB_GATEWAY_POLL_SEC']) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* ================= Intégration HTTP — serveur réel + mock Telegram ================= */
+
+test('pairing API de base : auth 401 / CSRF 403, config par défaut, pairing.json 0600, gateway telegram toggle', async () => {
+  // sans auth → 401 ; sans X-Requested-With sur une mutation → 403
+  assert.equal((await api('GET', '/api/pairing', undefined, { auth: false })).status, 401);
+  assert.equal((await api('PATCH', '/api/pairing/config', { dmOnly: false }, { xw: false })).status, 403);
+  const g = await api('GET', '/api/pairing');
+  assert.equal(g.status, 200);
+  assert.deepEqual(g.json.config, { allowAllUsers: false, pairingRequired: true, dmOnly: true });
+  assert.deepEqual(g.json.pending, []);
+  assert.deepEqual(g.json.approved, []); // data dir neuf → migration lancée, aucun chat à migrer
+  // pairing.json créé au boot, 0600
+  const pf = path.join(base, 'data', 'pairing.json');
+  assert.ok(fs.existsSync(pf));
+  assert.equal(fs.statSync(pf).mode & 0o777, 0o600);
+  const raw = JSON.parse(fs.readFileSync(pf, 'utf8'));
+  assert.equal(raw.migrated, true);
+  // gateway telegram configurée (mock) + toggle on
+  const st = await api('GET', '/api/gateway/status');
+  assert.equal(st.json.telegram.configured, true);
+  const on = await api('POST', '/api/gateway/telegram/toggle', { enabled: true });
+  assert.equal(on.status, 200);
+  assert.equal(on.json.telegram.enabled, true);
+});
+
+test('gate pairing : chat inconnu (polling Telegram réel) → pending + acquittement UNE fois + AUCUN run', async () => {
+  pushTg(424242, 'salut pairing', { type: 'private', label: 'Toto' });
+  const got = await waitFor(() => acks().some((m) => String(m.chat_id) === '424242'));
+  assert.ok(got, 'acquittement « en attente d\'approbation » reçu par le mock');
+  assert.match(String(acks()[0].text), /Message bien reçu — en attente d'approbation par l'administrateur VibeCodeWeb/);
+
+  const g = await api('GET', '/api/pairing');
+  assert.equal(g.json.pending.length, 1);
+  const p = g.json.pending[0];
+  assert.equal(p.platform, 'telegram');
+  assert.equal(p.chatId, '424242');
+  assert.equal(p.id, 'telegram:424242');
+  assert.match(p.code, pairingCore.RE_PAIRING_CODE);
+  assert.equal(p.label, 'Toto');
+  assert.equal(p.userId, '42');
+  assert.ok(p.firstSeenAt);
+
+  // AUCUN run : pas de session gateway créée, pas de mapping, pas de pong
+  const chats = await api('GET', '/api/gateway/telegram/chats');
+  assert.equal(chats.json.chats.find((c) => c.chatId === '424242'), undefined);
+  const sessions = await api('GET', '/api/sessions');
+  assert.ok(!sessions.json.sessions.some((s) => s.gateway === 'telegram'), 'aucune session créée pour un chat non approuvé');
+  assert.equal(pongs().length, 0);
+
+  // 2ᵉ message (route test, déterministe) : pending mis à jour, PAS de nouvel acquittement
+  const ackCount = acks().length;
+  const t = await api('POST', '/api/gateway/telegram/test', { chatId: '424242', text: 'encore un message' });
+  assert.equal(t.status, 202);
+  assert.equal(t.json.enqueued, false); // rien n'est enfilé : pas de run
+  assert.equal(acks().length, ackCount, 'acquittement envoyé UNE fois seulement');
+  const g2 = await api('GET', '/api/pairing');
+  assert.equal(g2.json.pending.length, 1);
+  assert.equal(g2.json.pending[0].code, p.code, 'code conservé au renouvellement de la demande');
+
+  // le code est dans pairing.json (UI admin) mais JAMAIS dans audit.log ni les logs serveur
+  const onDisk = fs.readFileSync(path.join(base, 'data', 'pairing.json'), 'utf8');
+  assert.ok(onDisk.includes(p.code));
+  const audit = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(audit.includes('gateway.pairing.pending'));
+  assert.ok(!audit.includes(p.code), 'le code de pairing ne doit jamais être audité');
+  assert.ok(!audit.includes(TG_TOKEN), 'le token Telegram ne doit jamais être loggué');
+  const slog = fs.readFileSync(serverLog, 'utf8');
+  assert.ok(!slog.includes(p.code), 'le code ne doit jamais apparaître dans les logs serveur');
+});
+
+test('pairing config : validations 400 + dmOnly (groupe libre si dmOnly:true, verrouillé si false)', async () => {
+  assert.equal((await api('PATCH', '/api/pairing/config', { allowAllUsers: 'oui' })).status, 400);
+  assert.equal((await api('PATCH', '/api/pairing/config', { inconnu: true })).status, 400);
+  assert.equal((await api('PATCH', '/api/pairing/config', 'x')).status, 400);
+  const ok = await api('PATCH', '/api/pairing/config', { dmOnly: false });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.config.dmOnly, false);
+  assert.equal(ok.json.config.allowAllUsers, false);
+  const audit = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(audit.includes('pairing.config'));
+
+  // dmOnly:false → un chat de GROUPE est aussi verrouillé
+  await api('POST', '/api/gateway/telegram/test', { chatId: '-100888', text: 'groupe verrouillé', isPrivate: false, label: 'G' });
+  let g = await api('GET', '/api/pairing');
+  assert.ok(g.json.pending.some((p) => p.chatId === '-100888'), 'groupe en pending quand dmOnly:false');
+
+  // retour dmOnly:true → le groupe contourne la barrière, le privé reste verrouillé
+  const back = await api('PATCH', '/api/pairing/config', { dmOnly: true });
+  assert.equal(back.status, 200);
+  assert.equal(back.json.config.dmOnly, true);
+  await api('POST', '/api/pairing/reject', { platform: 'telegram', chatId: '-100888' });
+  pushTg(-100999, 'salut le groupe', { type: 'group', label: 'Groupe' });
+  const ran = await waitFor(() => pongs().some((m) => String(m.chat_id) === '-100999'));
+  assert.ok(ran, 'dmOnly:true → chat de groupe non verrouillé, run direct');
+  g = await api('GET', '/api/pairing');
+  assert.ok(!g.json.pending.some((p) => p.chatId === '-100999'));
+});
+
+test('approve : 200 + approved + bienvenue envoyée au chat + run ensuite ; validations 400', async () => {
+  // validations du body
+  assert.equal((await api('POST', '/api/pairing/approve', { platform: 'signal', chatId: '1' })).status, 400);
+  assert.equal((await api('POST', '/api/pairing/approve', { platform: 'telegram', chatId: 'bad!!' })).status, 400);
+  assert.equal((await api('POST', '/api/pairing/approve', { platform: 'telegram' })).status, 400);
+
+  const before = tgSent.length;
+  const ap = await api('POST', '/api/pairing/approve', { platform: 'telegram', chatId: '424242' });
+  assert.equal(ap.status, 200);
+  assert.equal(ap.json.approved.platform, 'telegram');
+  assert.equal(ap.json.approved.chatId, '424242');
+  assert.equal(ap.json.approved.by, 'admin');
+  assert.ok(ap.json.approved.approvedAt);
+  const g = await api('GET', '/api/pairing');
+  assert.equal(g.json.pending.find((p) => p.chatId === '424242'), undefined, 'pending consommé par l\'approve');
+  assert.ok(g.json.approved.some((a) => a.chatId === '424242' && a.by === 'admin'));
+  // message de bienvenue envoyé au chat
+  assert.ok(tgSent.slice(before).some((m) => /approuv/i.test(String(m.text))), 'bienvenue envoyée au chat approuvé');
+  // audit sans le code
+  const audit = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(audit.includes('pairing.approve'));
+
+  // message suivant → run (pas de barrière) → pong
+  pushTg(424242, 'bonjour après approbation', { type: 'private', label: 'Toto' });
+  const ran = await waitFor(() => pongs().some((m) => /bonjour après approbation/.test(String(m.text))));
+  assert.ok(ran, 'run lancé après approbation');
+  const chats = await api('GET', '/api/gateway/telegram/chats');
+  const chat = chats.json.chats.find((c) => c.chatId === '424242');
+  assert.ok(chat, 'mapping créé après approbation');
+  const sess = await api('GET', `/api/sessions/${chat.sessionId}`);
+  assert.equal(sess.status, 200);
+  assert.equal(sess.json.session.gateway, 'telegram');
+  assert.ok(sess.json.session.entries.length >= 1);
+  // commande bot toujours OK pour un chat approuvé
+  const n0 = tgSent.length;
+  await api('POST', '/api/gateway/telegram/test', { chatId: '424242', text: '/help' });
+  assert.ok(tgSent.slice(n0).some((m) => /commandes/.test(String(m.text))));
+});
+
+test('reject : pending supprimé, pas de run ; nouvelle demande → nouveau code + nouvel acquittement', async () => {
+  // chat 888 inconnu → pending + ack
+  await api('POST', '/api/gateway/telegram/test', { chatId: '888', text: 'demande 888' });
+  let g = await api('GET', '/api/pairing');
+  const p888 = g.json.pending.find((p) => p.chatId === '888');
+  assert.ok(p888);
+  const ackCount = acks().filter((m) => String(m.chat_id) === '888').length;
+  assert.equal(ackCount, 1);
+  // reject → ok, pending supprimé, aucun run (pas de pong pour 888)
+  const rj = await api('POST', '/api/pairing/reject', { platform: 'telegram', chatId: '888' });
+  assert.equal(rj.status, 200);
+  assert.equal(rj.json.ok, true);
+  g = await api('GET', '/api/pairing');
+  assert.equal(g.json.pending.find((p) => p.chatId === '888'), undefined);
+  assert.equal(pongs().filter((m) => String(m.chat_id) === '888').length, 0);
+  // nouvelle demande → pending recréé avec un NOUVEAU code + nouvel acquittement
+  await api('POST', '/api/gateway/telegram/test', { chatId: '888', text: 'encore' });
+  g = await api('GET', '/api/pairing');
+  const p888b = g.json.pending.find((p) => p.chatId === '888');
+  assert.ok(p888b);
+  assert.notEqual(p888b.code, p888.code);
+  assert.equal(acks().filter((m) => String(m.chat_id) === '888').length, 2);
+  // cleanup
+  await api('POST', '/api/pairing/reject', { platform: 'telegram', chatId: '888' });
+});
+
+test('allowAllUsers:true → run direct sans pending ; retour à false', async () => {
+  const cfg = await api('PATCH', '/api/pairing/config', { allowAllUsers: true });
+  assert.equal(cfg.status, 200);
+  assert.equal(cfg.json.config.allowAllUsers, true);
+  pushTg(999, 'run direct allowAll', { type: 'private', label: 'Neuf' });
+  const ran = await waitFor(() => pongs().some((m) => /run direct allowAll/.test(String(m.text))));
+  assert.ok(ran, 'allowAllUsers:true → aucun pending, run direct');
+  const g = await api('GET', '/api/pairing');
+  assert.ok(!g.json.pending.some((p) => p.chatId === '999'));
+  const back = await api('PATCH', '/api/pairing/config', { allowAllUsers: false });
+  assert.equal(back.status, 200);
+  assert.equal(back.json.config.allowAllUsers, false);
+});
+
+test('revoke : DELETE /api/pairing/approved/:platform/:chatId → 200 puis 404 ; chat re-verrouillé', async () => {
+  const del = await api('DELETE', '/api/pairing/approved/telegram/424242');
+  assert.equal(del.status, 200);
+  assert.equal(del.json.ok, true);
+  assert.equal((await api('DELETE', '/api/pairing/approved/telegram/424242')).status, 404);
+  assert.equal((await api('DELETE', '/api/pairing/approved/signal/1')).status, 404); // plateforme inconnue
+  assert.equal((await api('DELETE', '/api/pairing/approved/telegram/bad!!')).status, 400);
+  // le chat 424242 est à nouveau non approuvé → barrière
+  const ackBefore = acks().filter((m) => String(m.chat_id) === '424242').length;
+  await api('POST', '/api/gateway/telegram/test', { chatId: '424242', text: 'je reviens' });
+  const g = await api('GET', '/api/pairing');
+  assert.ok(g.json.pending.some((p) => p.chatId === '424242'), 'chat révoqué → retour en pending');
+  assert.equal(acks().filter((m) => String(m.chat_id) === '424242').length, ackBefore + 1);
+  // re-approve pour la suite (migration)
+  assert.equal((await api('POST', '/api/pairing/approve', { platform: 'telegram', chatId: '424242' })).status, 200);
+});
+
+test('migration au boot : pairing.json absent + chats connus de gateway.json → approved by "migration", puis run direct', async () => {
+  // un chat explicitement mappé par l'admin (écrit dans gateway.json)
+  const link = await api('POST', '/api/gateway/telegram/chats', { chatId: '555000', label: 'Migration' });
+  assert.equal(link.status, 201);
+
+  // arrêt du serveur, suppression de pairing.json (simule un état pré-v9), reboot
+  await stopServer();
+  fs.unlinkSync(path.join(base, 'data', 'pairing.json'));
+  await spawnServer();
+
+  const g = await api('GET', '/api/pairing');
+  assert.equal(g.status, 200);
+  // chats connus (424242, -100999, 999, 555000) pré-approuvés par la migration
+  for (const id of ['424242', '-100999', '999', '555000']) {
+    const a = g.json.approved.find((x) => x.chatId === id && x.platform === 'telegram');
+    assert.ok(a, `chat ${id} pré-approuvé par migration`);
+    assert.equal(a.by, 'migration');
+  }
+  assert.equal(g.json.pending.length, 0);
+  // persistance 0600
+  const pf = path.join(base, 'data', 'pairing.json');
+  assert.equal(fs.statSync(pf).mode & 0o777, 0o600);
+  const raw = JSON.parse(fs.readFileSync(pf, 'utf8'));
+  assert.equal(raw.migrated, true);
+
+  // chat migré → run direct (plus de barrière)
+  pushTg(555000, 'salut après migration', { type: 'private', label: 'Migration' });
+  const ran = await waitFor(() => pongs().some((m) => /salut après migration/.test(String(m.text))));
+  assert.ok(ran, 'chat migré approuvé → run direct sans nouvelle approbation');
+  // audit : migration + approve présents, jamais de code
+  const audit = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(audit.includes('pairing.approve'));
+  assert.ok(!audit.includes(TG_TOKEN));
+});
