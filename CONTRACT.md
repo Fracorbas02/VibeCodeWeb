@@ -748,3 +748,47 @@ compatible avec le déploiement contractuel (bind `127.0.0.1` + reverse proxy TL
   sync skills via un **vrai repo git local** (`file://`, `git init` + commit dans le test) ;
   import de session en roundtrip export→import (nouvel id, entries conservées, session retrouvée
   par `/api/sessions/search`).
+
+## 19. Addendum v8 §19 — Kanban façon Hermes (boards de tâches pilotés par l'agent)
+
+### 19.1 Modèle — `src/features/kanban.js` (nouveau, auto-chargée)
+
+- Board = `{ id, name, projectId|null, createdAt, updatedAt }` ; Task = `{ id, boardId, title, description,
+  status: todo|in_progress|blocked|done, assignee|null, createdAt, updatedAt, claimedAt?, completedAt?,
+  history:[{ts, field, from, to, by}] }`.
+- Persistance `data/kanban.json` (0600, atomique) = `{ boards, tasks }`. Un board **« général »** est
+  créé au boot s'il n'y en a aucun. **Le store recharge le fichier à chaque accès** : le pont MCP
+  (`vcw_kanban_*`) écrit le même fichier directement → dernier écrivain gagne, jamais de cache stale.
+- Plafonds : 50 boards, 2000 tâches, title 200 car., description 20 000 car., 500 entrées d'historique.
+
+### 19.2 Routes (kit mcp.js : auth + CSRF + audit)
+
+- `GET /api/kanban` → `{ boards:[{…, taskCounts:{todo,in_progress,blocked,done}}] }`
+- `POST /api/kanban/boards {name, projectId?}` → 201 ; `GET/PUT /api/kanban/boards/:id` ;
+  `DELETE /api/kanban/boards/:id` (400 si c'est le dernier board ; tâches supprimées avec)
+- `GET /api/kanban/tasks?boardId=&status=&assignee=` → `{ tasks }` (filtres validés)
+- `POST /api/kanban/tasks {boardId?, title, description?, assignee?}` → 201 (boardId omis = board par défaut)
+- `GET /api/kanban/tasks/:id` ; `PUT /api/kanban/tasks/:id {title?, description?, assignee?}`
+- `POST /api/kanban/tasks/:id/move {status, note?, by?}` → changement de statut **avec historique**
+  (`claimedAt` si → in_progress, `completedAt` si → done) ; `DELETE /api/kanban/tasks/:id`
+- Audit : `id` + statut uniquement — **jamais title/description/note**.
+
+### 19.3 Outils MCP natifs — l'agent pilote le kanban lui-même
+
+`src/mcp-tools-server.js` expose (écriture atomique 0600 de `data/kanban.json`) :
+`vcw_kanban_list {boardId?, status?}`, `vcw_kanban_next {boardId?}` (plus ancienne tâche todo, description
+complète), `vcw_kanban_add {title, description?, boardId?, assignee?}`, `vcw_kanban_claim {taskId,
+assignee}` (→ in_progress + assignee), `vcw_kanban_move {taskId, status, note?}` (historique),
+`vcw_kanban_read {taskId}` (détail + historique).
+
+### 19.4 Périmètre v8 §19
+
+- **Nouveau** : `src/features/kanban.js`. **Modifié** : `src/mcp-tools-server.js` (6 outils natifs),
+  `tests/api.v8.test.js` (2 tests kanban).
+
+### 19.5 Vérification exigée v8 §19
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 41 tests, 0 fail, dont :
+  CRUD boards/tâches, move + historique (création/status/note), filtres, `kanban.json` en 0600, dernier
+  board protégé (400) ; et côté MCP : `vcw_kanban_add` → `next` → `claim` → `move(done)` → `read`
+  (historique « livré par l'agent »), la tâche étant **visible ensuite via l'API web** (fichier partagé).

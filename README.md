@@ -30,7 +30,10 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
   panneau de gestion dans Réglages ;
 - **Sync de skills (v8 §18)** — `POST /api/skills/sync {url}` clone un dépôt de skills
   (`https:`/`file:`, `git clone --depth 1`) et copie les `SKILL.md` trouvées dans
-  `~/.vibe/skills/` (façon « hermes skills sync » ; les noms existants ne sont jamais écrasés).
+  `~/.vibe/skills/` (façon « hermes skills sync » ; les noms existants ne sont jamais écrasés) ;
+- **Kanban (v8 §19)** — des **boards de tâches façon Hermes** (todo / en cours / bloquée / terminée,
+  assignation, historique) ; l'agent pilote le board lui-même via les outils MCP `vcw_kanban_*`
+  (`list`/`next`/`add`/`claim`/`move`/`read`), vue dédiée « Kanban » dans la top bar.
 
 > ⚠️ **VibeCodeWeb n'est pas une application web comme les autres** : son interface pilote un agent
 > qui **exécute du code sur le serveur**. Le token d'accès est donc un secret critique — traitez-le
@@ -79,8 +82,10 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
 > (recherche plein texte dans l'historique des conversations), `vcw_profile_memory` /
 > `vcw_profiles_list` / `vcw_memory_write` (mémoire persistante des profils), et depuis la **v8** :
 > `vcw_skills_list` / `vcw_skills_read` (catalogue des skills `~/.vibe/skills` et
-> `~/.agents/skills`) et `vcw_cron_list` (liste des tâches planifiées — **lecture seule**, la gestion
-> cron passe par l'API web `/api/cron`).
+> `~/.agents/skills`), `vcw_cron_list` (liste des tâches planifiées — **lecture seule**, la gestion
+> cron passe par l'API web `/api/cron`) et depuis la **v8 §19** `vcw_kanban_list` / `vcw_kanban_next` /
+> `vcw_kanban_add` / `vcw_kanban_claim` / `vcw_kanban_move` / `vcw_kanban_read` (le kanban est piloté
+> **par l'agent lui-même**, en écriture, via `data/kanban.json`).
 
 En développement local (sans reverse proxy) : `http://127.0.0.1:8787`.
 En production : `https://vibe.example.com` (voir [docs/DEPLOY.md](docs/DEPLOY.md)).
@@ -190,6 +195,12 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
 - **Sync de skills (v8 §18)** : `POST /api/skills/sync {url}` → `201 {synced, skipped, names}`
   (`url` `https:`/`file:` sans credentials ; `git clone --depth 1` en args tableau, timeout 90 s ;
   copie dans `~/.vibe/skills/`, noms existants sautés ; `502 sync_failed` si le clone échoue).
+- **Kanban (v8 §19)** : `GET /api/kanban` (boards + `taskCounts`), `POST /api/kanban/boards`,
+  `GET/PUT/DELETE /api/kanban/boards/:id` (dernier board protégé), `GET /api/kanban/tasks?boardId=&status=&assignee=`,
+  `POST /api/kanban/tasks`, `GET/PUT/DELETE /api/kanban/tasks/:id`,
+  `POST /api/kanban/tasks/:id/move {status, note?, by?}` (historique ; statuts
+  `todo|in_progress|blocked|done`) → persistance `data/kanban.json` (0600). Côté agent, les mêmes
+  opérations passent par les outils MCP `vcw_kanban_list/next/add/claim/move/read`.
 
 ## Outils personnalisés (v4)
 
