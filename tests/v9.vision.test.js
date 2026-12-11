@@ -99,7 +99,7 @@ test('intégration headless — POST messages avec image : 202, fichier 0600 dan
       'process.stdout.write(JSON.stringify({ id: "e1", sessionId: "fs-1", type: "message", role: "assistant", text: "vu(" + p.length + ")" }) + "\\n");\n',
     { mode: 0o755 }
   );
-  const PORT = 18961;
+  const PORT = 18800 + Math.floor(Math.random() * 900); // port aléatoire : jamais de collision avec un serveur orphelin
   const srv = await bootServer(base, PORT, { VIBECODEWEB_VIBE_BIN: fakeVibe, VIBECODEWEB_VIBE_MODE: 'headless' });
   t.after(() => { try { srv.kill('SIGKILL'); } catch { /* ignore */ } });
   const api = apiFn(PORT);
@@ -173,7 +173,7 @@ test('intégration ACP — session/prompt contient {type:image} + entrée user a
   const vibeStub = path.join(base, 'fake-vibe');
   fs.writeFileSync(vibeStub, '#!/usr/bin/node\nif (process.argv[2] === "--version") { process.stdout.write("v 9.9.9\\n"); process.exit(0); }\nprocess.exit(0);\n', { mode: 0o755 });
 
-  const PORT = 18971;
+  const PORT = 18800 + Math.floor(Math.random() * 900); // port aléatoire
   const srv = await bootServer(base, PORT, {
     VIBECODEWEB_VIBE_BIN: vibeStub,
     VIBECODEWEB_VIBE_MODE: 'acp',
