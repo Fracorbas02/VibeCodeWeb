@@ -5146,6 +5146,69 @@ async function onSessionExport(format) {
   }
 }
 
+/* ---------- panneau « Sauvegarde » (vue Réglages, backend v8 §23 src/features/backup.js) ----------
+ * GET  /api/backup/export  → pièce jointe JSON (Content-Disposition attachment
+ *     filename="vibecodeweb-backup-….json") : fetch credentials same-origin → blob → <a download>
+ *     (même pattern que onSessionExport / onToolExport).
+ * POST /api/backup/restore  body = bundle JSON (≤ 1 MiB) → 200 { ok, restored:{ dataFiles, sessions,
+ *     teams, projects, profiles, skills, vibeAgents }, restartRequired:true } ; 400 → message de l'API
+ *     en bannière. Toute mutation passe par api() (header X-Requested-With). */
+async function onBackupExport() {
+  try {
+    const res = await fetch('/api/backup/export', { credentials: 'same-origin' });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) {
+      let msg = 'HTTP ' + res.status;
+      try { const d = await res.json(); msg = d.message || d.error || msg; } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = /filename="([^"]+)"/.exec(cd);
+    const blob = await res.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = m ? m[1] : 'vibecodeweb-backup.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    banner('Sauvegarde exportée (' + blob.size + ' octets).', false);
+  } catch (e) {
+    if (e.status !== 401) banner('Export de sauvegarde : ' + e.message, true);
+  }
+}
+
+function onBackupRestoreClick() {
+  byId('backup-restore-file').click();
+}
+
+async function onBackupRestoreFile(ev) {
+  const input = ev.target;
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  if (file.size > 1024 * 1024) { banner('Bundle trop volumineux : 1 MiB maximum.', true); return; }
+  if (!confirm('Restaurer « ' + file.name + ' » ? L’état du serveur (sessions, équipes, projets, réglages, profils, skills, agents vibe…) sera écrasé par le contenu du bundle.')) return;
+  let parsed;
+  try { parsed = JSON.parse(await file.text()); }
+  catch { banner('Fichier JSON invalide.', true); return; }
+  try {
+    const data = await api('/api/backup/restore', { method: 'POST', body: parsed });
+    const r = (data && data.restored) || {};
+    const labels = [
+      ['sessions', 'session(s)'], ['teams', 'équipe(s)'], ['projects', 'projet(s)'],
+      ['profiles', 'profil(s)'], ['skills', 'skill(s)'], ['vibeAgents', 'agent(s) vibe'],
+      ['dataFiles', 'fichier(s) de données'],
+    ];
+    const parts = [];
+    for (const [key, label] of labels) if (r[key]) parts.push(r[key] + ' ' + label);
+    banner('Sauvegarde restaurée' + (parts.length ? ' : ' + parts.join(', ') : '') +
+      '. ⚠ Redémarrage du serveur conseillé pour appliquer l’intégralité du bundle.', false);
+  } catch (e) {
+    if (e.status !== 401) banner('Restauration : ' + e.message, true); // 400 : message de l'API
+  }
+}
+
 /* ---------- vue Kanban (façon Hermes, addendum v8 §19) ----------
  * Contrat API (src/features/kanban.js) :
  *   GET    /api/kanban                        → { boards:[{ id, name, projectId, createdAt, updatedAt, taskCounts:{todo,in_progress,blocked,done} }] }
@@ -5715,6 +5778,10 @@ function wireEvents() {
     gwRoot.addEventListener('click', onGatewayClick);
     gwRoot.addEventListener('submit', onGatewaySubmit);
   }
+  // panneau « Sauvegarde » (vue Réglages, backend v8 §23) : export (GET pièce jointe) + restore (POST bundle)
+  byId('backup-export-btn').addEventListener('click', onBackupExport);
+  byId('backup-restore-btn').addEventListener('click', onBackupRestoreClick);
+  byId('backup-restore-file').addEventListener('change', onBackupRestoreFile);
   // §13.4/§13.5 — outils personnalisés
   byId('tool-new').addEventListener('click', onToolNew);
   byId('tool-export').addEventListener('click', onToolExport);

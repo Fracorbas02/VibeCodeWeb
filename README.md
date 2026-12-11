@@ -36,6 +36,10 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
 - **Sync de skills (v8 §18)** — `POST /api/skills/sync {url}` clone un dépôt de skills
   (`https:`/`file:`, `git clone --depth 1`) et copie les `SKILL.md` trouvées dans
   `~/.vibe/skills/` (façon « hermes skills sync » ; les noms existants ne sont jamais écrasés) ;
+- **Sauvegarde (v8 §23)** — **backup/restore façon Hermes** : `GET /api/backup/export` exporte tout
+  l'état en une pièce jointe JSON (sessions, équipes, projets, réglages, outils, cron, kanban, gateway,
+  profils, skills, agents vibe — **aucun secret**) ; `POST /api/backup/restore` restaure un bundle
+  (validation stricte, écritures atomiques 0600, `restartRequired:true`) ;
 - **Kanban (v8 §19)** — des **boards de tâches façon Hermes** (todo / en cours / bloquée / terminée,
   assignation, historique) ; l'agent pilote le board lui-même via les outils MCP `vcw_kanban_*`
   (`list`/`next`/`add`/`claim`/`move`/`read`), vue dédiée « Kanban » dans la top bar.
@@ -208,6 +212,9 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   `POST /api/kanban/tasks/:id/move {status, note?, by?}` (historique ; statuts
   `todo|in_progress|blocked|done`) → persistance `data/kanban.json` (0600). Côté agent, les mêmes
   opérations passent par les outils MCP `vcw_kanban_list/next/add/claim/move/read`.
+- **Backup / restore (v8 §23)** : `GET /api/backup/export` → pièce jointe
+  `vibecodeweb-backup-<date>.json` (bundle complet sans secrets) ; `POST /api/backup/restore` (body =
+  bundle, ≤ 1 MiB) → `200 { ok, restored:{…}, restartRequired:true }`, 400 si bundle invalide.
 
 ## Outils personnalisés (v4)
 

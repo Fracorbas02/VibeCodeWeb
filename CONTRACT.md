@@ -910,3 +910,36 @@ constant** (HMAC-SHA256 + `crypto.timingSafeEqual`) :
   reçoit `POST /1234567890/messages` `to=33612345678` avec « pong(salut whatsapp) », session titrée
   « whatsapp: Toto » via `contacts[].profile.name`), audit sans aucun des 3 secrets, toggle/unlink OK ;
   Telegram/Discord/Slack toujours OK.
+
+## 23. Addendum v8 §23 — Backup / restore façon Hermes (« hermes backup »)
+
+### 23.1 `src/features/backup.js` (nouveau, auto-chargée)
+
+- `GET /api/backup/export` → pièce jointe JSON `vibecodeweb-backup-<date>.json` :
+  `{ format:'vibecodeweb-backup', version:1, exportedAt, appVersion, data:{ sessions, teams, projects,
+  settings, tools, cron, kanban, gateway }, profiles:[{name, files:{…}}], skills:[{name, scope,
+  files:{…}}], vibeAgents:[{name, content}] }` — data/*.json parsés, profils sous
+  `<homeDir>/profiles/<name>/` (arborescence ≤ 3 niveaux, ≤ 200 ko/fichier), skills
+  `~/.vibe/skills` + `~/.agents/skills`, agents `~/.vibe/agents/*.toml`.
+  **AUCUN secret n'est exporté** (les tokens restent dans l'env ; `gateway.json` ne contient que
+  enabled/cursors/chats) — couvert par un test qui scanne le bundle.
+- `POST /api/backup/restore` body = bundle → **validation stricte** (format, version, ids `RE_ID`,
+  plafonds : 1000 sessions, 50 profils, 100 fichiers/profil, 200 ko/fichier, 200 skills, 100 agents ;
+  cap corps 1 MiB de httpd) puis réécriture : fichiers `data/*.json` en **atomique 0600**,
+  profils/skills/agents via `safeJoin` (segments validés, **concaténation sans `path.join` pour que
+  les « .. » soient vus et rejetés**, mkdir parent + realpath + contrôle de préfixe) ; upsert en
+  mémoire du store (sessions/teams/projects/settings) → `200 { ok, restored:{…}, restartRequired:true }`
+  (les stores features cron/gateway/tools ne se rechargent qu'au boot : redémarrage conseillé).
+- Audit : compteurs uniquement (`backup.export`/`backup.restore`), jamais de contenu.
+
+### 23.2 Périmètre v8 §23
+
+- **Nouveau** : `src/features/backup.js`. **Modifié** : `tests/api.v8.test.js` (test backup complet).
+
+### 23.3 Vérification exigée v8 §23
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 48 tests, 0 fail, dont :
+  export (bundle contient sessions/cron/kanban/skills, **aucun secret** parmi les 7 testés) → wipe du
+  data dir + skills → reboot à vide → `POST /api/backup/restore` 200 (`restartRequired:true`) → reboot →
+  sessions/cron/kanban/skills retrouvés via l'API ; restores invalides (mauvais format, name `../evil`,
+  fichier `../escape`) → 400.

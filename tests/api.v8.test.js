@@ -433,6 +433,8 @@ test('statique : index.html servi contient la vue Tâches (UI v8)', async () => 
   assert.match(html, /id="view-kanban"/);
   assert.match(html, /data-route="#\/kanban"/);
   assert.match(html, /id="kanban-board"/);
+  assert.match(html, /id="backup-panel"/);
+  assert.match(html, /id="backup-export-btn"/);
   assert.match(r.headers.get('content-security-policy') || '', /script-src 'self'/);
 });
 

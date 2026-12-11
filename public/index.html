@@ -497,6 +497,19 @@
         <p class="dim">Passerelles de chat <em>sortantes</em> (polling, aucun webhook entrant) : chaque room est mappée vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Tokens définis côté serveur uniquement (<code>TELEGRAM_BOT_TOKEN</code>, <code>DISCORD_BOT_TOKEN</code> — jamais affichés ici).</p>
         <div id="gateway-panel"></div>
 
+        <!-- Panneau « Sauvegarde » façon « hermes backup » (backend v8 §23, src/features/backup.js) :
+             GET /api/backup/export → pièce jointe JSON ; POST /api/backup/restore (bundle ≤ 1 MiB) → écrase l'état serveur. -->
+        <h2>Sauvegarde</h2>
+        <div id="backup-panel" class="panel">
+          <h3>Exporter / restaurer l’état du serveur</h3>
+          <p class="dim small">L’export produit un bundle JSON (<code>vibecodeweb-backup-….json</code>) : sessions, équipes, projets, réglages, outils, cron, kanban, gateway, profils, skills et agents vibe — aucun secret. La restauration réécrit ces éléments côté serveur et <strong>écrase l’état actuel</strong> ; un redémarrage du serveur est conseillé ensuite.</p>
+          <div class="btn-row">
+            <button type="button" id="backup-export-btn" class="primary">Exporter la sauvegarde (JSON)</button>
+            <button type="button" id="backup-restore-btn">Restaurer une sauvegarde…</button>
+            <input type="file" id="backup-restore-file" accept=".json,application/json" hidden>
+          </div>
+        </div>
+
         <!-- Outils personnalisés exposés à vibe via le pont MCP stdio « vibecodeweb-tools » (addendum v4 §13.4) -->
         <h2>Outils personnalisés</h2>
         <p class="dim">Outils <code>vcw_*</code> appelables par vibe via le pont MCP <code>vibecodeweb-tools</code> (persistés dans <code>data/tools.json</code>). Les en-têtes peuvent contenir des clés : ils sont masqués dans la liste.</p>
