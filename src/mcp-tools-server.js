@@ -35,6 +35,7 @@ import https from 'node:https';
 import dns from 'node:dns';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
 
@@ -279,6 +280,169 @@ function nativeCronList() {
   return { text: `Tâches planifiées (${jobs.length}) :\n\n${lines.join('\n\n')}` };
 }
 
+/* ================= Kanban façon Hermes (data/kanban.json) =================
+ * L'agent pilote lui-même le tableau de tâches : lister, prendre la prochaine tâche (next),
+ * la claim, la déplacer de statut, en créer. Écriture atomique 0600 (même fichier que l'API web
+ * /api/kanban — dernier écrivain gagne, format partagé). */
+const KANBAN_FILE = path.join(DATA_DIR, 'kanban.json');
+const KANBAN_STATUSES = ['todo', 'in_progress', 'blocked', 'done'];
+const RE_KID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function loadKanban() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(KANBAN_FILE, 'utf8'));
+    return {
+      boards: Array.isArray(raw.boards) ? raw.boards.filter((b) => b && typeof b === 'object') : [],
+      tasks: Array.isArray(raw.tasks) ? raw.tasks.filter((t) => t && typeof t === 'object') : [],
+    };
+  } catch {
+    return { boards: [], tasks: [] };
+  }
+}
+
+function saveKanban(data) {
+  const tmp = `${KANBAN_FILE}.tmp-${randomUUID()}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, KANBAN_FILE);
+  try { fs.chmodSync(KANBAN_FILE, 0o600); } catch { /* ignore */ }
+}
+
+function kanbanBoardName(data, boardId) {
+  const b = data.boards.find((x) => x && x.id === boardId);
+  return b ? b.name : boardId;
+}
+
+function kanbanTaskLine(data, t) {
+  const b = data.boards.find((x) => x && x.id === t.boardId);
+  return `- [${t.status}] ${t.title} — id=${t.id} — board=${b ? b.name : t.boardId}${t.assignee ? ` — assignee=${t.assignee}` : ''} — créée ${t.createdAt || ''}`;
+}
+
+function nativeKanbanList(args) {
+  const data = loadKanban();
+  let tasks = data.tasks;
+  const boardId = String((args && args.boardId) || '');
+  const status = String((args && args.status) || '');
+  if (boardId) tasks = tasks.filter((t) => t.boardId === boardId);
+  if (status) {
+    if (!KANBAN_STATUSES.includes(status)) return { isError: true, text: `status invalide (${KANBAN_STATUSES.join('|')})` };
+    tasks = tasks.filter((t) => t.status === status);
+  }
+  if (!tasks.length) return { text: 'Aucune tâche.' };
+  const boards = data.boards.map((b) => `- board ${b.name} (id=${b.id})`).join('\n');
+  return { text: `Boards :\n${boards}\n\nTâches (${tasks.length}) :\n${tasks.map((t) => kanbanTaskLine(data, t)).join('\n')}` };
+}
+
+function nativeKanbanNext(args) {
+  const data = loadKanban();
+  const boardId = String((args && args.boardId) || '');
+  let tasks = data.tasks.filter((t) => t.status === 'todo');
+  if (boardId) tasks = tasks.filter((t) => t.boardId === boardId);
+  if (!tasks.length) return { text: 'Aucune tâche « todo » en attente.' };
+  tasks.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  const t = tasks[0];
+  return {
+    text:
+      `Prochaine tâche (${tasks.length} en attente) :\n\n` +
+      `id: ${t.id}\nboard: ${kanbanBoardName(data, t.boardId)}\ntitre: ${t.title}\nstatut: ${t.status}\n` +
+      `assignee: ${t.assignee || '(personne)'}\ncréée: ${t.createdAt}\n\ndescription:\n${String(t.description || '(vide)').slice(0, 4000)}`,
+  };
+}
+
+function nativeKanbanAdd(args) {
+  const data = loadKanban();
+  const title = String((args && args.title) || '').trim();
+  if (!title || title.length > 200) return { isError: true, text: 'title requis (1..200 car.)' };
+  const description = String((args && args.description) || '');
+  if (description.length > 20000) return { isError: true, text: 'description trop longue (> 20000 car.)' };
+  if (data.tasks.length >= 2000) return { isError: true, text: 'trop de tâches (max 2000)' };
+  let board = null;
+  const boardId = String((args && args.boardId) || '');
+  if (boardId) {
+    if (!RE_KID.test(boardId)) return { isError: true, text: 'boardId invalide' };
+    board = data.boards.find((b) => b && b.id === boardId);
+    if (!board) return { isError: true, text: `board « ${boardId} » inconnu` };
+  } else {
+    board = data.boards[0];
+    if (!board) return { isError: true, text: 'aucun board (créez-en un via l’API web /api/kanban/boards)' };
+  }
+  const assignee = String((args && args.assignee) || '').trim();
+  if (assignee && !RE_KID.test(assignee)) return { isError: true, text: 'assignee invalide' };
+  const now = new Date().toISOString();
+  const task = {
+    id: randomUUID(),
+    boardId: board.id,
+    title: title.slice(0, 200),
+    description,
+    status: 'todo',
+    assignee: assignee || null,
+    createdAt: now,
+    updatedAt: now,
+    history: [{ ts: now, field: 'status', from: null, to: 'todo', by: 'agent' }],
+  };
+  data.tasks.push(task);
+  saveKanban(data);
+  return { text: `Tâche créée : ${task.title} (id=${task.id}, board=${board.name}, statut=todo)` };
+}
+
+function kanbanFindTask(data, taskId) {
+  const id = String(taskId || '');
+  if (!RE_KID.test(id)) return { error: 'taskId invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  const t = data.tasks.find((x) => x && x.id === id);
+  if (!t) return { error: `tâche « ${id} » inconnue` };
+  return { task: t };
+}
+
+function nativeKanbanClaim(args) {
+  const data = loadKanban();
+  const { task, error } = kanbanFindTask(data, args && args.taskId);
+  if (error) return { isError: true, text: error };
+  const assignee = String((args && args.assignee) || '').trim();
+  if (!assignee || !RE_KID.test(assignee)) return { isError: true, text: 'assignee requis (^[A-Za-z0-9_-]{1,64}$)' };
+  const from = task.status;
+  task.status = 'in_progress';
+  task.assignee = assignee;
+  task.claimedAt = new Date().toISOString();
+  task.updatedAt = new Date().toISOString();
+  task.history = Array.isArray(task.history) ? task.history : [];
+  task.history.push({ ts: new Date().toISOString(), field: 'status', from, to: 'in_progress', by: assignee });
+  task.history.push({ ts: new Date().toISOString(), field: 'assignee', from: null, to: assignee, by: assignee });
+  saveKanban(data);
+  return { text: `Tâche claim : « ${task.title} » (id=${task.id}) → in_progress, assignee=${assignee}` };
+}
+
+function nativeKanbanMove(args) {
+  const data = loadKanban();
+  const { task, error } = kanbanFindTask(data, args && args.taskId);
+  if (error) return { isError: true, text: error };
+  const to = String((args && args.status) || '');
+  if (!KANBAN_STATUSES.includes(to)) return { isError: true, text: `status invalide (${KANBAN_STATUSES.join('|')})` };
+  const note = String((args && args.note) || '').trim().slice(0, 2000);
+  const from = task.status;
+  if (from === to && !note) return { text: `Tâche « ${task.title} » déjà en ${to}.` };
+  task.status = to;
+  if (to === 'done') task.completedAt = new Date().toISOString();
+  if (to !== 'done') task.completedAt = null;
+  task.updatedAt = new Date().toISOString();
+  task.history = Array.isArray(task.history) ? task.history : [];
+  task.history.push({ ts: new Date().toISOString(), field: 'status', from, to, by: 'agent' });
+  if (note) task.history.push({ ts: new Date().toISOString(), field: 'note', from: null, to: note, by: 'agent' });
+  saveKanban(data);
+  return { text: `Tâche « ${task.title} » (id=${task.id}) : ${from} → ${to}${note ? ` — note: ${note.slice(0, 200)}` : ''}` };
+}
+
+function nativeKanbanRead(args) {
+  const data = loadKanban();
+  const { task, error } = kanbanFindTask(data, args && args.taskId);
+  if (error) return { isError: true, text: error };
+  const hist = (task.history || []).map((h) => `  - ${h.ts} ${h.field}: ${h.from ?? '—'} → ${h.to ?? '—'} (par ${h.by || 'api'})`).join('\n');
+  return {
+    text:
+      `Tâche ${task.id}\nboard: ${kanbanBoardName(data, task.boardId)}\ntitre: ${task.title}\nstatut: ${task.status}\n` +
+      `assignee: ${task.assignee || '(personne)'}\ncréée: ${task.createdAt}\nmaj: ${task.updatedAt}\n\ndescription:\n${String(task.description || '(vide)').slice(0, 4000)}\n\nhistorique:\n${hist || '  (vide)'}`,
+  };
+}
+
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
@@ -328,6 +492,72 @@ const NATIVE_TOOLS = [
     description: 'Liste les tâches planifiées (cron) de ce serveur VibeCodeWeb : planning, prochaine exécution, dernier run, prompt.',
     inputSchema: { type: 'object', properties: {} },
     run: nativeCronList,
+  },
+  {
+    name: 'vcw_kanban_list',
+    description: 'Liste les tâches du kanban (façon Hermes) : boards + tâches, filtres optionnels boardId/status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        boardId: { type: 'string', description: 'id du board (optionnel)' },
+        status: { type: 'string', enum: KANBAN_STATUSES, description: 'filtrer par statut (optionnel)' },
+      },
+    },
+    run: nativeKanbanList,
+  },
+  {
+    name: 'vcw_kanban_next',
+    description: 'Prochaine tâche « todo » du kanban (la plus ancienne), avec sa description complète. À utiliser pour prendre du travail.',
+    inputSchema: { type: 'object', properties: { boardId: { type: 'string', description: 'id du board (optionnel)' } } },
+    run: nativeKanbanNext,
+  },
+  {
+    name: 'vcw_kanban_add',
+    description: 'Crée une tâche dans le kanban (statut todo).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'titre de la tâche (1..200 car.)' },
+        description: { type: 'string', description: 'description détaillée (optionnelle)' },
+        boardId: { type: 'string', description: 'id du board (défaut : premier board)' },
+        assignee: { type: 'string', description: 'agent/profil assigné (optionnel)' },
+      },
+      required: ['title'],
+    },
+    run: nativeKanbanAdd,
+  },
+  {
+    name: 'vcw_kanban_claim',
+    description: 'Claim une tâche du kanban : passe en in_progress et assigne à assignee (ex. le nom de ton profil).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'id de la tâche' },
+        assignee: { type: 'string', description: 'nom de l’agent qui prend la tâche' },
+      },
+      required: ['taskId', 'assignee'],
+    },
+    run: nativeKanbanClaim,
+  },
+  {
+    name: 'vcw_kanban_move',
+    description: 'Déplace une tâche du kanban vers un statut (todo|in_progress|blocked|done), avec note optionnelle (ajoutée à l’historique).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'id de la tâche' },
+        status: { type: 'string', enum: KANBAN_STATUSES },
+        note: { type: 'string', description: 'note de transition (optionnelle, ≤ 2000 car.)' },
+      },
+      required: ['taskId', 'status'],
+    },
+    run: nativeKanbanMove,
+  },
+  {
+    name: 'vcw_kanban_read',
+    description: 'Détail complet d’une tâche du kanban (description + historique).',
+    inputSchema: { type: 'object', properties: { taskId: { type: 'string', description: 'id de la tâche' } }, required: ['taskId'] },
+    run: nativeKanbanRead,
   },
 ];
 

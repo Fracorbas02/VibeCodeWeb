@@ -485,3 +485,149 @@ test('gateway Telegram : polling → run vibe → sendMessage, mapping persisté
   assert.ok(tgSent.length > sentBefore, 'sendMessage envoyé pour le message de test');
   assert.match(String(tgSent[tgSent.length - 1].text), /pong\(ping manuel\)/);
 });
+
+/* ---------- v8 §19 : kanban façon Hermes ---------- */
+
+test('kanban API : board auto « général », CRUD boards/tâches, move + historique, filtres, 0600, dernier board protégé', async () => {
+  const boards0 = await api('GET', '/api/kanban');
+  assert.equal(boards0.status, 200);
+  assert.ok(boards0.json.boards.length >= 1, 'board « général » créé au boot');
+  assert.ok(boards0.json.boards[0].taskCounts);
+  const b0 = boards0.json.boards[0];
+
+  const b = await api('POST', '/api/kanban/boards', { name: 'Board test' });
+  assert.equal(b.status, 201);
+  const boardId = b.json.board.id;
+  assert.equal((await api('POST', '/api/kanban/boards', { name: '' })).status, 400);
+
+  const t1 = await api('POST', '/api/kanban/tasks', { boardId, title: 'tâche 1', description: 'd1' });
+  assert.equal(t1.status, 201);
+  assert.equal(t1.json.task.status, 'todo');
+  const t2 = await api('POST', '/api/kanban/tasks', { boardId, title: 'tâche 2' });
+  const t3 = await api('POST', '/api/kanban/tasks', { title: 'tâche board par défaut' });
+  assert.equal(t3.json.task.boardId, b0.id);
+  assert.equal((await api('POST', '/api/kanban/tasks', { title: '' })).status, 400);
+  assert.equal((await api('POST', '/api/kanban/tasks', { boardId: 'inconnu', title: 'x' })).status, 404);
+
+  // move avec historique
+  const mv = await api('POST', `/api/kanban/tasks/${t1.json.task.id}/move`, { status: 'in_progress', by: 'neo', note: 'prise en charge' });
+  assert.equal(mv.status, 200);
+  assert.equal(mv.json.task.status, 'in_progress');
+  assert.ok(mv.json.task.claimedAt);
+  assert.equal(mv.json.task.history.length, 3); // création + status + note
+  const mv2 = await api('POST', `/api/kanban/tasks/${t1.json.task.id}/move`, { status: 'done' });
+  assert.equal(mv2.json.task.status, 'done');
+  assert.ok(mv2.json.task.completedAt);
+  assert.equal((await api('POST', `/api/kanban/tasks/${t1.json.task.id}/move`, { status: 'nope' })).status, 400);
+
+  // filtres
+  const todos = await api('GET', `/api/kanban/tasks?boardId=${boardId}&status=todo`);
+  assert.equal(todos.json.tasks.length, 1);
+  assert.equal(todos.json.tasks[0].id, t2.json.task.id);
+  assert.equal((await api('GET', '/api/kanban/tasks?status=nope')).status, 400);
+
+  // PUT partiel
+  const up = await api('PUT', `/api/kanban/tasks/${t2.json.task.id}`, { assignee: 'neo', description: 'd2' });
+  assert.equal(up.status, 200);
+  assert.equal(up.json.task.assignee, 'neo');
+  assert.equal(up.json.task.description, 'd2');
+
+  // détail board
+  const bd = await api('GET', `/api/kanban/boards/${boardId}`);
+  assert.equal(bd.status, 200);
+  assert.equal(bd.json.tasks.length, 2);
+
+  // persistance 0600
+  assert.equal(fs.statSync(path.join(base, 'data', 'kanban.json')).mode & 0o777, 0o600);
+
+  // suppressions + protection du dernier board
+  assert.equal((await api('DELETE', `/api/kanban/tasks/${t2.json.task.id}`)).status, 200);
+  assert.equal((await api('DELETE', `/api/kanban/boards/${boardId}`)).status, 200);
+  assert.equal((await api('GET', '/api/kanban')).json.boards.length, 1);
+  assert.equal((await api('DELETE', `/api/kanban/boards/${b0.id}`)).status, 400);
+});
+
+// helper MCP générique : envoie plusieurs tools/call et collecte les réponses
+function mcpTools(calls) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(ROOT, 'src', 'mcp-tools-server.js')], {
+      env: {
+        PATH: process.env.PATH || '/usr/bin:/bin',
+        HOME: base,
+        VIBE_HOME: vibeHomeDir,
+        VIBECODEWEB_DATA_DIR: path.join(base, 'data'),
+        VIBECODEWEB_HOME_DIR: path.join(base, 'home'),
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let buf = '';
+    const responses = [];
+    child.stdout.on('data', (d) => {
+      buf += d.toString('utf8');
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (line) { try { responses.push(JSON.parse(line)); } catch { /* ignore */ } }
+      }
+    });
+    child.on('error', reject);
+    const send = (obj) => child.stdin.write(JSON.stringify(obj) + '\n');
+    send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } } });
+    for (const c of calls) send({ jsonrpc: '2.0', id: c.id, method: 'tools/call', params: { name: c.name, arguments: c.arguments || {} } });
+    const wanted = new Set(calls.map((c) => c.id));
+    const deadline = Date.now() + 8000;
+    (function poll() {
+      const got = responses.filter((r) => wanted.has(r.id));
+      if (got.length >= calls.length) {
+        child.kill('SIGTERM');
+        resolve(Object.fromEntries(got.map((r) => [r.id, r])));
+        return;
+      }
+      if (Date.now() > deadline) { child.kill('SIGTERM'); reject(new Error('timeout MCP kanban')); return; }
+      setTimeout(poll, 100);
+    })();
+  });
+}
+
+test('pont MCP : vcw_kanban_add/next/claim/move/read/list — l’agent pilote le kanban (fichier partagé avec l’API web)', async () => {
+  const boards = await api('GET', '/api/kanban');
+  const b0 = boards.json.boards[0];
+
+  const res = await mcpTools([
+    { id: 1, name: 'vcw_kanban_add', arguments: { title: 'tâche MCP', description: 'créée via outil agent', boardId: b0.id } },
+    { id: 2, name: 'vcw_kanban_next', arguments: { boardId: b0.id } },
+    { id: 3, name: 'vcw_kanban_list', arguments: { boardId: b0.id, status: 'todo' } },
+  ]);
+  const addText = res[1].result.content[0].text;
+  assert.match(addText, /Tâche créée/);
+  const taskId = (addText.match(/id=([A-Za-z0-9_-]{32,})/) || [])[1];
+  assert.ok(taskId, 'id de tâche parsé: ' + addText);
+  assert.match(res[2].result.content[0].text, /Prochaine tâche/);
+  assert.match(res[3].result.content[0].text, /tâche MCP/);
+
+  const res2 = await mcpTools([
+    { id: 4, name: 'vcw_kanban_claim', arguments: { taskId, assignee: 'neo' } },
+    { id: 5, name: 'vcw_kanban_move', arguments: { taskId, status: 'done', note: 'livré par l’agent' } },
+    { id: 6, name: 'vcw_kanban_read', arguments: { taskId } },
+  ]);
+  assert.match(res2[4].result.content[0].text, /in_progress/);
+  assert.match(res2[5].result.content[0].text, /→ done/);
+  const readText = res2[6].result.content[0].text;
+  assert.match(readText, /statut: done/);
+  assert.match(readText, /livré par l’agent/);
+
+  // le fichier est partagé : l'API web voit la tâche done
+  const viaApi = await api('GET', `/api/kanban/tasks/${taskId}`);
+  assert.equal(viaApi.status, 200);
+  assert.equal(viaApi.json.task.status, 'done');
+  assert.equal(viaApi.json.task.assignee, 'neo');
+
+  // validations MCP
+  const res3 = await mcpTools([
+    { id: 7, name: 'vcw_kanban_move', arguments: { taskId, status: 'nope' } },
+    { id: 8, name: 'vcw_kanban_claim', arguments: { taskId: 'inconnu', assignee: 'neo' } },
+  ]);
+  assert.equal(res3[7].result.isError, true);
+  assert.equal(res3[8].result.isError, true);
+});
