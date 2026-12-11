@@ -943,3 +943,40 @@ constant** (HMAC-SHA256 + `crypto.timingSafeEqual`) :
   data dir + skills → reboot à vide → `POST /api/backup/restore` 200 (`restartRequired:true`) → reboot →
   sessions/cron/kanban/skills retrouvés via l'API ; restores invalides (mauvais format, name `../evil`,
   fichier `../escape`) → 400.
+
+## 24. Addendum v8 §24 — Délégation de sous-agents (`vcw_delegate`) + livraison cron → gateway
+
+### 24.1 `vcw_delegate` — outil MCP natif (façon Hermes « delegate »)
+
+- `src/mcp-tools-server.js` : `vcw_delegate { task, agent?, model?, maxTurns? }` spawn un **run vibe isolé**
+  (`spawn` args tableau, jamais de shell ; `--workdir` = tmp `vcw-delegate-*`, `-p task --output streaming
+  --max-turns N (1..100, défaut 25) --approval-policy <VIBECODEWEB_DELEGATE_APPROVAL|smart-approve>
+  --output-dir <tmp>/runs`), env **assaini** (`sanitizedChildEnv`), timeout
+  `VIBECODEWEB_DELEGATE_TIMEOUT_SEC` (défaut 300 s) puis SIGKILL, **tmp nettoyé en `finally`**.
+  Retourne la **dernière réponse assistant** (exit 0/3 = succès ; autre exit → `isError` + stderr tronqué).
+  La tâche n'est jamais logguée. Le dispatch natif de `tools/call` est passé en `await` (certains
+  natifs sont async).
+
+### 24.2 Livraison des résultats cron vers une room gateway
+
+- Champ `deliver: { platform, roomId } | null` sur les jobs cron (validé sur `POST /api/cron` et
+  `PUT /api/cron/:id` : platform `^[a-z][a-z0-9-]{0,19}$`, roomId `^[A-Za-z0-9_.:-]{1,64}$`).
+- `src/features/gateway.js` expose `ctx.gatewaySend(platform, roomId, text)` (plateforme connue +
+  configurée + roomId valide par la plateforme, sinon `false`).
+- `src/features/cron.js` enregistre un hook `vibe.onRunFinished` : à la fin d'un run de job
+  (`session.cronJobId`) avec `deliver`, la dernière réponse assistant est envoyée à la room
+  (`(run cron terminé sans réponse textuelle)` si vide). La feature cron est chargée avant gateway
+  (ordre alphabétique) mais le hook ne s'exécute qu'à runtime, quand `ctx.gatewaySend` est renseigné.
+
+### 24.3 Périmètre v8 §24
+
+- **Modifiés** : `src/mcp-tools-server.js` (`vcw_delegate` + dispatch await), `src/features/cron.js`
+  (champ `deliver` + hook), `src/features/gateway.js` (`ctx.gatewaySend`), `tests/api.v8.test.js`.
+
+### 24.4 Vérification exigée v8 §24
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 50 tests, 0 fail, dont :
+  `vcw_delegate` via le vrai pont MCP (faux binaire vibe) → « pong(sous-tâche delegate) », workdir tmp
+  nettoyé, `task` vide / `agent` invalide → `isError` ; cron `deliver:{platform:'telegram',
+  roomId:'424242'}` → run manuel → le mock Telegram reçoit `sendMessage` « pong(rappel cron) » ;
+  `deliver` invalide → 400 ; `PUT deliver:null` → livraison retirée.

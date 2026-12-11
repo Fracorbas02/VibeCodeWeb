@@ -215,6 +215,10 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
 - **Backup / restore (v8 §23)** : `GET /api/backup/export` → pièce jointe
   `vibecodeweb-backup-<date>.json` (bundle complet sans secrets) ; `POST /api/backup/restore` (body =
   bundle, ≤ 1 MiB) → `200 { ok, restored:{…}, restartRequired:true }`, 400 si bundle invalide.
+- **Délégation & livraison cron (v8 §24)** : les jobs cron acceptent `deliver:{platform, roomId}` —
+  le résultat du run est envoyé à la room gateway (telegram/discord/slack/whatsapp) à la fin du run ;
+  l'agent dispose de l'outil MCP `vcw_delegate {task, agent?, model?, maxTurns?}` pour déléguer une
+  sous-tâche à un sous-agent vibe isolé (workdir temporaire) et récupérer sa réponse finale.
 
 ## Outils personnalisés (v4)
 
