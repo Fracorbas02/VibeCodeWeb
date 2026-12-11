@@ -322,6 +322,20 @@ button.danger:hover { background: rgba(255, 107, 94, 0.16); }
 #session-search-row { display: flex; gap: 6px; align-items: center; }
 #session-search-row #session-search { flex: 1; min-width: 0; }
 #session-import-btn { cursor: pointer; flex: 0 0 auto; text-decoration: none; }
+/* indicateur discret « N résultat(s) dans M sessions » sous le champ de recherche (recherche serveur active) */
+.search-count { font-size: 11px; color: var(--fg-faint); padding: 1px 12px 4px; }
+.side-list .session-item .s-snippet {
+  max-width: 100%;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+  font-weight: 400;
+  white-space: normal;
+  word-break: break-word;
+}
 
 .side-list {
   list-style: none;

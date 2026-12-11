@@ -130,6 +130,9 @@ const state = {
   connectors: [],        // GET /api/mistral/connectors
   sessions: [],
   sessionFilter: '',
+  sessionSearch: null,   // résultat actif de GET /api/sessions/search {q,totalSessions,hits} (null = filtre local)
+  searchTimer: 0,        // debounce de la recherche serveur (~300 ms)
+  searchSeq: 0,          // anti-course : seul le dernier GET lancé peut appliquer son résultat
   currentSessionId: null,
   currentSession: null,  // session courante complète (badges + nom de l'assistant)
   streamFor: null,
@@ -248,6 +251,9 @@ async function onLogout() {
   state.currentSessionId = null;
   state.streamFor = null;
   state.sessions = [];
+  if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = 0; }
+  state.searchSeq++;
+  state.sessionSearch = null;
   state.teams = [];
   state.projectMode = null;
   state.folded = new Set();
@@ -544,6 +550,13 @@ function projectNameOf(pid) {
 }
 
 function renderSessionList() {
+  // Recherche serveur active (q >= 2 caractères) : la liste affichée est celle des hits,
+  // sinon c'est le filtre local habituel sur state.sessions.
+  if (state.sessionSearch) {
+    renderSessionSearchResults(state.sessionSearch);
+    return;
+  }
+  renderSearchCount();
   const ul = byId('session-list');
   ul.replaceChildren();
   const q = state.sessionFilter.trim().toLowerCase();
@@ -581,9 +594,93 @@ function renderSessionList() {
   }
 }
 
+/* ---------- recherche plein texte SERVEUR des conversations (GET /api/sessions/search) ----------
+ * Complément du filtre local : dès que la saisie fait >= 2 caractères, debounce ~300 ms puis
+ * GET /api/sessions/search?q=<texte> → la liste affichée est remplacée par les hits
+ * ({ q, totalSessions, hits:[{ sessionId, title, kind, profile, projectId, ts, snippet }] },
+ * max 20). Clic sur un hit = même pattern que la liste (button.session-item + dataset.id,
+ * donc délégation onSessionListClick inchangée). < 2 caractères → retour au filtre local.
+ * 400/erreur API → on retombe sur le filtre local sans casser l'UI. */
+function renderSearchCount() {
+  const box = byId('session-search-count');
+  if (!box) return;
+  const r = state.sessionSearch;
+  if (!r) { box.hidden = true; box.textContent = ''; return; }
+  const n = Array.isArray(r.hits) ? r.hits.length : 0;
+  const total = Number(r.totalSessions) || 0;
+  box.textContent = n + ' résultat' + (n > 1 ? 's' : '') + ' dans ' + total +
+    ' session' + (total > 1 ? 's' : '');
+  box.hidden = false;
+}
+
+function renderSessionSearchResults(result) {
+  renderSearchCount();
+  const ul = byId('session-list');
+  ul.replaceChildren();
+  const hits = Array.isArray(result.hits) ? result.hits : [];
+  if (!hits.length) {
+    ul.appendChild(el('li', 'empty', 'Aucun résultat pour « ' + (result.q || '') + ' ».'));
+    return;
+  }
+  for (const h of hits) {
+    const li = el('li');
+    const btn = el('button', 'session-item' + (h.sessionId === state.currentSessionId ? ' active' : ''));
+    btn.type = 'button';
+    btn.dataset.id = h.sessionId;
+    btn.appendChild(el('span', 's-title', h.title || 'Session sans titre'));
+    const meta = el('span', 's-meta');
+    if (h.ts) meta.appendChild(el('span', 's-date', fmtRel(h.ts)));
+    if (h.kind === 'mistral') meta.appendChild(el('span', 'badge mistral', 'mistral'));
+    if (h.profile) meta.appendChild(el('span', 'badge mistral', 'profil · ' + h.profile));
+    if (h.projectId) meta.appendChild(el('span', 'badge conv-team', 'projet : ' + projectNameOf(h.projectId)));
+    btn.appendChild(meta);
+    const snip = String(h.snippet || '').replace(/\s+/g, ' ').trim();
+    if (snip) btn.appendChild(el('span', 's-snippet', snip.length > 180 ? snip.slice(0, 180) + '…' : snip));
+    li.appendChild(btn);
+    const del = el('button', 'del', '✕');
+    del.type = 'button';
+    del.dataset.id = h.sessionId;
+    del.title = 'Supprimer la session';
+    li.appendChild(del);
+    ul.appendChild(li);
+  }
+}
+
+async function runSessionSearch(q) {
+  const seq = ++state.searchSeq;
+  try {
+    const data = await api('/api/sessions/search?q=' + encodeURIComponent(q));
+    if (seq !== state.searchSeq) return; // une recherche plus récente est en cours
+    if (byId('session-search').value.trim() !== q) return; // le champ a changé entre-temps
+    state.sessionSearch = (data && Array.isArray(data.hits))
+      ? data
+      : { q, totalSessions: 0, hits: [] };
+    renderSessionList();
+  } catch (e) {
+    if (e.status === 401) return; // api() a déjà basculé sur l'écran de login
+    if (seq !== state.searchSeq) return;
+    // 400 / erreur API : on garde le filtre local, l'UI ne casse pas
+    state.sessionSearch = null;
+    renderSessionList();
+  }
+}
+
 function onSessionSearch() {
-  state.sessionFilter = byId('session-search').value;
-  renderSessionList();
+  const raw = byId('session-search').value;
+  state.sessionFilter = raw;
+  const q = raw.trim();
+  if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = 0; }
+  if (q.length >= 2) {
+    // debounce ~300 ms avant le GET serveur ; la liste affichée est remplacée par les hits
+    state.searchTimer = setTimeout(() => {
+      state.searchTimer = 0;
+      runSessionSearch(q);
+    }, 300);
+  } else {
+    state.searchSeq++; // invalide une éventuelle réponse serveur encore en vol
+    state.sessionSearch = null; // < 2 caractères : retour au filtre local habituel
+    renderSessionList();
+  }
 }
 
 /* ---------- import d'une session exportée (JSON, addendum v8 §18.2) ----------
