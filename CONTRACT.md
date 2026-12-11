@@ -1509,3 +1509,73 @@ Rapport d'audit : 0 CRITIQUE, 3 HAUTE, 14 MOYENNE, 19 BASSE. Corrections intégr
   400), B10 (meta sans homeDir), M10 (export CLI 0600), M11 (http non-loopback → exit 2).
 - Les 2 tests préexistants volontairement ajustés : sync `file://` (M2) et webhook WhatsApp
   (B5 : enable avant handshake).
+
+## 44. Addendum v8 §44 — Refonte visuelle « aurora v2 » + zéro emoji (branche v8/ui-redesign)
+
+- **Zéro emoji dans `public/`** : tous les pictographes remplacés par des symboles monochromes
+  (＋ attach, ⇩ import, ▦ dossier, ✚ outil, ◌ reasoning, ○/◉ user/assistant, ❏ doc, ≣ fichiers,
+  ◍ web, ⊙ recherche, ⇄ MCP, ▨ image). Test de garde : regex pictographes sur index.html/app.js/
+  style.css → aucun hit.
+- **Peau « aurora v2 »** : surcouche 100 % CSS ajoutée en fin de `style.css` (aucun id/classe
+  renommé, contrat §8 intact) — tokens redéfinis (fond #0c1017 + halos aurora, rayons 10/18 px,
+  ombres, anneau de focus), topbar en verre dépoli, nav en pilules avec actif ceinturé, boutons
+  primaires en dégradé Mistral avec ombre portée chaude + effet d'enfoncement au clic, champs avec
+  focus ring, panneaux/cartes en cartes élevées, sidebar avec item actif ceinturé, bulles chat
+  asymétriques (user en dégradé, assistant en panneau), composer flottant avec focus-within,
+  scrollbars fines, `color-scheme: dark`, `::selection` accentuée, modales 20 px, petites
+  animations d'apparition des vues.
+- Vérification : suite complète → **79 tests, 0 fail** (test de garde §44 inclus : aucun emoji,
+  peau présente, toujours UN SEUL `innerHTML` dans app.js).
+
+### §44 v3 — peau « from scratch » + palette de glyphes sûre (branche v8/ui-redesign)
+
+- **Glyphes « non pris » corrigés** : la machine cible ne embarque que Noto Sans (Latin),
+  Noto Sans Symbols(2), JetBrainsMono NF et Noto CJK — les pictographes avancés
+  (⟳ U+27F3, etc.) s'affichaient en boîtes. Politique : palette de symboles sûrs vérifiée
+  via `fc-list ":charset=XXXX"` (présent dans ≥ 20 polices : flèches 2190-2197/21D0-D4/21E7-E8,
+  formes géométriques 25A0-25CF, coches 2713/2715/2717, 2699, 2318, 2020/2021, 26A0).
+  Remplacements effectués : ＋→`+`, ⇩→`↓`, ▦→`▪`, ✚→`±`, ◌→`…`, ◉→`●`, ❏→`□`, ≣→`≡`,
+  ◍→`@`, ⊙→`?`, ⇄→`↔`, ▨→`▫`, ★→`◆`, ☆→`◇`, ➤→`→`, ⑂→`*`, ▣→`■`, ▤→`▲`, ⟳→`…`.
+- **Peau v3** (fin de `style.css`, surcharge la v2) inspirée Linear/Vercel/Raycast :
+  base `#0a0a0d` + halos radiaux discrets, bordures `rgba(255,255,255,0.06-0.09)`,
+  topbar 56 px floutée, sidebar 280 px façon command-palette (micro-labels capitales),
+  boutons 8 px avec `scale(0.98)` au clic, focus ring accent, bulles chat (user en dégradé
+  Mistral, assistant en texte plein), composer flottant 18 px, colonnes kanban en panneaux,
+  modales 18-20 px, scrollbars 8 px, `color-scheme: dark`. Aucun id/classe renommé.
+- Vérification : accolades CSS équilibrées, `node --check public/app.js` OK,
+  suite complète → **79 tests, 0 fail**.
+
+## 45. Addendum v8 §45 — Peau « Atelier » (branche v8/ui-redesign)
+
+- **style.css réécrit de zéro** (≈ 1 000 lignes, remplace la base v6 + surcouches « aurora v2 » et
+  v3 empilées) : jetons de design uniques, une seule famille de texte (Hanken Grotesk) + JetBrains
+  Mono, un seul accent « braise » (#ff7a2f), rayons 7–18 px, ombres douces.
+- **Navigation** : `#topbar` devient un **rail vertical d'icônes SVG inline** (Chat, Équipes, Agents,
+  Tâches, Kanban ; en bas Thème, Réglages `#settings-btn`, Déconnexion `#logout-btn`). Sur mobile
+  (≤ 680 px) le rail devient une barre d'onglets en bas. `#model-badge` déplacé en pied de sidebar.
+- **Thème clair / sombre** : `#theme-btn` → `data-theme` sur `<html>` (persisté `vcw.theme`),
+  sinon `prefers-color-scheme`. `<meta name="color-scheme" content="dark light">`.
+- **Bandeau `#banner`** → toast flottant, fermable au clic.
+- Chat : messages assistant en texte libre + avatar, messages utilisateur en bulle à droite ;
+  flux de pensée en puces ; modales unifiées (sélecteurs `[id$="-modal…"]`) ; kanban à pastilles
+  de statut ; réglages en feuille flottante.
+- Aucun id/classe du contrat renommé ; `#agents-back` masqué (Agents est dans le rail).
+- Vérification : `node --check public/app.js`, grep croisé `byId()` ↔ index.html (0 absent),
+  suite complète → **79 tests, 0 fail** (test §44 : marqueur de peau mis à jour).
+
+## 46. Addendum v8 §46 — Apparence des agents (couleur + image de profil)
+
+- **Backend (`src/features/profiles.js`)** : `profile.toml` gagne `color` (`#rrggbb` ou vide, normalisé
+  en minuscules, conservé par les PUT partiels et l'auto-sync agent→profil) ; exposé dans le profil
+  JSON + export/import. Avatar stocké en **texte** (`avatar.txt` = data URL) pour traverser tel quel
+  la sauvegarde (backup.js lit en utf8). Routes (auth + CSRF + audit via `wrap`) :
+  `PUT /api/profiles/:name/avatar {dataUrl}` (png/jpeg/webp/gif base64 ≤ 180 000 car., **signature
+  binaire vérifiée**, SVG refusé), `GET /api/profiles/:name/avatar` (octets, Content-Type validé,
+  nosniff, cache immuable via `?v=<avatarRev>`), `DELETE /api/profiles/:name/avatar`. Profil JSON :
+  `hasAvatar`, `avatarRev` (mtime).
+- **Frontend** : bloc « Apparence » dans le formulaire d'agent (aperçu, 10 pastilles + automatique +
+  couleur libre, image recadrée 256×256 côté navigateur via canvas). Couleur effective = couleur du
+  profil, sinon couleur stable dérivée du nom. Appliquée : pastille/mini-avatar de la sidebar et de la
+  liste Agents, avatar des messages, **thème de la vue chat** (accent, citations, liens, envoi —
+  variables CSS posées par CSSOM, CSP inchangée), avatar + nom des membres dans les salles d'équipe.
+- Vérification : 80 tests, 0 fail (nouveau test d'intégration §46).

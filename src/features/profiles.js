@@ -24,6 +24,13 @@
  *   GET    /api/profiles/:name/export    → JSON du profil (manifeste exportable)
  *   POST   /api/profiles/import          → body { profile:{…} } → 201 { profile }
  *   GET    /api/skills                   → { skills:[{name,description,path,scope}] } (~/.vibe/skills, ~/.agents/skills)
+ *   PUT    /api/profiles/:name/avatar    → body {dataUrl} (png/jpeg/webp/gif base64, <= 180 000 car.) → { profile }
+ *   GET    /api/profiles/:name/avatar    → octets de l'image (Content-Type validé) ; 404 si aucun
+ *   DELETE /api/profiles/:name/avatar    → { profile }
+ *
+ * Apparence (v8 §46) : profile.toml gagne `color` (#rrggbb, couleur de l'agent dans l'UI) ; l'avatar
+ * est stocké en TEXTE (avatar.txt = data URL) pour traverser tel quel la sauvegarde/restauration
+ * (backup.js lit les fichiers de profil en utf8). Le profil JSON expose hasAvatar + avatarRev (mtime).
  *
  * Sécurité : name ^[A-Za-z0-9_-]{1,64}$ (RE_ID), realpath + contrôle de préfixe, écritures
  * atomiques tmp+rename mode 0600, aucune exécution de shell string, secrets jamais loggés.
@@ -113,7 +120,31 @@ const PROFILE_KEYS = {
   mistral_agent_id: 'mistralAgentId',
   skills: 'skills',
   tools: 'tools',
+  color: 'color',
 };
+
+/* ---------- apparence (§46) : couleur + avatar ---------- */
+const RE_COLOR = /^#[0-9a-fA-F]{6}$/;
+const AVATAR_FILE = 'avatar.txt';
+const AVATAR_MAX = 180_000; // < MAX.fileContent de backup.js (200 000) → l'avatar est sauvegardé
+const RE_DATA_URL = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/;
+
+/** Décode et valide une data URL d'avatar (type déclaré ET signature binaire). Pas de SVG. */
+function decodeAvatar(dataUrl) {
+  if (typeof dataUrl !== 'string' || dataUrl.length > AVATAR_MAX) return null;
+  const m = RE_DATA_URL.exec(dataUrl);
+  if (!m) return null;
+  const mime = m[1];
+  const buf = Buffer.from(m[2], 'base64');
+  if (buf.length < 12) return null;
+  const sig = {
+    'image/png': buf[0] === 0x89 && buf.toString('latin1', 1, 4) === 'PNG',
+    'image/jpeg': buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff,
+    'image/gif': buf.toString('latin1', 0, 4) === 'GIF8',
+    'image/webp': buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP',
+  };
+  return sig[mime] ? { mime, buf } : null;
+}
 
 function tomlToProfile(name, doc, dir) {
   const p = { name, path: dir };
@@ -121,6 +152,7 @@ function tomlToProfile(name, doc, dir) {
     if (doc[tk] !== undefined) p[jk] = doc[tk];
   }
   p.kind = p.kind || 'vibe';
+  if (typeof p.color !== 'string' || !RE_COLOR.test(p.color)) p.color = '';
   p.skills = Array.isArray(p.skills) ? p.skills.map(String) : [];
   p.tools = Array.isArray(p.tools) ? p.tools.map(String) : [];
   return p;
@@ -136,6 +168,7 @@ function profileToToml(p) {
     mistral_agent_id: p.mistralAgentId || '',
     skills: p.skills || [],
     tools: p.tools || [],
+    color: p.color || '',
   });
 }
 
@@ -162,6 +195,12 @@ function readProfile(ctx, name) {
   const vd = vibeDirs(ctx);
   p.hasVibeAgent = fs.existsSync(path.join(vd.agents, `${name}.toml`));
   p.hasVibePrompt = fs.existsSync(path.join(vd.prompts, `${name}.md`));
+  p.hasAvatar = false;
+  p.avatarRev = 0;
+  try {
+    const st = fs.statSync(path.join(dir, AVATAR_FILE));
+    if (st.isFile() && st.size > 0) { p.hasAvatar = true; p.avatarRev = Math.floor(st.mtimeMs); }
+  } catch { /* pas d'avatar */ }
   return p;
 }
 
@@ -247,6 +286,11 @@ async function removeVibeSync(ctx, name) {
 }
 
 async function writeProfile(ctx, p) {
+  if (p.color === undefined) {
+    let cur = '';
+    try { if (profileDir(ctx, p.name)) cur = readProfile(ctx, p.name).color || ''; } catch { /* nouveau profil */ }
+    p = { ...p, color: cur };
+  }
   const root = profilesRoot(ctx);
   const dir = path.join(root, p.name);
   fs.mkdirSync(path.join(dir, 'memory'), { recursive: true });
@@ -361,6 +405,12 @@ function validateProfilePayload(body, { partial = false } = {}) {
   strField('soul', MAX.soul, 'soul (SOUL.md)');
   strField('memory', MAX.memory, 'memory (MEMORY.md)');
   strField('user', MAX.user, 'user (USER.md)');
+  if (body.color !== undefined) {
+    if (body.color !== '' && body.color !== null && (typeof body.color !== 'string' || !RE_COLOR.test(body.color))) {
+      throw new HttpError(400, 'bad_request', 'color invalide (attendu #rrggbb ou vide)');
+    }
+    out.color = body.color ? body.color.toLowerCase() : '';
+  }
   if (body.kind !== undefined) {
     if (!KINDS.includes(body.kind)) throw new HttpError(400, 'bad_request', `kind invalide (${KINDS.join('|')})`);
     out.kind = body.kind;
@@ -551,6 +601,7 @@ export function register(ctx) {
       mistralAgentId: v.mistralAgentId || '',
       skills: v.skills || [],
       tools: v.tools || [],
+      color: v.color || '',
       soul: v.soul || '',
       memory: v.memory || '',
       user: v.user || '',
@@ -577,6 +628,7 @@ export function register(ctx) {
       mistralAgentId: v.mistralAgentId || '',
       skills: v.skills || [],
       tools: v.tools || [],
+      color: v.color || '',
       soul: v.soul || '',
       memory: v.memory || '',
       user: v.user || '',
@@ -607,6 +659,7 @@ export function register(ctx) {
       mistralAgentId: v.mistralAgentId !== undefined ? v.mistralAgentId : (current.mistralAgentId || ''),
       skills: v.skills !== undefined ? v.skills : (current.skills || []),
       tools: v.tools !== undefined ? v.tools : (current.tools || []),
+      color: v.color !== undefined ? v.color : (current.color || ''),
       soul: v.soul !== undefined ? v.soul : (current.soul || ''),
       memory: v.memory !== undefined ? v.memory : (current.memory || ''),
       user: v.user !== undefined ? v.user : (current.user || ''),
@@ -636,6 +689,48 @@ export function register(ctx) {
     sendJson(res, 201, { session });
   }));
 
+  // §46 — avatar : PUT (data URL validée) / GET (octets) / DELETE
+  app.put('/api/profiles/:name/avatar', wrap(ctx, 'PUT', '/api/profiles/:name/avatar', async (c) => {
+    const { res, body, ip } = c;
+    const name = c.params.name;
+    const dir = profileDir(ctx, name);
+    if (!dir) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
+    const dataUrl = body && typeof body.dataUrl === 'string' ? body.dataUrl.trim() : '';
+    if (!decodeAvatar(dataUrl)) {
+      throw new HttpError(400, 'bad_request', `image invalide (png/jpeg/webp/gif en base64, <= ${AVATAR_MAX} car.)`);
+    }
+    await writeAtomic(path.join(dir, AVATAR_FILE), dataUrl);
+    auditCall(ctx, ip, 'profile.avatar.set', name, `chars:${dataUrl.length}`);
+    sendJson(res, 200, { profile: readProfile(ctx, name) });
+  }));
+
+  app.get('/api/profiles/:name/avatar', wrap(ctx, 'GET', '/api/profiles/:name/avatar', async (c) => {
+    const { res } = c;
+    const dir = profileDir(ctx, c.params.name);
+    if (!dir) throw new HttpError(404, 'not_found', 'profil introuvable');
+    const img = decodeAvatar(readFileSafe(path.join(dir, AVATAR_FILE)).trim());
+    if (!img) throw new HttpError(404, 'not_found', 'aucun avatar');
+    res.writeHead(200, {
+      'Content-Type': img.mime,
+      'Content-Length': img.buf.length,
+      // l'URL porte ?v=<avatarRev> : cache long sans risque de périmé
+      'Cache-Control': 'private, max-age=31536000, immutable',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': 'inline',
+    });
+    res.end(img.buf);
+  }));
+
+  app.delete('/api/profiles/:name/avatar', wrap(ctx, 'DELETE', '/api/profiles/:name/avatar', async (c) => {
+    const { res, ip } = c;
+    const name = c.params.name;
+    const dir = profileDir(ctx, name);
+    if (!dir) throw new HttpError(404, 'not_found', `profil « ${name} » introuvable`);
+    try { fs.rmSync(path.join(dir, AVATAR_FILE), { force: true }); } catch { /* déjà absent */ }
+    auditCall(ctx, ip, 'profile.avatar.delete', name, 'ok');
+    sendJson(res, 200, { profile: readProfile(ctx, name) });
+  }));
+
   // GET /api/profiles/:name/export → manifeste JSON exportable
   app.get('/api/profiles/:name/export', wrap(ctx, 'GET', '/api/profiles/:name/export', async (c) => {
     const p = readProfile(ctx, c.params.name);
@@ -651,6 +746,7 @@ export function register(ctx) {
         mistralAgentId: p.mistralAgentId || '',
         skills: p.skills || p.skillsManifest || [],
         tools: p.tools || [],
+        color: p.color || '',
         soul: p.soul || '',
         memory: p.memory || '',
         user: p.user || '',

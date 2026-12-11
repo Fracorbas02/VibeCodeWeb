@@ -251,3 +251,18 @@ test('UI §42 : index.html — overlay flottant + nav + catégories, ids du cont
   const occurrences = appJs.match(/\.innerHTML\s*=/g) || [];
   assert.equal(occurrences.length, 1, 'toujours UN SEUL innerHTML dans app.js');
 });
+
+/* ---------- v8 §44/§45 : peau « Atelier » (remplace aurora v2) + zéro emoji dans l'UI ---------- */
+
+test('UI §44 : aucun pictographe/emoji dans public/ (symboles monochromes uniquement) + peau §44 présente', () => {
+  const picto = /[\u{1F000}-\u{1FAFF}\u{1F1E6}-\u{1F1FF}]/u;
+  for (const f of ['index.html', 'app.js', 'style.css']) {
+    const s = fs.readFileSync(new URL('../public/' + f, import.meta.url), 'utf8');
+    assert.ok(!picto.test(s), `aucun emoji dans public/${f}`);
+  }
+  const css = fs.readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+  assert.ok(css.includes('peau « Atelier »'), 'peau §45 présente dans style.css');
+  // contrat : un seul innerHTML toujours
+  const appJs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.equal((appJs.match(/\.innerHTML\s*=/g) || []).length, 1);
+});
