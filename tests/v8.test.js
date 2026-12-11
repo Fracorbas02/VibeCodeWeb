@@ -17,6 +17,13 @@ test('sanitizedChildEnv retire aussi TELEGRAM_BOT_TOKEN des process fils (CWE-52
   delete process.env.TELEGRAM_BOT_TOKEN;
 });
 
+test('sanitizedChildEnv retire aussi DISCORD_BOT_TOKEN des process fils (CWE-526)', () => {
+  process.env.DISCORD_BOT_TOKEN = 'dc-secret-de-test';
+  const e = sanitizedChildEnv();
+  assert.equal(e.DISCORD_BOT_TOKEN, undefined);
+  delete process.env.DISCORD_BOT_TOKEN;
+});
+
 /* ---------- cron : parseCronField / parseCronExpr ---------- */
 
 test('parseCronField : "*", pas, plages, listes, noms', () => {

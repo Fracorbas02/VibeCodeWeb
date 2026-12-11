@@ -25,6 +25,42 @@ let tgServer; // mock de l'API Telegram
 let tgPort;
 const tgQueue = []; // updates en attente côté mock getUpdates
 const tgSent = []; // sendMessage reçus côté mock
+let dcServer; // mock de l'API Discord
+let dcPort;
+const dcQueue = []; // messages en attente côté mock GET messages
+const dcSent = []; // POST messages reçus côté mock
+const DC_TOKEN = 'dc-bot-token-456';
+const DC_CHANNEL = '555000111222333444';
+
+function startDiscordMock() {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://localhost');
+      const parts = u.pathname.split('/').filter(Boolean);
+      const json = (obj, status = 200) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.method === 'GET' && parts[0] === 'users' && parts[1] === '@me') {
+        return json({ id: 'bot-1', username: 'vcw-bot' });
+      }
+      if (req.method === 'GET' && parts[0] === 'channels' && parts[2] === 'messages') {
+        return json(dcQueue.splice(0, dcQueue.length));
+      }
+      if (req.method === 'POST' && parts[0] === 'channels' && parts[2] === 'messages') {
+        let b = '';
+        req.on('data', (c) => { b += c; });
+        req.on('end', () => {
+          try { dcSent.push(JSON.parse(b)); } catch { /* ignore */ }
+          json({ id: '999', content: b });
+        });
+        return;
+      }
+      json({ message: 'not found' }, 404);
+    });
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+}
 
 function startTgMock() {
   return new Promise((resolve) => {
@@ -100,6 +136,9 @@ test.before(async () => {
   // mock de l'API Telegram (getUpdates / sendMessage)
   tgServer = await startTgMock();
   tgPort = tgServer.address().port;
+  // mock de l'API Discord (users/@me, channels/<id>/messages GET/POST)
+  dcServer = await startDiscordMock();
+  dcPort = dcServer.address().port;
   server = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
     env: {
@@ -116,6 +155,9 @@ test.before(async () => {
       VIBECODEWEB_VIBE_MODE: 'headless',
       TELEGRAM_BOT_TOKEN: TG_TOKEN,
       VIBECODEWEB_TELEGRAM_API_BASE: `http://127.0.0.1:${tgPort}`,
+      DISCORD_BOT_TOKEN: DC_TOKEN,
+      VIBECODEWEB_DISCORD_API_BASE: `http://127.0.0.1:${dcPort}`,
+      VIBECODEWEB_DISCORD_CHANNELS: DC_CHANNEL,
       VIBECODEWEB_GATEWAY_POLL_SEC: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -130,6 +172,7 @@ test.before(async () => {
 test.after(() => {
   try { server.kill('SIGTERM'); } catch { /* ignore */ }
   try { tgServer.close(); } catch { /* ignore */ }
+  try { dcServer.close(); } catch { /* ignore */ }
   if (!process.env.VCW_KEEP_TMP) {
     try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
   } else {
@@ -633,4 +676,62 @@ test('pont MCP : vcw_kanban_add/next/claim/move/read/list — l’agent pilote l
   ]);
   assert.equal(res3[7].result.isError, true);
   assert.equal(res3[8].result.isError, true);
+});
+
+/* ---------- v8 §20 : gateway Discord (REST polling) ---------- */
+
+test('gateway Discord : polling REST → run vibe → POST /messages, mapping persisté, bots ignorés, audit sans token', async () => {
+  const st = await api('GET', '/api/gateway/status');
+  assert.equal(st.status, 200);
+  assert.equal(st.json.telegram.configured, true);
+  assert.equal(st.json.discord.configured, true);
+  assert.equal(st.json.discord.enabled, false);
+
+  const on = await api('POST', '/api/gateway/discord/toggle', { enabled: true });
+  assert.equal(on.status, 200);
+  assert.equal(on.json.discord.enabled, true);
+
+  // un message utilisateur arrive côté mock
+  dcQueue.push({
+    id: '900000000000000001',
+    channel_id: DC_CHANNEL,
+    content: 'salut discord',
+    author: { id: 'u1', username: 'T', bot: false },
+  });
+
+  const deadline = Date.now() + 20_000;
+  while (dcSent.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(dcSent.length >= 1, 'le mock Discord a reçu un POST /messages');
+  assert.match(String(dcSent[0].content), /pong\(salut discord\)/);
+
+  // mapping salon → session
+  const chats = await api('GET', '/api/gateway/discord/chats');
+  const chat = chats.json.chats.find((c) => c.chatId === DC_CHANNEL);
+  assert.ok(chat, 'salon mappé');
+  const sess = await api('GET', `/api/sessions/${chat.sessionId}`);
+  assert.equal(sess.status, 200);
+  assert.ok(sess.json.session.title.startsWith('discord:'));
+  assert.ok(sess.json.session.entries.length >= 1);
+
+  // un message de bot est ignoré (aucun nouveau POST)
+  dcQueue.push({
+    id: '900000000000000002',
+    channel_id: DC_CHANNEL,
+    content: 'msg de bot',
+    author: { id: 'bot-1', username: 'vcw-bot', bot: true },
+  });
+  await new Promise((r) => setTimeout(r, 2500)); // laisser passer ~2 ticks de poll
+  assert.ok(!dcSent.some((s) => /msg de bot/.test(String(s.content))), 'message de bot ignoré');
+
+  // audit sans token Discord
+  const raw = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(!raw.includes(DC_TOKEN), 'le token Discord ne doit jamais être loggué');
+
+  // route générique : plateforme inconnue → 404 ; test manuel ; unlink
+  assert.equal((await api('POST', '/api/gateway/slack/toggle', { enabled: true })).status, 404);
+  const t = await api('POST', '/api/gateway/discord/test', { chatId: '777888999000111222', text: 'ping dc' });
+  assert.equal(t.status, 202);
+  assert.equal((await api('DELETE', `/api/gateway/discord/chats/${DC_CHANNEL}`)).status, 200);
+  const after = await api('GET', '/api/gateway/discord/chats');
+  assert.equal(after.json.chats.find((c) => c.chatId === DC_CHANNEL), undefined);
 });
