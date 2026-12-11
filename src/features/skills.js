@@ -7,6 +7,10 @@
  *
  *   POST   /api/skills          → 201 { skill }   body { name, description?, content }
  *                                 (409 si une skill du même nom existe déjà ; name ^[a-z0-9][a-z0-9-]{0,63}$)
+ *   POST   /api/skills/sync     → 201 { synced, skipped, names }  body { url } — clone --depth 1
+ *                                 (https: ou file:, pas de credentials) d'un dépôt de skills façon
+ *                                 « hermes skills sync » ; les skills trouvées sont copiées dans
+ *                                 ~/.vibe/skills/ (noms existants jamais écrasés)
  *   GET    /api/skills/:name    → { skill:{ name, description, path, scope, content, mtime, writable } }
  *   PUT    /api/skills/:name    → 200 { skill }   body { description?, content? } (403 si scope non inscriptible)
  *   DELETE /api/skills/:name    → { ok:true }     (403 si scope non inscriptible ; supprime le dossier)
@@ -16,8 +20,11 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { HttpError, wrap, auditCall, sendJson, vibeHome } from './mcp.js';
+import { sanitizedChildEnv } from '../core/config.js';
 import {
   RE_SKILL_NAME,
   MAX_SKILL_DESC,
@@ -92,8 +99,104 @@ function writeSkillFile(file, text) {
   }
 }
 
+/* ================= Sync depuis un dépôt git (façon « hermes skills sync ») ================= */
+
+// git clone --depth 1 (args en tableau, jamais de shell) dans un tmp, timeout 90 s, env assaini
+function gitClone(url, dest, timeoutMs = 90_000) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('git', ['clone', '--depth', '1', url, dest], { env: sanitizedChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      resolve({ code: -1, stderr: String(e.message).slice(0, 200) });
+      return;
+    }
+    let err = '';
+    child.stdout.on('data', () => {});
+    child.stderr.on('data', (c) => { if (err.length < 4000) err += c.toString('utf8'); });
+    const killer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, timeoutMs);
+    if (typeof killer.unref === 'function') killer.unref();
+    child.on('error', (e) => { clearTimeout(killer); resolve({ code: -1, stderr: String(e.message).slice(0, 200) }); });
+    child.on('close', (code) => { clearTimeout(killer); resolve({ code: code === null ? -1 : code, stderr: err }); });
+  });
+}
+
+// Scanne un repo cloné : <repo>/SKILL.md, <repo>/<name>/SKILL.md, <repo>/skills/<name>/SKILL.md
+function scanSkillDirs(repoDir) {
+  const out = [];
+  if (fs.existsSync(path.join(repoDir, 'SKILL.md'))) out.push({ name: path.basename(repoDir), dir: repoDir });
+  let subs = [];
+  try { subs = fs.readdirSync(repoDir); } catch { return out; }
+  for (const sub of subs) {
+    if (sub === '.git' || sub === 'skills' || sub.startsWith('.')) continue;
+    const d = path.join(repoDir, sub);
+    try {
+      if (!fs.statSync(d).isDirectory()) continue;
+      if (fs.existsSync(path.join(d, 'SKILL.md'))) out.push({ name: sub, dir: d });
+    } catch { continue; }
+  }
+  // convention <repo>/skills/<name>/SKILL.md
+  const skillsDir = path.join(repoDir, 'skills');
+  try {
+    for (const s2 of fs.readdirSync(skillsDir)) {
+      const d2 = path.join(skillsDir, s2);
+      try {
+        if (fs.statSync(d2).isDirectory() && fs.existsSync(path.join(d2, 'SKILL.md'))) out.push({ name: s2, dir: d2 });
+      } catch { continue; }
+    }
+  } catch { /* pas de dossier skills/ à la racine */ }
+  return out;
+}
+
 export function register(ctx) {
   const listBase = () => skillsBases()[0]; // base inscriptible
+
+  // POST /api/skills/sync — clone un dépôt de skills (https: ou file:) et copie les skills
+  // trouvées dans ~/.vibe/skills/ (les noms existants sont sautés, jamais écrasés)
+  ctx.app.post('/api/skills/sync', wrap(ctx, 'POST', '/api/skills/sync', async (c) => {
+    const body = c.body || {};
+    if (typeof body !== 'object' || Array.isArray(body)) {
+      throw new HttpError(400, 'bad_request', 'corps JSON objet requis');
+    }
+    const url = typeof body.url === 'string' ? body.url.trim() : '';
+    let u;
+    try { u = new URL(url); } catch { throw new HttpError(400, 'bad_request', 'url invalide'); }
+    if (u.protocol !== 'https:' && u.protocol !== 'file:') {
+      throw new HttpError(400, 'bad_request', 'url non autorisée (https: ou file: attendu — pas de credentials dans l’URL)');
+    }
+    if (u.username || u.password) throw new HttpError(400, 'bad_request', 'identifiants dans l’URL interdits');
+    if (u.protocol === 'https:' && !u.hostname) throw new HttpError(400, 'bad_request', 'host requis');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-skill-sync-'));
+    try {
+      const r = await gitClone(url, tmp);
+      if (r.code !== 0) {
+        throw new HttpError(502, 'sync_failed', `git clone a échoué (exit ${r.code})`);
+      }
+      const found = scanSkillDirs(tmp);
+      const root = baseRoot(listBase());
+      const names = [];
+      let skipped = 0;
+      for (const { name, dir } of found) {
+        if (validateSkillName(name)) { skipped++; continue; }
+        const dest = path.join(root, name);
+        if (fs.existsSync(dest)) { skipped++; continue; } // jamais d'écrasement
+        fs.cpSync(dir, dest, { recursive: true });
+        // contrôle realpath : la destination copiée doit rester sous la racine skills
+        const real = fs.realpathSync(dest);
+        if (real !== root && !real.startsWith(root + path.sep)) {
+          fs.rmSync(real, { recursive: true, force: true });
+          skipped++;
+          continue;
+        }
+        names.push(name);
+      }
+      // audit : host uniquement (l'URL peut contenir des infos sensibles)
+      auditCall(ctx, c.ip, 'skill.sync', u.host || u.protocol, `synced:${names.length},skipped:${skipped}`);
+      sendJson(c.res, 201, { synced: names.length, skipped, names: names.sort() });
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }));
 
   // POST /api/skills — crée ~/.vibe/skills/<name>/SKILL.md
   ctx.app.post('/api/skills', wrap(ctx, 'POST', '/api/skills', async (c) => {

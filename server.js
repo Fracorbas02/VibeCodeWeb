@@ -405,6 +405,89 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
   sendJson(res, 201, { session });
 });
 
+// addendum v8 §18.2 — import d'une session exportée (GET /api/sessions/:id/export?format=json)
+// body = export complet { exportedAt, session } ou session nue. Nouvel id, vibeSessionId remis à
+// zéro (la session repart à neuf côté vibe), workdir revalidé contre allowedDirs, entries plafonnés.
+api('POST', '/api/sessions/import', ({ res, body, ip }) => {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return httpError(res, 400, 'bad_request', 'corps JSON objet requis');
+  }
+  const raw = body.session && typeof body.session === 'object' && !Array.isArray(body.session) ? body.session : body;
+  const kind = raw.kind === undefined ? 'vibe' : raw.kind;
+  if (kind !== 'vibe' && kind !== 'mistral') {
+    return httpError(res, 400, 'bad_request', "kind invalide (attendu 'vibe' | 'mistral')");
+  }
+  // workdir : repris de l'export mais REVALIDÉ (l'export peut venir d'ailleurs)
+  const w = raw.workdir ? checkWorkdir(raw.workdir) : { real: config.homeDir };
+  if (w.error) return httpError(res, 400, 'bad_request', `workdir de l'export: ${w.error}`);
+  const eff = effectiveDefaults();
+  let agentName = typeof raw.agent === 'string' && raw.agent.trim() ? raw.agent.trim() : '';
+  if (agentName && !ID_RE.test(agentName)) {
+    return httpError(res, 400, 'bad_request', 'agent invalide (attendu ^[A-Za-z0-9_-]{1,64}$)');
+  }
+  if (!agentName && eff.defaultProfile && kind === 'vibe') agentName = eff.defaultProfile;
+  let profileName = typeof raw.profile === 'string' && raw.profile.trim() ? raw.profile.trim() : '';
+  if (profileName) {
+    if (!ID_RE.test(profileName)) return httpError(res, 400, 'bad_request', 'profile invalide');
+    if (!fs.existsSync(path.join(config.homeDir, 'profiles', profileName, 'profile.toml'))) {
+      return httpError(res, 400, 'bad_request', `profil « ${profileName} » inconnu sur ce serveur`);
+    }
+  }
+  let projectId = typeof raw.projectId === 'string' && raw.projectId.trim() ? raw.projectId.trim() : '';
+  if (projectId) {
+    if (!ID_RE.test(projectId)) return httpError(res, 400, 'bad_request', 'projectId invalide');
+    if (!store.getProject(projectId)) return httpError(res, 400, 'bad_request', `projet « ${projectId} » inconnu sur ce serveur`);
+  }
+  if (raw.approvalPolicy !== undefined && raw.approvalPolicy !== null && !APPROVAL_POLICIES.includes(raw.approvalPolicy)) {
+    return httpError(res, 400, 'bad_request', `approvalPolicy invalide (${APPROVAL_POLICIES.join('|')})`);
+  }
+  let mistralAgentId = null;
+  if (kind === 'mistral') {
+    if (typeof raw.mistralAgentId !== 'string' || !RE_MISTRAL_AGENT_ID.test(raw.mistralAgentId)) {
+      return httpError(res, 400, 'bad_request', 'mistralAgentId invalide (attendu ^ag_[A-Za-z0-9_-]+$)');
+    }
+    mistralAgentId = raw.mistralAgentId;
+  }
+  // entries : objets uniquement, plafonnés (count + taille totale sérialisée)
+  let entries = [];
+  if (raw.entries !== undefined) {
+    if (!Array.isArray(raw.entries)) return httpError(res, 400, 'bad_request', 'entries doit être un tableau');
+    if (raw.entries.length > 5000) return httpError(res, 400, 'bad_request', 'trop d\'entries (> 5000)');
+    let total = 0;
+    for (const e of raw.entries) {
+      if (!e || typeof e !== 'object' || Array.isArray(e)) {
+        return httpError(res, 400, 'bad_request', 'chaque entry doit être un objet JSON');
+      }
+      total += JSON.stringify(e).length;
+      if (total > 2_000_000) return httpError(res, 400, 'bad_request', 'entries trop volumineuses (> 2 Mo sérialisées)');
+      entries.push(e);
+    }
+  }
+  const now = new Date().toISOString();
+  const session = {
+    id: crypto.randomUUID(), // nouvel id : jamais de collision avec une session existante
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 200) : null,
+    workdir: w.real,
+    model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim().slice(0, 100) : eff.defaultModel,
+    agent: kind === 'mistral' ? '' : agentName,
+    profile: kind === 'vibe' ? profileName || null : null,
+    projectId: kind === 'vibe' ? projectId || null : null,
+    promptId: kind === 'vibe' && typeof raw.promptId === 'string' && ID_RE.test(raw.promptId) ? raw.promptId : null,
+    mode: kind === 'vibe' && ['default', 'agent', 'team'].includes(raw.mode) ? raw.mode : null,
+    approvalPolicy: raw.approvalPolicy || eff.defaultApprovalPolicy,
+    kind,
+    mistralAgentId,
+    vibeSessionId: null, // la session repart à neuf côté vibe
+    createdAt: now,
+    updatedAt: now,
+    activeRunId: null,
+    entries,
+  };
+  store.insertSession(session);
+  audit(ip, 'session.import', session.id, `kind:${kind},entries:${entries.length}`);
+  sendJson(res, 201, { session });
+});
+
 api('GET', '/api/sessions/:id', ({ res, params }) => {
   const s = getSessionOrError(params, res);
   if (!s) return;

@@ -17,6 +17,7 @@ export function sanitizedChildEnv() {
   delete e.VIBECODEWEB_TOKEN;
   delete e.MISTRAL_API_KEY; // VULN-03 — la clé du compte Mistral ne quitte jamais le serveur
   delete e.VIBECODEWEB_MISTRAL_API_KEY;
+  delete e.TELEGRAM_BOT_TOKEN; // addendum v8 §18 — gateway Telegram : le token bot ne fuite jamais dans un process fils
   return e;
 }
 

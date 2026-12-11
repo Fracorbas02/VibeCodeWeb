@@ -8,6 +8,14 @@ import assert from 'node:assert/strict';
 import { parseCronExpr, parseCronField, parseSchedule, nextRunAfter, nextRunFor } from '../src/core/cron.js';
 import { validateSkillName, buildSkillMd, parseSkillMd, RE_SKILL_NAME } from '../src/core/skillsmd.js';
 import { searchSessions, sessionToMarkdown, entryText, entryRole } from '../src/core/search.js';
+import { sanitizedChildEnv } from '../src/core/config.js';
+
+test('sanitizedChildEnv retire aussi TELEGRAM_BOT_TOKEN des process fils (CWE-526)', () => {
+  process.env.TELEGRAM_BOT_TOKEN = 'bot-secret-de-test';
+  const e = sanitizedChildEnv();
+  assert.equal(e.TELEGRAM_BOT_TOKEN, undefined);
+  delete process.env.TELEGRAM_BOT_TOKEN;
+});
 
 /* ---------- cron : parseCronField / parseCronExpr ---------- */
 

@@ -5,8 +5,9 @@
 // Lancer : npm test (node --test tests/)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,10 +16,44 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = 18923;
 const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'T'.repeat(32);
+const TG_TOKEN = 'test-bot-token-123';
 
 let base; // répertoire temporaire racine
 let server; // process fils server.js
 let vibeHomeDir;
+let tgServer; // mock de l'API Telegram
+let tgPort;
+const tgQueue = []; // updates en attente côté mock getUpdates
+const tgSent = []; // sendMessage reçus côté mock
+
+function startTgMock() {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://localhost');
+      const parts = u.pathname.split('/').filter(Boolean); // ['bot<token>', method]
+      const method = parts[1] || '';
+      if (method === 'getUpdates') {
+        const pending = tgQueue.splice(0, tgQueue.length);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: pending }));
+        return;
+      }
+      if (method === 'sendMessage') {
+        let b = '';
+        req.on('data', (c) => { b += c; });
+        req.on('end', () => {
+          try { tgSent.push(JSON.parse(b)); } catch { /* ignore */ }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: { message_id: tgSent.length } }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+}
 
 async function waitHealth(timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
@@ -51,6 +86,20 @@ test.before(async () => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-api-v8-'));
   vibeHomeDir = path.join(base, 'vibehome');
   fs.mkdirSync(vibeHomeDir, { recursive: true });
+  // faux binaire vibe headless : émet UNE entry assistant qui fait écho au prompt (-p), exit 0
+  const fakeVibe = path.join(base, 'fake-vibe');
+  fs.writeFileSync(
+    fakeVibe,
+    '#!/usr/bin/node\n' +
+      'const i = process.argv.indexOf("-p");\n' +
+      'const p = i >= 0 ? String(process.argv[i + 1]) : "";\n' +
+      'const entry = { id: "e1", sessionId: "fake-sess-1", turnId: "t1", type: "message", role: "assistant", text: "pong(" + p.slice(0, 60) + ")" };\n' +
+      'process.stdout.write(JSON.stringify(entry) + "\\n");\n',
+    { mode: 0o755 }
+  );
+  // mock de l'API Telegram (getUpdates / sendMessage)
+  tgServer = await startTgMock();
+  tgPort = tgServer.address().port;
   server = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
     env: {
@@ -63,18 +112,29 @@ test.before(async () => {
       VIBECODEWEB_ALLOWED_DIRS: base,
       VIBECODEWEB_PORT: String(PORT),
       VIBECODEWEB_HOST: '127.0.0.1',
-      VIBECODEWEB_VIBE_BIN: '/bin/true', // run headless factice (exit 0, aucune entry)
+      VIBECODEWEB_VIBE_BIN: fakeVibe,
       VIBECODEWEB_VIBE_MODE: 'headless',
+      TELEGRAM_BOT_TOKEN: TG_TOKEN,
+      VIBECODEWEB_TELEGRAM_API_BASE: `http://127.0.0.1:${tgPort}`,
+      VIBECODEWEB_GATEWAY_POLL_SEC: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  server.stderr.on('data', () => {});
+  // sortie du serveur conservée pour le debug des tests
+  const srvLog = fs.createWriteStream(path.join(base, 'server.log'));
+  server.stdout.on('data', (d) => srvLog.write(d));
+  server.stderr.on('data', (d) => srvLog.write(d));
   await waitHealth();
 });
 
 test.after(() => {
   try { server.kill('SIGTERM'); } catch { /* ignore */ }
-  try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
+  try { tgServer.close(); } catch { /* ignore */ }
+  if (!process.env.VCW_KEEP_TMP) {
+    try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
+  } else {
+    console.log('TMP conservé:', base);
+  }
 });
 
 test('health public + login (401 mauvais token, 200 bon) + meta', async () => {
@@ -301,4 +361,124 @@ test('pont MCP : vcw_cron_list / vcw_skills_list / vcw_skills_read exposés et f
   assert.match(skillsList.result.content[0].text, /mcp-skill/);
   const skillRead = res.find((r) => r.id === 5);
   assert.equal(skillRead.result.isError, true); // skill inexistante → isError
+});
+
+/* ---------- v8 §18 : import de session, sync de skills, gateway Telegram ---------- */
+
+test('import de session : roundtrip export JSON → import (nouvel id, entries conservées, recherchable)', async () => {
+  const s = await api('POST', '/api/sessions', { title: 'à exporter' });
+  assert.equal(s.status, 201);
+  const sid = s.json.session.id;
+  const m = await api('POST', `/api/sessions/${sid}/messages`, { text: 'marqueur-import' });
+  assert.equal(m.status, 202);
+  // attendre la fin du run (faux vibe ~instantané) : activeRunId à null + au moins 1 entry
+  const deadline = Date.now() + 5000;
+  let sess;
+  while (Date.now() < deadline) {
+    sess = (await api('GET', `/api/sessions/${sid}`)).json.session;
+    if (!sess.activeRunId && sess.entries.length >= 1) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(sess && sess.entries.length >= 1, 'le run factice a produit une entry');
+  assert.match(JSON.stringify(sess.entries), /pong\(marqueur-import\)/);
+
+  const ex = await api('GET', `/api/sessions/${sid}/export?format=json`);
+  assert.equal(ex.status, 200);
+  const imp = await api('POST', '/api/sessions/import', ex.json);
+  assert.equal(imp.status, 201);
+  assert.notEqual(imp.json.session.id, sid); // nouvel id
+  assert.equal(imp.json.session.entries.length, sess.entries.length);
+  assert.match(JSON.stringify(imp.json.session.entries), /pong\(marqueur-import\)/);
+  assert.equal(imp.json.session.vibeSessionId, null);
+  // la session importée est recherchable
+  const sr = await api('GET', '/api/sessions/search?q=marqueur-import');
+  assert.ok(sr.json.hits.some((h) => h.sessionId === imp.json.session.id));
+  // validations
+  assert.equal((await api('POST', '/api/sessions/import', { workdir: '/etc' })).status, 400); // hors allowedDirs
+  assert.equal((await api('POST', '/api/sessions/import', { kind: 'mistral' })).status, 400); // sans agentId
+  assert.equal((await api('POST', '/api/sessions/import', { entries: 'x' })).status, 400); // entries non tableau
+});
+
+test('skills sync : clone git local (file://) → skills copiées, doublon sauté, urls http/credentials refusées', async () => {
+  const repo = path.join(base, 'skills-repo');
+  fs.mkdirSync(path.join(repo, 'skills', 'demo-skill'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, 'skills', 'demo-skill', 'SKILL.md'),
+    '---\nname: demo-skill\ndescription: skill de demo\n---\n\n# Demo\n'
+  );
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  execFileSync('git', ['add', '-A'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init'], { cwd: repo });
+
+  const r = await api('POST', '/api/skills/sync', { url: 'file://' + repo });
+  assert.equal(r.status, 201);
+  assert.ok(r.json.names.includes('demo-skill'));
+  assert.ok(fs.existsSync(path.join(vibeHomeDir, '.vibe', 'skills', 'demo-skill', 'SKILL.md')));
+  const list = await api('GET', '/api/skills');
+  assert.ok(list.json.skills.some((s) => s.name === 'demo-skill'));
+  const detail = await api('GET', '/api/skills/demo-skill');
+  assert.match(detail.json.skill.content, /# Demo/);
+
+  // re-sync : rien de nouveau, le nom existant est sauté (jamais écrasé)
+  const r2 = await api('POST', '/api/skills/sync', { url: 'file://' + repo });
+  assert.equal(r2.status, 201);
+  assert.equal(r2.json.synced, 0);
+  assert.ok(r2.json.skipped >= 1);
+
+  // urls refusées
+  assert.equal((await api('POST', '/api/skills/sync', { url: 'http://example.com/x.git' })).status, 400);
+  assert.equal((await api('POST', '/api/skills/sync', { url: 'https://user:pass@github.com/x/y.git' })).status, 400);
+  assert.equal((await api('POST', '/api/skills/sync', { url: 'pas une url' })).status, 400);
+});
+
+test('gateway Telegram : polling → run vibe → sendMessage, mapping persisté 0600, audit sans token', async () => {
+  const st = await api('GET', '/api/gateway/status');
+  assert.equal(st.status, 200);
+  assert.equal(st.json.telegram.configured, true);
+  assert.equal(st.json.telegram.enabled, false);
+
+  const on = await api('POST', '/api/gateway/telegram/toggle', { enabled: true });
+  assert.equal(on.status, 200);
+  assert.equal(on.json.telegram.enabled, true);
+
+  // un message Telegram arrive côté mock
+  tgQueue.push({
+    update_id: 1,
+    message: { message_id: 1, date: 1, chat: { id: 424242, type: 'private', first_name: 'T' }, from: { id: 1, first_name: 'T' }, text: 'bonjour gateway' },
+  });
+
+  // attendre que le mock ait reçu un sendMessage (poll 1 s + run factice)
+  const deadline = Date.now() + 20_000;
+  while (tgSent.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(tgSent.length >= 1, 'le mock Telegram a reçu un sendMessage');
+  assert.equal(String(tgSent[0].chat_id), '424242');
+  assert.match(String(tgSent[0].text), /pong\(bonjour gateway\)/);
+
+  // mapping chat → session persisté et listé
+  const chats = await api('GET', '/api/gateway/telegram/chats');
+  const chat = chats.json.chats.find((c) => c.chatId === '424242');
+  assert.ok(chat, 'chat mappé');
+  const sess = await api('GET', `/api/sessions/${chat.sessionId}`);
+  assert.equal(sess.status, 200);
+  assert.ok(sess.json.session.title.startsWith('telegram:'));
+  assert.ok(sess.json.session.entries.length >= 1);
+
+  // persistance 0600 + audit sans token
+  assert.equal(fs.statSync(path.join(base, 'data', 'gateway.json')).mode & 0o777, 0o600);
+  const raw = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(!raw.includes(TG_TOKEN), 'le token Telegram ne doit jamais être loggué');
+
+  // unlink
+  assert.equal((await api('DELETE', '/api/gateway/telegram/chats/424242')).status, 200);
+  const after = await api('GET', '/api/gateway/telegram/chats');
+  assert.equal(after.json.chats.find((c) => c.chatId === '424242'), undefined);
+
+  // test manuel (sans Telegram) : /api/gateway/telegram/test
+  const t = await api('POST', '/api/gateway/telegram/test', { chatId: '777', text: 'ping manuel' });
+  assert.equal(t.status, 202);
+  const deadline2 = Date.now() + 10_000;
+  const sentBefore = tgSent.length;
+  while (tgSent.length === sentBefore && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(tgSent.length > sentBefore, 'sendMessage envoyé pour le message de test');
+  assert.match(String(tgSent[tgSent.length - 1].text), /pong\(ping manuel\)/);
 });
