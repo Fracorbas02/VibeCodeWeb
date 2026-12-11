@@ -24,6 +24,13 @@ test('sanitizedChildEnv retire aussi DISCORD_BOT_TOKEN des process fils (CWE-526
   delete process.env.DISCORD_BOT_TOKEN;
 });
 
+test('sanitizedChildEnv retire aussi SLACK_BOT_TOKEN des process fils (CWE-526)', () => {
+  process.env.SLACK_BOT_TOKEN = 'xoxb-secret-de-test';
+  const e = sanitizedChildEnv();
+  assert.equal(e.SLACK_BOT_TOKEN, undefined);
+  delete process.env.SLACK_BOT_TOKEN;
+});
+
 /* ---------- cron : parseCronField / parseCronExpr ---------- */
 
 test('parseCronField : "*", pas, plages, listes, noms', () => {

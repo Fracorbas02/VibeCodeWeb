@@ -837,3 +837,35 @@ assignee}` (→ in_progress + assignee), `vcw_kanban_move {taskId, status, note?
   gateway **Discord** de bout en bout (mock API Discord : poll → run vibe factice → `POST /messages`
   reçu avec « pong(salut discord) », mapping persisté, **message de bot ignoré**, audit sans token,
   `POST /api/gateway/slack/toggle` → 404) et gateway **Telegram** toujours OK (régression couverte).
+
+## 21. Addendum v8 §21 — Gateway Slack (3ᵉ plateforme)
+
+### 21.1 Plateforme `slack` dans `src/features/gateway.js`
+
+- Env : `SLACK_BOT_TOKEN` (xoxb-… ; secret jamais loggué/audité, **retiré de l'env des fils** par
+  `sanitizedChildEnv`), `VIBECODEWEB_SLACK_API_BASE` (défaut `https://slack.com/api`, mockable),
+  `VIBECODEWEB_SLACK_CHANNELS` (CSV d'ids de salons — sinon `GET /conversations.list?types=public_channel,private_channel`
+  des salons du bot, cachée 60 s).
+- Lecture : `GET /conversations.history?channel=<id>&limit=200&oldest=<ts>` — curseur `lastTs` persisté
+  (comparaison **lexicographique** des ts « 1234567890.123456 », sûre tant que la partie entière a la même
+  longueur) ; messages traités du plus ancien au plus récent ; **bots ignorés** (`bot_id`,
+  `subtype:'bot_message'`, ou `user === user_id` de `auth.test`) ; **mentions `<@U…>` et refs `<#C…|…>`
+  retirées** du texte avant le run.
+- Écriture : `POST /chat.postMessage { channel, text }` (tronqué 4000 car.), header
+  `Authorization: Bearer <token>` jamais loggué.
+- `chatId` Slack = `^[A-Za-z0-9]{1,24}$` (C…/G…/D…). `data/gateway.json` gagne `slack:{enabled,lastTs,chats}`.
+- Routes génériques inchangées (`/api/gateway/:platform/…` avec `:platform ∈ telegram|discord|slack`) ;
+  le panneau UI Réglages boucle sur les clés de `/api/gateway/status` → Slack apparaît sans changement UI.
+
+### 21.2 Périmètre v8 §21
+
+- **Modifiés** : `src/features/gateway.js` (plateforme slack), `src/core/config.js` (`sanitizedChildEnv`
+  retire `SLACK_BOT_TOKEN`), `.env.example` (3 variables), `tests/api.v8.test.js` (mock Slack + test),
+  `tests/v8.test.js` (test env Slack).
+
+### 21.3 Vérification exigée v8 §21
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 45 tests, 0 fail, dont :
+  gateway **Slack** de bout en bout (mock : `conversations.history` → run factice → `chat.postMessage`
+  reçu avec « pong(salut slack) » — mention `<@B1>` retirée —, mapping persisté, message de bot ignoré,
+  audit sans token, unlink OK) ; Telegram et Discord toujours OK.

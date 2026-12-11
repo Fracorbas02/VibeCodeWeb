@@ -19,6 +19,7 @@ export function sanitizedChildEnv() {
   delete e.VIBECODEWEB_MISTRAL_API_KEY;
   delete e.TELEGRAM_BOT_TOKEN; // addendum v8 §18 — gateway Telegram : le token bot ne fuite jamais dans un process fils
   delete e.DISCORD_BOT_TOKEN; // addendum v8 §20 — gateway Discord : idem
+  delete e.SLACK_BOT_TOKEN; // addendum v8 §21 — gateway Slack : idem
   return e;
 }
 

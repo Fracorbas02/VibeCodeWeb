@@ -31,6 +31,45 @@ const dcQueue = []; // messages en attente côté mock GET messages
 const dcSent = []; // POST messages reçus côté mock
 const DC_TOKEN = 'dc-bot-token-456';
 const DC_CHANNEL = '555000111222333444';
+let slackServer; // mock de l'API Slack
+let slackPort;
+const slackQueue = []; // messages en attente côté mock conversations.history
+const slackSent = []; // chat.postMessage reçus côté mock
+const SLACK_TOKEN = 'xoxb-test-token-789';
+const SLACK_CHANNEL = 'C0123456789AB';
+
+function startSlackMock() {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://localhost');
+      const method = u.pathname.split('/').filter(Boolean)[0] || '';
+      const json = (obj, status = 200) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (method === 'auth.test') {
+        let b = '';
+        req.on('data', (c) => { b += c; });
+        req.on('end', () => json({ ok: true, user_id: 'B1', team: 'T' }));
+        return;
+      }
+      if (req.method === 'GET' && method === 'conversations.history') {
+        return json({ ok: true, messages: slackQueue.splice(0, slackQueue.length) });
+      }
+      if (req.method === 'POST' && method === 'chat.postMessage') {
+        let b = '';
+        req.on('data', (c) => { b += c; });
+        req.on('end', () => {
+          try { slackSent.push(JSON.parse(b)); } catch { /* ignore */ }
+          json({ ok: true, ts: '1' });
+        });
+        return;
+      }
+      json({ ok: false, error: 'not found' }, 404);
+    });
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+}
 
 function startDiscordMock() {
   return new Promise((resolve) => {
@@ -139,6 +178,9 @@ test.before(async () => {
   // mock de l'API Discord (users/@me, channels/<id>/messages GET/POST)
   dcServer = await startDiscordMock();
   dcPort = dcServer.address().port;
+  // mock de l'API Slack (auth.test, conversations.history, chat.postMessage)
+  slackServer = await startSlackMock();
+  slackPort = slackServer.address().port;
   server = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
     env: {
@@ -158,6 +200,9 @@ test.before(async () => {
       DISCORD_BOT_TOKEN: DC_TOKEN,
       VIBECODEWEB_DISCORD_API_BASE: `http://127.0.0.1:${dcPort}`,
       VIBECODEWEB_DISCORD_CHANNELS: DC_CHANNEL,
+      SLACK_BOT_TOKEN: SLACK_TOKEN,
+      VIBECODEWEB_SLACK_API_BASE: `http://127.0.0.1:${slackPort}`,
+      VIBECODEWEB_SLACK_CHANNELS: SLACK_CHANNEL,
       VIBECODEWEB_GATEWAY_POLL_SEC: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -173,6 +218,7 @@ test.after(() => {
   try { server.kill('SIGTERM'); } catch { /* ignore */ }
   try { tgServer.close(); } catch { /* ignore */ }
   try { dcServer.close(); } catch { /* ignore */ }
+  try { slackServer.close(); } catch { /* ignore */ }
   if (!process.env.VCW_KEEP_TMP) {
     try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
   } else {
@@ -728,10 +774,50 @@ test('gateway Discord : polling REST → run vibe → POST /messages, mapping pe
   assert.ok(!raw.includes(DC_TOKEN), 'le token Discord ne doit jamais être loggué');
 
   // route générique : plateforme inconnue → 404 ; test manuel ; unlink
-  assert.equal((await api('POST', '/api/gateway/slack/toggle', { enabled: true })).status, 404);
+  assert.equal((await api('POST', '/api/gateway/whatsapp/toggle', { enabled: true })).status, 404);
   const t = await api('POST', '/api/gateway/discord/test', { chatId: '777888999000111222', text: 'ping dc' });
   assert.equal(t.status, 202);
   assert.equal((await api('DELETE', `/api/gateway/discord/chats/${DC_CHANNEL}`)).status, 200);
   const after = await api('GET', '/api/gateway/discord/chats');
   assert.equal(after.json.chats.find((c) => c.chatId === DC_CHANNEL), undefined);
+});
+
+/* ---------- v8 §21 : gateway Slack ---------- */
+
+test('gateway Slack : conversations.history → run vibe → chat.postMessage, mentions retirées, bots ignorés, audit sans token', async () => {
+  const st = await api('GET', '/api/gateway/status');
+  assert.equal(st.json.slack.configured, true);
+  assert.equal(st.json.slack.enabled, false);
+  const on = await api('POST', '/api/gateway/slack/toggle', { enabled: true });
+  assert.equal(on.status, 200);
+  assert.equal(on.json.slack.enabled, true);
+
+  // message utilisateur avec mention du bot <@B1>
+  slackQueue.push({ ts: '900000000000.000001', user: 'U1', text: 'salut <@B1> slack' });
+
+  const deadline = Date.now() + 20_000;
+  while (slackSent.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(slackSent.length >= 1, 'le mock Slack a reçu un chat.postMessage');
+  assert.match(String(slackSent[0].text), /pong\(salut slack\)/); // mention <@B1> retirée avant le run
+  assert.equal(String(slackSent[0].channel), SLACK_CHANNEL);
+
+  // mapping salon → session
+  const chats = await api('GET', '/api/gateway/slack/chats');
+  const chat = chats.json.chats.find((c) => c.chatId === SLACK_CHANNEL);
+  assert.ok(chat, 'salon mappé');
+  const sess = await api('GET', `/api/sessions/${chat.sessionId}`);
+  assert.equal(sess.status, 200);
+  assert.ok(sess.json.session.title.startsWith('slack:'));
+  assert.ok(sess.json.session.entries.length >= 1);
+
+  // message de bot ignoré
+  slackQueue.push({ ts: '900000000000.000002', bot_id: 'B9', text: 'msg bot' });
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.ok(!slackSent.some((s) => /msg bot/.test(String(s.text))), 'message de bot ignoré');
+
+  // audit sans token Slack
+  const raw = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(!raw.includes(SLACK_TOKEN), 'le token Slack ne doit jamais être loggué');
+
+  assert.equal((await api('DELETE', `/api/gateway/slack/chats/${SLACK_CHANNEL}`)).status, 200);
 });

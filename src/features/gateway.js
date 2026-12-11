@@ -11,6 +11,11 @@
  *              salons texte des guilds via /users/@me/guilds + /guilds/<id>/channels, cachée 60 s) ;
  *              messages lues via GET /channels/<id>/messages?after=<snowflake> (snowflakes comparés
  *              en BigInt), réponses via POST /channels/<id>/messages. Les messages de bots sont ignorés.
+ *   Slack    : SLACK_BOT_TOKEN (xoxb-…), VIBECODEWEB_SLACK_API_BASE (défaut https://slack.com/api),
+ *              VIBECODEWEB_SLACK_CHANNELS (CSV d'ids, optionnel — sinon conversations.list des salons
+ *              du bot, cachée 60 s) ; historique via GET /conversations.history?channel=<id>&oldest=<ts>
+ *              (ts comparés lexicographiquement), mentions <@U…> retirées, bots ignorés, réponses via
+ *              POST /chat.postMessage.
  *   Commun   : VIBECODEWEB_GATEWAY_POLL_SEC (défaut 5, min 1, max 3600).
  *
  * Chaque « room » (chat Telegram / salon Discord) est mappée vers une session VibeCodeWeb (créée auto
@@ -20,10 +25,11 @@
  * sessions normales : visibles/resumables/exportables dans l'UI.
  *
  * Persistance : data/gateway.json (0600, atomique) — { telegram:{enabled,lastUpdateId,chats},
- * discord:{enabled,lastMessageId,chats} }, chats = { "<roomId>": { sessionId, title, createdAt } }.
+ * discord:{enabled,lastMessageId,chats}, slack:{enabled,lastTs,chats} },
+ * chats = { "<roomId>": { sessionId, title, createdAt } }.
  * AUCUN contenu de message ni token n'est jamais loggué/audité (longueurs uniquement).
  *
- * Routes (kit mcp.js : auth + CSRF + audit), :platform ∈ telegram|discord :
+ * Routes (kit mcp.js : auth + CSRF + audit), :platform ∈ telegram|discord|slack :
  *   GET    /api/gateway/status                        → { telegram:{…}, discord:{…} }
  *   POST   /api/gateway/:platform/toggle  {enabled}   → { <platform>:{…} }  (503 si non configuré)
  *   GET    /api/gateway/:platform/chats               → { chats:[{ chatId, sessionId, title, createdAt }] }
@@ -52,24 +58,27 @@ const DC_CHANNEL_CACHE_MS = 60_000;
 /* ================= Persistance data/gateway.json (0600, atomique) ================= */
 
 function defaultState() {
-  return { enabled: false, lastUpdateId: null, lastMessageId: null, chats: {} };
+  return { enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null, chats: {} };
 }
+
+const PLATFORM_KEYS = ['telegram', 'discord', 'slack'];
 
 function createGatewayStore(ctx) {
   const file = path.join(dataDir(ctx), 'gateway.json');
-  let data = { telegram: defaultState(), discord: defaultState() };
+  let data = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
 
   function load() {
     try {
       const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (raw && typeof raw === 'object') {
-        for (const key of ['telegram', 'discord']) {
+        for (const key of PLATFORM_KEYS) {
           const p = raw[key];
           if (p && typeof p === 'object') {
             data[key] = {
               enabled: Boolean(p.enabled),
               lastUpdateId: Number.isInteger(p.lastUpdateId) ? p.lastUpdateId : null,
               lastMessageId: typeof p.lastMessageId === 'string' && /^\d+$/.test(p.lastMessageId) ? p.lastMessageId : null,
+              lastTs: typeof p.lastTs === 'string' && /^[\d.]+$/.test(p.lastTs) ? p.lastTs : null,
               chats: p.chats && typeof p.chats === 'object' && !Array.isArray(p.chats) ? p.chats : {},
             };
           }
@@ -77,7 +86,7 @@ function createGatewayStore(ctx) {
       }
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
     } catch {
-      data = { telegram: defaultState(), discord: defaultState() };
+      data = Object.fromEntries(PLATFORM_KEYS.map((k) => [k, defaultState()]));
     }
   }
 
@@ -324,9 +333,95 @@ export function register(ctx) {
     };
   })();
 
+  // --- Slack ---
+  platforms.slack = (() => {
+    const key = 'slack';
+    const token = String(process.env.SLACK_BOT_TOKEN || '');
+    const base = parseApiBase(process.env.VIBECODEWEB_SLACK_API_BASE, 'https://slack.com/api');
+    const configured = Boolean(token) && base !== null;
+    const state = () => store.data.slack;
+    const auth = { Authorization: `Bearer ${token}` };
+    let botUserId = null;
+    let channelCache = { at: 0, channels: [] };
+    const get = (p) => httpJson(`${base}${p}`, { headers: auth });
+    const post = (p, payload) => httpJson(`${base}${p}`, { method: 'POST', headers: auth, body: payload });
+
+    async function discoverChannels() {
+      const envList = String(process.env.VIBECODEWEB_SLACK_CHANNELS || '').split(',').map((s) => s.trim()).filter(Boolean);
+      if (envList.length) return envList.map((id) => ({ id, name: id }));
+      const now = Date.now();
+      if (channelCache.channels.length && now - channelCache.at < DC_CHANNEL_CACHE_MS) return channelCache.channels;
+      const out = [];
+      try {
+        const r = await get('/conversations.list?types=public_channel,private_channel&limit=200&exclude_archived=1');
+        const chans = r.json && Array.isArray(r.json.channels) ? r.json.channels : [];
+        for (const c of chans) {
+          if (c && c.id && c.is_member !== false) out.push({ id: String(c.id), name: c.name || c.id });
+        }
+      } catch (e) {
+        logger.warn('gateway slack: découverte des salons impossible:', String((e && e.message) || e).slice(0, 120));
+      }
+      channelCache = { at: now, channels: out };
+      return out;
+    }
+
+    return {
+      key,
+      configured,
+      textMax: 4000,
+      validateRoomId: (id) => /^[A-Za-z0-9]{1,24}$/.test(id), // ids Slack C…/G…/D…
+      cursor: () => state().lastTs,
+      status: () => ({ configured, enabled: state().enabled, polling: configured && state().enabled, chats: Object.keys(state().chats).length, lastTs: state().lastTs }),
+      async pollOnce(onIncoming) {
+        try {
+          if (!botUserId) {
+            const t = await post('/auth.test', {});
+            if (t.json && t.json.ok) botUserId = String(t.json.user_id || '');
+          }
+        } catch { /* réessaiera au prochain tick */ }
+        const channels = await discoverChannels();
+        let changed = false;
+        for (const ch of channels) {
+          const oldest = state().lastTs;
+          let msgs = [];
+          try {
+            const r = await get(`/conversations.history?channel=${encodeURIComponent(ch.id)}&limit=200${oldest ? `&oldest=${oldest}` : ''}`);
+            msgs = r.json && Array.isArray(r.json.messages) ? r.json.messages : [];
+          } catch (e) {
+            logger.warn('gateway slack: historique du salon', ch.id, 'illisible:', String((e && e.message) || e).slice(0, 100));
+            continue;
+          }
+          for (const m of msgs.slice().reverse()) { // du plus ancien au plus récent
+            const ts = m && m.ts ? String(m.ts) : null;
+            if (!ts) continue;
+            // ts Slack "1234567890.123456" : comparaison lexicographique sûre (partie entière de même longueur)
+            if (state().lastTs === null || ts > state().lastTs) {
+              state().lastTs = ts;
+              changed = true;
+            }
+            if (m.bot_id || m.subtype === 'bot_message') continue; // ignore tous les bots
+            if (botUserId && m.user === botUserId) continue;
+            const text = String(typeof m.text === 'string' ? m.text : '')
+              .replace(/<@[A-Za-z0-9]+>/g, '') // mentions <@U…>
+              .replace(/<#[A-Za-z0-9|]+>/g, '') // refs de salon <#C…|name>
+              .replace(/\s{2,}/g, ' ')
+              .trim();
+            if (!text) continue;
+            await onIncoming({ roomId: ch.id, text: text.slice(0, MAX_IN_TEXT), label: ch.name || ch.id, command: null });
+          }
+        }
+        if (changed) store.persist();
+      },
+      async sendReply(roomId, text) {
+        const r = await post('/chat.postMessage', { channel: roomId, text: String(text).slice(0, 4000) });
+        if (!r.json || r.json.ok !== true) logger.warn('gateway slack: chat.postMessage a échoué (status HTTP', r.status + ')');
+      },
+    };
+  })();
+
   const platformOrThrow = (raw) => {
     const pf = platforms[String(raw || '')];
-    if (!pf) throw new HttpError(404, 'not_found', 'plateforme inconnue (telegram|discord)');
+    if (!pf) throw new HttpError(404, 'not_found', 'plateforme inconnue (telegram|discord|slack)');
     return pf;
   };
 
