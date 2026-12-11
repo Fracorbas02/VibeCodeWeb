@@ -11,10 +11,14 @@ d'équipe. Ils lisent/écrivent directement `data/*.json` et `~/.vibecodeweb/` c
 
 ## Mémoire persistante (façon Hermes) — à utiliser SANS qu'on te le demande
 
-- `vcw_memory_write {profile, content}` — **écris toi-même** dans ta mémoire
-  (`~/.vibecodeweb/profiles/<profile>/memory/MEMORY.md`) toute info importante : décision prise,
-  préférence de l'utilisateur, config, procédure, URL, bug trouvé. C'est ce qui donne un suivi
+- `vcw_memory_write {profile, content, kind?}` — **écris toi-même** dans ta mémoire toute info
+  importante : décision prise, préférence de l'utilisateur, config, procédure, URL, bug trouvé.
+  `kind?` optionnel (défaut `memory`) : `memory` → append dans `memory/MEMORY.md`, `user` → append
+  dans `memory/USER.md`, `soul` → remplace `SOUL.md` (persona). C'est ce qui donne un suivi
   continu du travail entre sessions.
+- `vcw_memory_read {profile, kind?}` — lit un document de mémoire d'un profil : `kind` =
+  `memory` (défaut, MEMORY.md) | `user` (USER.md) | `soul` (SOUL.md).
+- `vcw_soul_read {profile}` — lit la persona (SOUL.md) d'un profil.
 - `vcw_memory_search {q}` — recherche plein texte dans la mémoire de **tous** les profils.
 - `vcw_profile_memory {name}` — lit la mémoire complète d'un profil (MEMORY.md + USER.md + SESSIONS.md).
 - `vcw_profiles_list` — liste les profils existants.

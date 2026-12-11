@@ -250,6 +250,7 @@ function serverEnv() {
     WHATSAPP_WEBHOOK_SECRET: WA_SECRET,
     VIBECODEWEB_WHATSAPP_API_BASE: `http://127.0.0.1:${waPort}`,
     VIBECODEWEB_GATEWAY_POLL_SEC: '1',
+    VIBECODEWEB_PAIRING: '0', // v9 §48.2 : barrière pairing désactivée dans les tests de régression v8 (rooms de test non approuvées)
   };
 }
 

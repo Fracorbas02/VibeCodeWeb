@@ -10,6 +10,7 @@ import { createLogger } from './src/core/logger.js';
 import { createAuth } from './src/core/auth.js';
 import { createApp, sendJson, httpError } from './src/core/httpd.js';
 import { createStore } from './src/core/store.js';
+import { sanitizeV9 } from './src/core/runopts.js'; // addendum v9 §48.5 — normalisation de settings.v9 (GET/PUT /api/settings)
 import { createSseHub } from './src/core/sse.js';
 import { createVibeBridge } from './src/core/vibe.js';
 import { scanSubagents } from './src/core/vibe-acp.js';
@@ -91,6 +92,8 @@ function effectiveDefaults() {
     defaultApprovalPolicy: s.defaultApprovalPolicy || config.defaultApproval,
     // profil par défaut de l'utilisateur : pris en compte quand aucun agent/profil n'est précisé
     defaultProfile: typeof s.defaultProfile === 'string' ? s.defaultProfile : '',
+    // addendum v9 §48.5 — options de run (renormalisées à la lecture, le fichier peut être édité à la main)
+    v9: sanitizeV9(s.v9) || {},
   };
 }
 
@@ -232,6 +235,9 @@ api('PUT', '/api/settings', ({ res, body, ip }) => {
     }
     patch.defaultProfile = p;
   }
+  // addendum v9 §48.5 — forward de la clé v9 (objet, ou null pour supprimer) : normalisée par
+  // sanitizeV9 dans store.saveSettings ; les valeurs invalides y retombent sur des valeurs sûres
+  if (body.v9 !== undefined) patch.v9 = body.v9;
   store.saveSettings(patch);
   audit(ip, 'settings.update', Object.keys(patch).join(','), 'ok');
   sendJson(res, 200, effectiveDefaults());

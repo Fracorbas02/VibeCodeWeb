@@ -514,3 +514,33 @@ HMAC webhook WhatsApp optionnel, plafonds anti-DoS (file gateway, buffers NDJSON
 secrets dans le bundle de backup, CLI en 0600 + https hors loopback, HSTS, `/api/meta` épuré.
 Nouvelles variables : `VIBECODEWEB_GATEWAY_ALLOWED_CHATS`, `VIBECODEWEB_WHATSAPP_APP_SECRET` (voir
 `.env.example`). Suite : 78 tests, 0 fail.
+
+## Addendum v9 — agentique « façon Hermes » (branche `v9/hermes-agentics`, contrat §48)
+
+- **Pairing / ACL gateway** (`data/pairing.json`, routes `/api/pairing*`, vue `#/pairing`) : un chat
+  non approuvé reçoit un acquittement unique et **aucun run** n'est lancé tant que l'admin n'a pas
+  approuvé (`POST /api/pairing/approve`) ; rejet/révocation, config `allowAllUsers|pairingRequired|
+  dmOnly` (`PATCH /api/pairing/config`), migration auto des rooms déjà connues de `gateway.json`.
+  Le code de pairing (6 car.) est affiché à l'admin, jamais loggué. `VIBECODEWEB_PAIRING=0`
+  désactive la barrière (réservé aux tests de régression).
+- **Mémoire MEMORY / USER / SOUL + curator** (contrat §48.1, vue `#/memory`) : routes
+  `GET/PUT /api/profiles/:name/memory[/:kind]` (kind `memory|user|soul`, écriture atomique 0600) et
+  `POST /api/profiles/:name/memory/curate` (run vibe dédié « Curator <name> ») ; nouveaux outils MCP
+  `vcw_memory_read {profile, kind?}`, `vcw_soul_read {profile}` et paramètre `kind?` de
+  `vcw_memory_write` (défaut `memory`, rétrocompatible).
+- **Cron : livraison gateway + historique** (§48.3) : `job.delivery = {type:'session'} |
+  {type:'gateway', platform, chatId}` livré via `sendToPlatform` à la fin du run ;
+  `POST /api/cron/:id/run` (manuel, `202 {runId, executionId}`) et
+  `GET /api/cron/:id/executions` (historique, `data/cron-executions.json` ring buffer 500, 0600).
+- **Skills marketplace + versions** (§48.4) : `POST /api/skills/install {source}` (git `https:`,
+  raw SKILL.md, `file:` local, `skills.sh:<id>` — allowlist de hosts anti-SSRF, `400` sinon),
+  `GET /api/skills/catalog?q=` (skills.sh), snapshots dans `~/.vibe/skills/.versions/<name>/<id>/`
+  avant écrasement, `GET /api/skills/:name/versions`, `POST /api/skills/:name/rollback {version}`.
+- **Options de run par source** (§48.5, `settings.v9` exposé par `GET/PUT /api/settings`) :
+  `platformApprovals` (ex. `telegram:'ask'`), `platformToolsets` (globs → `--enabled-tools` répété
+  si `vibe --help` l'expose), `injectSoul` (bloc `[SOUL]…[/SOUL]` préfixé au 1er message du run).
+  Résolution `session > source > config` dans `src/core/runopts.js` (normalisée par `sanitizeV9`).
+- **Analytics & logs** (§48.6, vue `#/analytics`) : `GET /api/analytics/summary?days=1..90`,
+  `GET /api/analytics/sessions/:id`, `GET /api/logs?file=audit.log&limit=1..500` (whitelist stricte).
+
+Tests : `env -u LD_LIBRARY_PATH /usr/bin/node --test tests/*.test.js` → **152 tests, 0 fail**.
