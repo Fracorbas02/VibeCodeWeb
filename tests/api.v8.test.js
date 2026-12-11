@@ -250,6 +250,7 @@ function serverEnv() {
     WHATSAPP_WEBHOOK_SECRET: WA_SECRET,
     VIBECODEWEB_WHATSAPP_API_BASE: `http://127.0.0.1:${waPort}`,
     VIBECODEWEB_GATEWAY_POLL_SEC: '1',
+    VIBECODEWEB_PAIRING: '0', // v9 §48.2 : barrière pairing désactivée dans les tests de régression v8 (rooms de test non approuvées)
   };
 }
 
@@ -1051,7 +1052,8 @@ test('backup : export (bundle sans secrets) → wipe data → restore → reboot
   fs.rmSync(path.join(vibeHomeDir, '.vibe', 'skills'), { recursive: true, force: true });
   await spawnServer();
   assert.equal((await api('GET', '/api/sessions')).json.sessions.length, 0);
-  assert.equal((await api('GET', '/api/skills')).json.skills.length, 0);
+  // v9.2 — au boot, ensureBundledSkills réinstalle les skills bundled du repo (jamais 0)
+  assert.deepEqual((await api('GET', '/api/skills')).json.skills.map((x) => x.name).sort(), ['vcw-team-collab', 'vcw-tools']);
 
   // restore du bundle
   const rs = await api('POST', '/api/backup/restore', bundle);
@@ -1499,7 +1501,7 @@ test('gateway : /profile — voir, invalide, introuvable, activer (session agent
 
   // un message normal repart bien sur la session au profil choisi
   t = await send('salut profil');
-  assert.match(t, /pong\(salut profil\)/);
+  assert.match(t, /pong\(salut profil/); // v9.2 : le prompt contient aussi le hint de profil
 
   t = await send('/profile none');
   assert.match(t, /défaut rétabli/);

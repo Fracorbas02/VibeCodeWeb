@@ -148,6 +148,9 @@ async function copyText(text) {
 /* ---------- état global ---------- */
 const state = {
   meta: null,            // GET /api/meta
+  chatSticky: true,      // v9 — scroll « sticky » : on ne ramène en bas que si l'utilisateur y est déjà
+  teamSticky: true,      // v9 — idem pour le transcript d'équipe
+  pendingImages: [],      // v9 vision — images en attente d'envoi (Ctrl+V / picker) : {name, mimeType, dataUrl, dataBase64}
   settings: null,        // GET /api/settings
   agents: [],            // GET /api/agents (locaux)
   profiles: [],          // GET /api/profiles (profils façon Hermes)
@@ -201,6 +204,12 @@ const state = {
   subPanelOpen: false,
   subModalId: null,  // subagent ouvert dans la modale de détail
   subModalSub: null, // snapshot des métadonnées du subagent de la modale
+  pairing: null,     // GET /api/pairing → { config, pending, approved } (v9 §48.2)
+  memProfile: '',    // profil sélectionné dans la vue Mémoire (v9 §48.1)
+  memKind: 'memory', // onglet actif : memory|user|soul
+  memDocs: null,     // { memory, user, soul } du profil courant (GET …/memory)
+  analytics: null,  // GET /api/analytics/summary → { days, totals } (v9 §48.6)
+  settingsV9: null,  // cache local de settings.v9 (GET /api/settings ne l’expose pas encore côté serveur)
 };
 let selectToken = 0;
 
@@ -464,13 +473,16 @@ async function bootData() {
 }
 
 /* ---------- routeur de hachage ---------- */
-const ROUTES = ['#/chat', '#/teams', '#/agents', '#/tasks', '#/kanban', '#/settings', '#/audit'];
+const ROUTES = ['#/chat', '#/teams', '#/agents', '#/tasks', '#/kanban', '#/pairing', '#/memory', '#/analytics', '#/settings', '#/audit'];
 const VIEW_IDS = {
   '#/chat': 'chat-view',
   '#/teams': 'view-teams',
   '#/agents': 'view-agents',
   '#/tasks': 'view-tasks',
   '#/kanban': 'view-kanban',
+  '#/pairing': 'view-pairing',   // v9 §48.7
+  '#/memory': 'view-memory',     // v9 §48.7
+  '#/analytics': 'view-analytics', // v9 §48.7
   '#/settings': 'view-settings',
   '#/audit': 'view-audit',
 };
@@ -490,6 +502,9 @@ function route() {
     '#/agents': loadAgentsView,
     '#/tasks': loadTasksView,
     '#/kanban': loadKanbanView,
+    '#/pairing': loadPairingView,     // v9 §48.7
+    '#/memory': loadMemoryView,       // v9 §48.7
+    '#/analytics': loadAnalyticsView, // v9 §48.7
     '#/settings': loadSettingsView,
     '#/audit': loadAuditView,
   };
@@ -1280,6 +1295,8 @@ async function selectSession(id) {
     log.appendChild(el('p', 'empty', 'Aucun message pour l’instant — envoyez un message ci-dessous.'));
   }
   for (const entry of entries) renderEntry(entry);
+  state.chatSticky = true;
+  scrollChat(true);
   setBusy(!!s.activeRunId);
   renderSessionList();
   state.subs = [];
@@ -1352,7 +1369,7 @@ function openStream(id) {
       } else if (st.state === 'stopped') {
         banner('Run interrompu.', false);
       }
-      refreshSessionQuiet();
+      refreshSessionQuiet().then(() => renderSelfImproveSummary(st.runId));
       loadSessions().catch(() => { /* 401 géré */ });
     }
   });
@@ -1906,8 +1923,48 @@ function buildMessage(entry, kind) {
   const body = el('div', 'msg-body');
   renderMarkdown(body, text);
   wrap.appendChild(body);
+  // v9 vision — vignettes des images jointes à un message user
+  if (kind === 'user' && Array.isArray(entry.images) && entry.images.length) {
+    wrap.appendChild(buildMsgImages(entry.images));
+  }
   wrap.appendChild(msgActions(text, ts));
   return wrap;
+}
+
+/* v9 vision — galerie de vignettes d'un message (images servies par /api/sessions/:id/files/:name) */
+function buildMsgImages(images) {
+  const gal = el('div', 'msg-images');
+  for (const im of images) {
+    if (!im || !im.name || !state.currentSessionId) continue;
+    const img = el('img', 'msg-img');
+    img.src = '/api/sessions/' + encodeURIComponent(state.currentSessionId) + '/files/' + encodeURIComponent(im.name);
+    img.alt = im.name;
+    img.loading = 'lazy';
+    gal.appendChild(img);
+  }
+  return gal;
+}
+
+/* v9 — mise à jour en place d'un message existant (deltas de streaming) : seul le .msg-body
+ * est re-rendu, le nœud n'est pas recréé → plus de clignotement. */
+function updateMessageInPlace(node, entry) {
+  const body = node.querySelector('.msg-body');
+  if (body) renderMarkdown(body, extractText(entry));
+  // v9 vision — refresh des vignettes si l'entrée annotée en porte
+  if (Array.isArray(entry.images) && entry.images.length) {
+    let gal = node.querySelector('.msg-images');
+    if (!gal) {
+      gal = buildMsgImages(entry.images);
+      const actions = node.querySelector('.msg-actions');
+      node.insertBefore(gal, actions || null);
+    } else {
+      gal.replaceChildren();
+      for (const child of buildMsgImages(entry.images).childNodes) gal.appendChild(child);
+    }
+  }
+  const ts = entryTs(entry);
+  const timeEl = node.querySelector('.msg-time');
+  if (ts && timeEl) timeEl.textContent = fmtTime(ts);
 }
 
 /* ---------- flux de pensée sobre (§13.2) ----------
@@ -1944,9 +2001,61 @@ function thoughtIcon(e, kind) {
   return '⚙';
 }
 
+/* v9 — auto-amélioration façon Hermes : un appel d'outil vcw_memory_write / vcw_soul_write /
+ * vcw_skill_write est signalé dans le transcript par un label dédié + la classe .selfimprove
+ * (ligne accentuée ✦), et un bandeau « Self-improvement review » récapitule le run en fin de
+ * transcript (renderSelfImproveSummary, appelé sur le statut terminal du run). */
+function renderSelfImproveSummary(runId) {
+  const log = byId('chat-log');
+  if (!log || !state.currentSession) return;
+  const key = 'si-summary:' + (runId || 'norun');
+  if (state.rendered.has(key)) return;
+  const labels = [];
+  const seen = new Set();
+  for (const e of state.currentSession.entries || []) {
+    if (classifyEntry(e) !== 'tool') continue;
+    const si = selfImproveLabel(e);
+    if (si && !seen.has(si)) { seen.add(si); labels.push(si); }
+  }
+  if (!labels.length) return;
+  state.rendered.add(key);
+  const line = el('div', 'thought selfimprove selfimprove-summary');
+  line.dataset.key = key;
+  line.appendChild(el('span', 'thought-icon', '✦'));
+  line.appendChild(el('span', 'thought-text', 'Self-improvement review — ' + labels.join(' · ')));
+  log.appendChild(line);
+  scrollChat();
+}
+const SELF_IMPROVE_TOOLS = {
+  vcw_memory_write: (a) => 'Mémoire mise à jour' + (a && a.profile ? ' — profil ' + a.profile : '') + (a && a.kind && a.kind !== 'memory' ? ' (' + a.kind + ')' : ''),
+  vcw_soul_write: (a) => 'Personnalité (SOUL) mise à jour' + (a && a.profile ? ' — profil ' + a.profile : ''),
+  vcw_skill_write: (a) => 'Skill écrite' + (a && a.name ? ' — ' + a.name : ''),
+};
+function toolNameOf(e) {
+  const raw = String(
+    e.name || e.toolName ||
+    (e.tool && typeof e.tool === 'object' && e.tool.name) ||
+    (e.function && typeof e.function === 'object' && e.function.name) || '',
+  );
+  // v9 — les outils MCP arrivent préfixés « mcp_<serveur>.<outil> » (ex. mcp_vibecodeweb_tools.vcw_memory_write)
+  return raw.replace(/^mcp_[A-Za-z0-9_-]+[._]/, '');
+}
+function toolArgsOf(e) {
+  if (e.arguments && typeof e.arguments === 'object') return e.arguments;
+  if (e.args && typeof e.args === 'object') return e.args;
+  if (e.input && typeof e.input === 'object') return e.input;
+  return {};
+}
+function selfImproveLabel(e) {
+  const fn = SELF_IMPROVE_TOOLS[toolNameOf(e)];
+  return fn ? fn(toolArgsOf(e)) : null;
+}
+
 function thoughtLabel(e, kind) {
   if (kind === 'reasoning') return 'Raisonnement';
   if (kind === 'tool') {
+    const si = selfImproveLabel(e);
+    if (si) return si;
     const name = e.name || e.toolName ||
       (e.tool && typeof e.tool === 'object' && e.tool.name) ||
       (e.function && typeof e.function === 'object' && e.function.name) || '';
@@ -2256,9 +2365,28 @@ function onChatLogClick(ev) {
   }
 }
 
-function scrollChat() {
-  const log = byId('chat-log');
-  if (log) log.scrollTop = log.scrollHeight;
+/* v9 — scroll « sticky » : pendant le streaming, remonter dans l'historique ne doit plus être
+ * écrasé à chaque entrée. On ne force le bas que si l'utilisateur y est déjà (ou force=true :
+ * ouverture de session, propre envoi, clic sur le bouton ↓). */
+const SCROLL_STICKY_PX = 48;
+function chatLog() { return byId('chat-log'); }
+function isChatAtBottom(log) {
+  return log.scrollHeight - log.scrollTop - log.clientHeight < SCROLL_STICKY_PX;
+}
+function scrollChat(force) {
+  const log = chatLog();
+  if (log && (force || state.chatSticky)) log.scrollTop = log.scrollHeight;
+  updateScrollBtn();
+}
+function updateScrollBtn() {
+  const btn = byId('scroll-bottom-btn');
+  const log = chatLog();
+  if (!btn || !log) return;
+  btn.hidden = state.chatSticky || log.scrollHeight <= log.clientHeight + SCROLL_STICKY_PX;
+}
+function scrollTeam(force) {
+  const tr = byId('team-transcript');
+  if (tr && (force || state.teamSticky)) tr.scrollTop = tr.scrollHeight;
 }
 
 function renderEntry(entry) {
@@ -2275,10 +2403,9 @@ function renderEntry(entry) {
   }
   // message déjà rendu avec le même id → mise à jour live du contenu (deltas)
   if ((kind === 'user' || kind === 'assistant') && entry.id != null && state.msgEls.has(key)) {
-    const old = state.msgEls.get(key);
-    const node = buildMessage(entry, kind);
-    old.replaceWith(node);
-    state.msgEls.set(key, node);
+    // v9 — mise à jour EN PLACE (plus de replaceWith : re-rendre tout le nœud à chaque delta
+    // faisait clignoter le message pendant le streaming)
+    updateMessageInPlace(state.msgEls.get(key), entry);
     scrollChat();
     return;
   }
@@ -2290,6 +2417,13 @@ function renderEntry(entry) {
   else {
     // effect / reasoning / tool / autre → UNE ligne compacte de flux de pensée (§13.2)
     const parts = buildThoughtLine(entry, kind, key);
+    // v9 — action d'auto-amélioration (mémoire/SOUL/skill) : ligne accentuée + icône ✦
+    const si = kind === 'tool' ? selfImproveLabel(entry) : null;
+    if (si) {
+      parts.root.classList.add('selfimprove');
+      const ic = parts.root.querySelector('.thought-icon');
+      if (ic) ic.textContent = '✦';
+    }
     node = parts.root;
     state.thoughtEls.set(key, parts);
   }
@@ -2374,6 +2508,96 @@ function clearAttachments() {
 }
 
 // change de #composer-file : lecture texte (≤ 400 000 car.) → POST /attachments → chip
+/* v9 vision — images collées (Ctrl+V) ou choisies via le picker : aperçu en chip sous le
+ * composer, envoyées en base64 avec le message (blocs ImageContentBlock côté ACP vibe-acp). */
+const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const IMAGE_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+const MAX_IMAGE_BYTES = 7864320; // 10 MiB encodés * 3/4 = plafond décodé de vibe-acp (MAX_IMAGE_BYTES)
+const MAX_IMAGES_PER_MSG = 8;   // = MAX_IMAGES_PER_MESSAGE de vibe-acp
+
+/* v9 — assainit le nom d'une image collée (ex. « Capture d'écran du 2026-12-04 17-13-41.png » macOS) :
+ * accents retirés, caractères hors [A-Za-z0-9_.-] → '-', extension forcée depuis le mime,
+ * dédupliqué contre les images déjà en attente. */
+function sanitizeImageName(name, mimeType) {
+  const ext = IMAGE_EXT[mimeType] || 'png';
+  let base = String(name || '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '') // accents combinants retirés (U+0300–U+036F)
+    .split('/').pop()
+    .replace(/[^A-Za-z0-9_.-]+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .replace(/\.[^.]+$/, '')
+    .slice(0, 72);
+  if (!base) base = 'image';
+  const taken = new Set(state.pendingImages.map((i) => i.name));
+  let candidate = base + '.' + ext;
+  let n = 2;
+  while (taken.has(candidate)) candidate = base + '-' + n++ + '.' + ext;
+  return candidate;
+}
+
+function addPendingImage(file) {
+  if (!file) return;
+  if (!IMAGE_MIMES.includes(file.type)) { banner('Image ignorée : png, jpeg, webp ou gif uniquement.', true); return; }
+  if (file.size > MAX_IMAGE_BYTES) { banner('Image trop lourde (max ~7,5 MiB décodés).', true); return; }
+  if (state.pendingImages.length >= MAX_IMAGES_PER_MSG) { banner('Max ' + MAX_IMAGES_PER_MSG + ' images par message.', true); return; }
+  const name = sanitizeImageName(file.name, file.type);
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = String(reader.result || '');
+    const dataBase64 = dataUrl.split(',')[1] || '';
+    if (!dataBase64) { banner('Lecture de l’image impossible.', true); return; }
+    state.pendingImages.push({ name, mimeType: file.type, dataUrl, dataBase64 });
+    renderImageChips();
+  };
+  reader.onerror = () => banner('Lecture de l’image impossible.', true);
+  reader.readAsDataURL(file);
+}
+
+function onComposerPaste(ev) {
+  const cd = ev.clipboardData;
+  if (!cd) return;
+  // v9.2 — Chrome expose la même image collée à la FOIS dans items (kind=file) et dans files :
+  // on déduplique (name:size:lastModified) pour ne pas afficher l'image en double
+  const fromItems = Array.from(cd.items || [])
+    .filter((it) => it.kind === 'file' && /^image\//.test(it.type))
+    .map((it) => it.getAsFile());
+  const fromFiles = Array.from(cd.files || []).filter((f) => /^image\//.test(f.type));
+  const seen = new Set();
+  const imgs = [];
+  for (const f of [...fromItems, ...fromFiles]) {
+    if (!f) continue;
+    const k = f.name + ':' + f.size + ':' + f.lastModified;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    imgs.push(f);
+  }
+  if (!imgs.length) return; // collage de texte : comportement natif
+  ev.preventDefault();
+  for (const f of imgs) addPendingImage(f);
+}
+
+function renderImageChips() {
+  const box = byId('composer-images');
+  if (!box) return;
+  box.replaceChildren();
+  for (const im of state.pendingImages) {
+    const chip = el('span', 'attachment-chip img-chip');
+    chip.dataset.name = im.name;
+    const img = el('img', 'attach-thumb');
+    img.src = im.dataUrl;
+    img.alt = im.name;
+    const label = el('span', 'attach-name', im.name);
+    const rm = el('button', 'attachment-remove', '×');
+    rm.type = 'button';
+    rm.title = 'Retirer cette image';
+    chip.appendChild(img);
+    chip.appendChild(label);
+    chip.appendChild(rm);
+    box.appendChild(chip);
+  }
+  box.hidden = state.pendingImages.length === 0;
+}
+
 async function onComposerFiles(ev) {
   const input = ev.target;
   const files = Array.from(input.files || []);
@@ -2386,8 +2610,9 @@ async function onComposerFiles(ev) {
       banner('« ' + file.name + ' » ignoré : nom non autorisé (^[A-Za-z0-9_.-]{1,80}$).', true);
       continue;
     }
-    if (file.size > ATTACH_MAX_CHARS || /^(image|audio|video)\//.test(file.type || '')) {
-      banner('« ' + file.name + ' » ignoré : fichier texte ≤ 400 000 car. uniquement.', true);
+    if (/^image\//.test(file.type || '')) { addPendingImage(file); continue; } // v9 vision
+    if (file.size > ATTACH_MAX_CHARS || /^(audio|video)\//.test(file.type || '')) {
+      banner('« ' + file.name + ' » ignoré : fichier texte ≤ 400 000 car. ou image uniquement.', true);
       continue;
     }
     let content;
@@ -2423,15 +2648,23 @@ async function onSend(ev) {
   if (attachList.length) {
     text += '\n\n[Pièces jointes déposées dans le workdir de la session : ' + attachList.join(', ') + ']';
   }
-  if (!text) return;
+  if (!text && !state.pendingImages.length) return;
   if (state.busy) { banner('Un run est déjà en cours sur cette conversation (bouton ■).', true); return; }
   try {
     await api('/api/sessions/' + encodeURIComponent(id) + '/messages', {
       method: 'POST',
-      body: { text },
+      body: {
+        text,
+        // v9 vision — images collées/choisies : envoyées en base64 avec le message
+        images: state.pendingImages.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 })),
+      },
     });
+    state.chatSticky = true; // v9 — notre propre envoi épingle le scroll en bas
+    scrollChat(true);
     input.value = '';
     autoResize();
+    state.pendingImages = []; // v9 vision — chips images vidées après envoi réussi
+    renderImageChips();
     clearAttachments(); // chips vidées après envoi réussi (§16.2.3)
     setBusy(true);
     refreshSessionQuiet();
@@ -2731,6 +2964,8 @@ async function openTeam(id) {
   teamThoughtEls.clear(); // lignes de pensée live des membres (team-member-entry)
   teamMsgEls.clear();     // messages assistant partiels cumulés par id (team-member-entry)
   for (const te of t.transcript || []) renderTeamEntry(te);
+  state.teamSticky = true;
+  scrollTeam(true);
   updateTeamRunButtons(t.status);
   renderProjectSidebar();
   openTeamStream(id);
@@ -2798,12 +3033,12 @@ function renderTeamEntry(te) {
       }
     }
     if (replaced) {
-      tr.scrollTop = tr.scrollHeight;
+      scrollTeam();
       return;
     }
   }
   tr.appendChild(wrap);
-  tr.scrollTop = tr.scrollHeight;
+  scrollTeam();
 }
 
 /* ---------- réflexion en continu des membres (team-member-entry, addendum v7 §16.3) ----------
@@ -2865,9 +3100,9 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
     // message assistant (éventuellement partiel) : cumulé par id comme renderEntry
     const old = teamMsgEls.get(key);
     if (old) {
-      const node = buildTeamMemberMsg(idx, label, entry);
-      old.replaceWith(node);
-      teamMsgEls.set(key, node);
+      // v9 — mise à jour en place (anti-clignotement), comme renderEntry
+      const body = old.querySelector('.msg-body');
+      if (body) renderMarkdown(body, extractText(entry));
     } else {
       if (state.teamKeys.has(key)) return;
       state.teamKeys.add(key);
@@ -2875,7 +3110,7 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
       teamMsgEls.set(key, node);
       tr.appendChild(node);
     }
-    tr.scrollTop = tr.scrollHeight;
+    scrollTeam();
     return;
   }
   // Entrées non-assistant (reasoning, tool_call, effect…) : par défaut, PAS de ligne dans le
@@ -2903,7 +3138,7 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
   wrap.appendChild(head);
   wrap.appendChild(parts.root);
   tr.appendChild(wrap);
-  tr.scrollTop = tr.scrollHeight;
+  scrollTeam();
 }
 
 /* ---------- box « dernière action » du chat d'équipe (mode sobre) ----------
@@ -4433,6 +4668,7 @@ const SETTINGS_CATS = [
   { id: 'gateway', label: 'Gateway messagerie', icon: ['M21 3 10 14', 'M21 3l-6.5 18-4.5-7-7-4.5z'] },
   { id: 'backup', label: 'Sauvegarde', icon: ['M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4', 'M12 3v12', 'M7.5 10.5 12 15l4.5-4.5'] },
   { id: 'tools', label: 'Outils personnalisés', icon: ['M14.7 6.3a4 4 0 0 0-5.4 5.4l-5.8 5.8a1.8 1.8 0 0 0 2.5 2.5l5.8-5.8a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z'] },
+  { id: 'v9', label: 'v9 (agentique)', icon: ['M12 3v2.5', 'M12 18.5V21', 'M3 12h2.5', 'M18.5 12H21', 'M5.6 5.6l1.8 1.8', 'M16.6 16.6l1.8 1.8', 'M5.6 18.4l1.8-1.8', 'M16.6 7.4l1.8-1.8', 'M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z'] },
   { id: 'server', label: 'Serveur & audit', icon: ['M4 4.5h16v6H4z', 'M4 13.5h16v6H4z', 'M8 7.5h.01', 'M8 16.5h.01'] },
 ];
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -4506,6 +4742,7 @@ async function loadSettingsView() {
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
+  fillV9Form(); // v9 §48.7 — catégorie « v9 » (options de run par source)
 }
 
 async function loadAuditView() {
@@ -5229,8 +5466,14 @@ function renderTaskCard(job) {
   del.type = 'button';
   del.dataset.action = 'delete';
   del.dataset.id = job.id;
+  const execsBtn = el('button', null, 'Exécutions');
+  execsBtn.type = 'button';
+  execsBtn.dataset.action = 'execs'; // v9 §48.3 — historique GET /api/cron/:id/executions?limit=50
+  execsBtn.dataset.id = job.id;
+  execsBtn.title = 'Historique des exécutions de ce job (horodatage, statut, durée)';
   btns.appendChild(edit);
   btns.appendChild(del);
+  btns.appendChild(execsBtn);
   head.appendChild(btns);
   card.appendChild(head);
 
@@ -5258,6 +5501,12 @@ function renderTaskCard(job) {
   det.appendChild(el('summary', null, 'Prompt'));
   det.appendChild(el('pre', 'kv', job.prompt || ''));
   card.appendChild(det);
+
+  // v9 §48.3 — conteneur de l’historique des exécutions (rempli à la demande par renderCronExecs)
+  const execsBox = el('div', 'task-execs');
+  execsBox.dataset.execsBox = job.id;
+  execsBox.hidden = true;
+  card.appendChild(execsBox);
 
   box.appendChild(card);
 }
@@ -5288,6 +5537,14 @@ async function onTaskListClick(ev) {
       return;
     } else if (action === 'edit') {
       openTaskModal(job);
+      return;
+    } else if (action === 'execs') {
+      // v9 §48.3 — déplie/replie l’historique des exécutions du job (GET executions?limit=50)
+      const card = b.closest('.task-card');
+      const boxEl = card && card.querySelector('.task-execs');
+      if (!boxEl) return;
+      boxEl.hidden = !boxEl.hidden;
+      if (!boxEl.hidden) await renderCronExecs(id, boxEl);
       return;
     } else if (action === 'delete') {
       if (!confirm('Supprimer la tâche « ' + (job.name || id) + ' » ?')) return;
@@ -5526,6 +5783,13 @@ function renderSkillList() {
       btns.appendChild(edit);
       btns.appendChild(del);
     }
+    // v9 §48.4 — versions + rollback (GET /api/skills/:name/versions, POST …/rollback)
+    const vers = el('button', null, 'Versions');
+    vers.type = 'button';
+    vers.dataset.action = 'versions';
+    vers.dataset.name = s.name;
+    vers.title = 'Versions enregistrées de cette skill (rollback possible)';
+    btns.appendChild(vers);
     head.appendChild(btns);
     card.appendChild(head);
     if (s.description) card.appendChild(el('p', 'dim', truncate(s.description, 200)));
@@ -5548,6 +5812,42 @@ async function onSkillListClick(ev) {
   const name = b.dataset.name;
   const action = b.dataset.action;
   if (!name) return;
+  if (action === 'versions') {
+    // v9 §48.4 — déplie/replie la liste des versions de la skill dans la carte
+    const card = b.closest('.skill-card');
+    if (!card) return;
+    let box = card.querySelector('.skill-versions');
+    if (box && !box.hidden) { box.hidden = true; box.replaceChildren(); return; }
+    if (!box) {
+      box = el('div', 'skill-versions');
+      box.hidden = true;
+      card.appendChild(box);
+    }
+    box.replaceChildren();
+    box.appendChild(el('p', 'dim small', 'chargement des versions…'));
+    box.hidden = false;
+    try {
+      const data = await api('/api/skills/' + encodeURIComponent(name) + '/versions');
+      renderSkillVersions(name, box, (data && data.versions) || []);
+    } catch (e) {
+      box.replaceChildren();
+      if (e.status !== 401) box.appendChild(el('p', 'empty', 'Versions : ' + e.message));
+    }
+    return;
+  }
+  if (action === 'rollback') {
+    // v9 §48.4 — POST /api/skills/:name/rollback { version } (l’état courant est versionné d’abord)
+    const version = String(b.dataset.version || '');
+    if (!confirm('Restaurer la skill « ' + name + ' » à la version ' + version + ' ? L’état courant est d’abord versionné.')) return;
+    try {
+      await api('/api/skills/' + encodeURIComponent(name) + '/rollback', { method: 'POST', body: { version } });
+      banner('Skill « ' + name + ' » restaurée à la version ' + version + '.', false);
+      await refreshSkills();
+    } catch (e) {
+      if (e.status !== 401) banner(e.message, true);
+    }
+    return;
+  }
   if (action === 'view') {
     const card = b.closest('.skill-card');
     const detail = card && card.querySelector('.skill-detail');
@@ -6190,6 +6490,536 @@ async function onKanbanBoardClick(ev) {
   }
 }
 
+/* ---------- v9 §48.7 — vue Appairage (pairing gateway, backend §48.2) ----------
+ * Contrat API (src/features/gateway.js) :
+ *   GET    /api/pairing → { config:{allowAllUsers,pairingRequired,dmOnly},
+ *                           pending:[{id,platform,chatId,label,userId,firstSeenAt,code}],
+ *                           approved:[{platform,chatId,label,approvedAt,by}] }
+ *   PATCH  /api/pairing/config {allowAllUsers?,pairingRequired?,dmOnly?} → {config}
+ *   POST   /api/pairing/approve {platform,chatId} → {approved} (+ message de bienvenue au chat)
+ *   POST   /api/pairing/reject  {platform,chatId} → {ok:true}
+ *   DELETE /api/pairing/approved/:platform/:chatId → {ok:true}
+ * Le code du pending est affiché ici (UI admin) ; il n’est jamais journalisé côté serveur. */
+async function loadPairing() {
+  const data = await api('/api/pairing');
+  state.pairing = data || null;
+  renderPairing();
+}
+
+function loadPairingView() {
+  loadPairing().catch((e) => { if (e.status !== 401) banner(e.message, true); });
+}
+
+const PAIR_CFG_KEYS = {
+  'pair-cfg-allow-all': 'allowAllUsers',
+  'pair-cfg-pairing-required': 'pairingRequired',
+  'pair-cfg-dm-only': 'dmOnly',
+};
+
+function renderPairing() {
+  const p = state.pairing || {};
+  const cfg = p.config || {};
+  for (const [id, key] of Object.entries(PAIR_CFG_KEYS)) {
+    const cb = byId(id);
+    if (cb) cb.checked = Boolean(cfg[key]);
+  }
+  const pending = Array.isArray(p.pending) ? p.pending : [];
+  const approved = Array.isArray(p.approved) ? p.approved : [];
+  byId('pair-pending-count').textContent = String(pending.length);
+  byId('pair-approved-count').textContent = String(approved.length);
+  byId('pair-status').textContent = 'à jour ' + fmtTime(Date.now());
+  renderPairingPending(pending);
+  renderPairingApproved(approved);
+}
+
+function renderPairingPending(pending) {
+  const box = byId('pair-pending-list');
+  box.replaceChildren();
+  if (!pending.length) {
+    box.appendChild(el('p', 'empty', 'Aucune demande en attente.'));
+    return;
+  }
+  for (const d of pending) {
+    const card = el('div', 'card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, String(d.label || d.chatId || d.id || '?')));
+    head.appendChild(el('span', 'badge', String(d.platform || '')));
+    head.appendChild(el('span', 'badge dir', String(d.chatId || '')));
+    head.appendChild(el('span', 'badge pair-code', 'code ' + String(d.code || '')));
+    const btns = el('div', 'btn-row');
+    const ok = el('button', 'primary', 'Approuver');
+    ok.type = 'button';
+    ok.dataset.action = 'approve';
+    ok.dataset.platform = String(d.platform || '');
+    ok.dataset.chatid = String(d.chatId || '');
+    const ko = el('button', 'danger', 'Refuser');
+    ko.type = 'button';
+    ko.dataset.action = 'reject';
+    ko.dataset.platform = String(d.platform || '');
+    ko.dataset.chatid = String(d.chatId || '');
+    btns.appendChild(ok);
+    btns.appendChild(ko);
+    head.appendChild(btns);
+    card.appendChild(head);
+    const meta = [];
+    if (d.userId) meta.push('user ' + String(d.userId));
+    if (d.firstSeenAt) meta.push('vu le ' + fmtTs(d.firstSeenAt));
+    card.appendChild(el('p', 'dim small', meta.join(' · ') || '—'));
+    box.appendChild(card);
+  }
+}
+
+function renderPairingApproved(approved) {
+  const box = byId('pair-approved-list');
+  box.replaceChildren();
+  if (!approved.length) {
+    box.appendChild(el('p', 'empty', 'Aucun chat approuvé.'));
+    return;
+  }
+  for (const a of approved) {
+    const card = el('div', 'card');
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, String(a.label || a.chatId || '?')));
+    head.appendChild(el('span', 'badge ok', String(a.platform || '')));
+    head.appendChild(el('span', 'badge dir', String(a.chatId || '')));
+    const btns = el('div', 'btn-row');
+    const rev = el('button', 'danger', 'Révoquer');
+    rev.type = 'button';
+    rev.dataset.action = 'revoke';
+    rev.dataset.platform = String(a.platform || '');
+    rev.dataset.chatid = String(a.chatId || '');
+    btns.appendChild(rev);
+    head.appendChild(btns);
+    card.appendChild(head);
+    const meta = [];
+    if (a.approvedAt) meta.push('approuvé le ' + fmtTs(a.approvedAt));
+    if (a.by) meta.push('par ' + String(a.by));
+    card.appendChild(el('p', 'dim small', meta.join(' · ') || '—'));
+    box.appendChild(card);
+  }
+}
+
+async function onPairingClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  const action = b.dataset.action;
+  if (action !== 'approve' && action !== 'reject' && action !== 'revoke') return;
+  const platform = String(b.dataset.platform || '');
+  const chatId = String(b.dataset.chatid || '');
+  if (!platform || !chatId) return;
+  try {
+    if (action === 'approve') {
+      await api('/api/pairing/approve', { method: 'POST', body: { platform, chatId } });
+      banner('Chat ' + platform + ' : ' + chatId + ' approuvé (message de bienvenue envoyé).', false);
+    } else if (action === 'reject') {
+      await api('/api/pairing/reject', { method: 'POST', body: { platform, chatId } });
+      banner('Demande ' + platform + ' : ' + chatId + ' refusée.', false);
+    } else if (action === 'revoke') {
+      if (!confirm('Révoquer l’approbation de ' + platform + ' : ' + chatId + ' ?')) return;
+      await api('/api/pairing/approved/' + encodeURIComponent(platform) + '/' + encodeURIComponent(chatId), { method: 'DELETE' });
+      banner('Approbation de ' + platform + ' : ' + chatId + ' révoquée.', false);
+    }
+    await loadPairing();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onPairingConfigChange(ev) {
+  const t = ev.target;
+  if (!t || !t.id || !PAIR_CFG_KEYS[t.id]) return;
+  const key = PAIR_CFG_KEYS[t.id];
+  try {
+    const data = await api('/api/pairing/config', { method: 'PATCH', body: { [key]: t.checked } });
+    if (state.pairing) state.pairing.config = (data && data.config) || state.pairing.config;
+    byId('pair-status').textContent = 'enregistré ' + fmtTime(Date.now());
+    banner('Configuration pairing enregistrée (' + key + ' = ' + t.checked + ').', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+    renderPairing(); // restaure l’état connu du serveur
+  }
+}
+
+/* ---------- v9 §48.7 — vue Mémoire (MEMORY/USER/SOUL + curator, backend §48.1) ----------
+ * Contrat API (src/features/memory.js) :
+ *   GET  /api/profiles → { profiles:[{name, displayName?, …}] }
+ *   GET  /api/profiles/:name/memory        → { memory, user, soul }
+ *   GET  /api/profiles/:name/memory/:kind  → { kind, content } (kind ∈ memory|user|soul)
+ *   PUT  /api/profiles/:name/memory/:kind    body {content} → { kind, bytes }
+ *   POST /api/profiles/:name/memory/curate   → 202 { sessionId, runId } (session « Curator <name> ») */
+const MEM_KINDS = ['memory', 'user', 'soul'];
+
+async function loadMemoryView() {
+  try { await loadProfiles(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+  fillMemProfileSelect();
+  if (!state.memProfile && state.profiles.length) state.memProfile = state.profiles[0].name;
+  if (state.memProfile) byId('mem-profile').value = state.memProfile;
+  try { await loadMemDocs(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+}
+
+function fillMemProfileSelect() {
+  const opts = (state.profiles || []).map((p) => ({
+    value: p.name,
+    label: p.displayName ? p.displayName + ' (' + p.name + ')' : p.name,
+  }));
+  fillSelect(byId('mem-profile'), opts, state.memProfile || (opts[0] && opts[0].value) || '');
+}
+
+async function loadMemDocs() {
+  const name = state.memProfile;
+  byId('mem-status').textContent = '';
+  if (!name) {
+    state.memDocs = null;
+    byId('mem-content').value = '';
+    return;
+  }
+  const data = await api('/api/profiles/' + encodeURIComponent(name) + '/memory');
+  state.memDocs = data || null;
+  renderMemTabs();
+  byId('mem-content').value = String((state.memDocs && state.memDocs[state.memKind]) || '');
+  byId('mem-status').textContent = 'profil « ' + name + ' » — à jour ' + fmtTime(Date.now());
+}
+
+function renderMemTabs() {
+  for (const b of $$('#mem-tabs button[data-kind]')) {
+    const on = b.dataset.kind === state.memKind;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+}
+
+function onMemProfileChange() {
+  state.memProfile = byId('mem-profile').value;
+  loadMemDocs().catch((e) => { if (e.status !== 401) banner(e.message, true); });
+}
+
+function onMemTabClick(ev) {
+  const b = ev.target.closest('#mem-tabs button[data-kind]');
+  if (!b) return;
+  state.memKind = b.dataset.kind;
+  renderMemTabs();
+  byId('mem-content').value = String((state.memDocs && state.memDocs[state.memKind]) || '');
+}
+
+async function onMemSave() {
+  const name = state.memProfile;
+  if (!name) { banner('Sélectionnez d’abord un profil.', true); return; }
+  const content = byId('mem-content').value;
+  try {
+    const data = await api('/api/profiles/' + encodeURIComponent(name) + '/memory/' + state.memKind, {
+      method: 'PUT',
+      body: { content },
+    });
+    if (state.memDocs) state.memDocs[state.memKind] = content;
+    byId('mem-status').textContent = 'enregistré (' + ((data && data.bytes) || 0) + ' octets) ' + fmtTime(Date.now());
+    banner('Document « ' + state.memKind + ' » du profil « ' + name + ' » enregistré.', false);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onMemCurator() {
+  const name = state.memProfile;
+  if (!name) { banner('Sélectionnez d’abord un profil.', true); return; }
+  const st = byId('mem-curator-status');
+  st.textContent = 'lancement du curator…';
+  try {
+    const data = await api('/api/profiles/' + encodeURIComponent(name) + '/memory/curate', { method: 'POST', body: {} });
+    const sid = data && data.sessionId;
+    st.textContent = 'session ' + String(sid || '') +
+      (data && data.runId ? ' · run ' + String(data.runId).slice(0, 8) + '…' : '');
+    banner('Curator lancé pour « ' + name + ' » — ouverture de la session de curation.', false);
+    if (sid) {
+      await loadSessions(sid);
+      if (location.hash !== '#/chat') location.hash = '#/chat';
+      else route();
+    }
+  } catch (e) {
+    st.textContent = '';
+    if (e.status === 409) banner('Un run est déjà actif sur la session de curation.', true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- v9 §48.7 — vue Analytics (summary + logs, backend §48.6) ----------
+ * Contrat API (src/features/analytics.js) :
+ *   GET /api/analytics/summary?days=7 → { days:[{date,sessions,runs,tokens:{input,output,cacheRead,cacheWrite,reasoning}}], totals:{days,sessions,runs,tokens} }
+ *   GET /api/logs?file=audit.log&limit=20 → { entries:[{ts,ip,action,target,status}] } (whitelist audit.log) */
+async function loadAnalyticsView() {
+  try { await loadAnalytics(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+}
+
+async function loadAnalytics() {
+  const days = Number(byId('ana-days').value) || 7;
+  const data = await api('/api/analytics/summary?days=' + days);
+  state.analytics = data || null;
+  renderAnalytics();
+  try {
+    const logs = await api('/api/logs?file=audit.log&limit=20');
+    renderAudit((logs && logs.entries) || [], 'ana-logs');
+  } catch (e) {
+    if (e.status !== 401) banner('Logs : ' + e.message, true);
+  }
+}
+
+function fmtTokens(n) {
+  const v = Number(n) || 0;
+  if (v >= 1000000) return (v / 1000000).toFixed(2) + ' M';
+  if (v >= 1000) return (v / 1000).toFixed(1) + ' k';
+  return String(v);
+}
+
+const TOKEN_BUCKETS_UI = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning'];
+
+function renderAnalytics() {
+  const a = state.analytics || {};
+  const totals = a.totals || {};
+  const tk = totals.tokens || {};
+  const totalTok = TOKEN_BUCKETS_UI.reduce((s, k) => s + (Number(tk[k]) || 0), 0);
+  const box = byId('ana-totals');
+  box.replaceChildren();
+  const stats = [
+    ['Jours', String(totals.days != null ? totals.days : (Array.isArray(a.days) ? a.days.length : 0))],
+    ['Sessions', String(totals.sessions || 0)],
+    ['Runs', String(totals.runs || 0)],
+    ['Tokens total', fmtTokens(totalTok)],
+    ['Entrée', fmtTokens(tk.input)],
+    ['Sortie', fmtTokens(tk.output)],
+    ['Cache read', fmtTokens(tk.cacheRead)],
+    ['Cache write', fmtTokens(tk.cacheWrite)],
+    ['Raisonnement', fmtTokens(tk.reasoning)],
+  ];
+  for (const pair of stats) {
+    const c = el('div', 'stat');
+    c.appendChild(el('div', 'stat-k', pair[0]));
+    c.appendChild(el('div', 'stat-v', pair[1]));
+    box.appendChild(c);
+  }
+  const tb = byId('ana-days-body');
+  tb.replaceChildren();
+  byId('ana-days-table').dataset.days = String(state.analytics && state.analytics.totals && state.analytics.totals.days != null ? state.analytics.totals.days : '');
+  const days = Array.isArray(a.days) ? a.days : [];
+  if (!days.length) {
+    const tr = el('tr');
+    const td = el('td', null, 'Aucune donnée sur la fenêtre.');
+    td.colSpan = 9;
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const d of days) {
+    const t = d.tokens || {};
+    const tot = TOKEN_BUCKETS_UI.reduce((s, k) => s + (Number(t[k]) || 0), 0);
+    const tr = el('tr');
+    tr.appendChild(el('td', null, String(d.date || '')));
+    tr.appendChild(el('td', null, String(d.sessions || 0)));
+    tr.appendChild(el('td', null, String(d.runs || 0)));
+    tr.appendChild(el('td', null, fmtTokens(t.input)));
+    tr.appendChild(el('td', null, fmtTokens(t.output)));
+    tr.appendChild(el('td', null, fmtTokens(t.cacheRead)));
+    tr.appendChild(el('td', null, fmtTokens(t.cacheWrite)));
+    tr.appendChild(el('td', null, fmtTokens(t.reasoning)));
+    tr.appendChild(el('td', null, fmtTokens(tot)));
+    tb.appendChild(tr);
+  }
+}
+
+/* ---------- v9 §48.3 — historique des exécutions cron (dans la vue Tâches) ----------
+ * GET /api/cron/:id/executions?limit=50 → { executions:[{id,jobId,sessionId,runId,manual,
+ * startedAt,endedAt,durationMs,status:'done'|'error'|'stopped'|null,error?}] } (récent d’abord). */
+const EXEC_STATUS_LABEL = { done: 'terminé', error: 'erreur', stopped: 'interrompu', running: 'en cours' };
+
+async function renderCronExecs(jobId, box) {
+  box.replaceChildren();
+  box.appendChild(el('p', 'dim small', 'chargement de l’historique…'));
+  try {
+    const data = await api('/api/cron/' + encodeURIComponent(jobId) + '/executions?limit=50');
+    const execs = (data && data.executions) || [];
+    box.replaceChildren();
+    if (!execs.length) {
+      box.appendChild(el('p', 'empty', 'Aucune exécution enregistrée pour ce job.'));
+      return;
+    }
+    const table = el('table', 'audit exec-table');
+    const thead = el('thead');
+    const hr = el('tr');
+    for (const h of ['Début', 'Fin', 'Statut', 'Durée', 'Déclenchement', 'Erreur']) hr.appendChild(el('th', null, h));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tb = el('tbody');
+    for (const x of execs) {
+      const tr = el('tr');
+      tr.appendChild(el('td', null, fmtTs(x.startedAt)));
+      tr.appendChild(el('td', null, x.endedAt ? fmtTs(x.endedAt) : '—'));
+      const st = x.status || 'running';
+      const td = el('td');
+      td.appendChild(el('span', 'badge st-' + st, EXEC_STATUS_LABEL[st] || st));
+      tr.appendChild(td);
+      tr.appendChild(el('td', null, x.durationMs != null ? (Number(x.durationMs) / 1000).toFixed(1) + ' s' : '—'));
+      tr.appendChild(el('td', null, x.manual ? 'manuel' : 'planifié'));
+      tr.appendChild(el('td', null, x.error ? truncate(String(x.error), 120) : '—'));
+      tb.appendChild(tr);
+    }
+    table.appendChild(tb);
+    box.appendChild(table);
+  } catch (e) {
+    box.replaceChildren();
+    if (e.status !== 401) box.appendChild(el('p', 'empty', 'Erreur : ' + e.message));
+  }
+}
+
+/* ---------- v9 §48.4 — skills : install (source) + catalogue skills.sh + versions/rollback ----------
+ *   POST /api/skills/install {source}        → 201 { skill:{name,path}, versioned, version? }
+ *   GET  /api/skills/catalog?q=            → { results:[{name,description?,source?}] } (502 catalog_unreachable)
+ *   GET  /api/skills/:name/versions           → { versions:[{id,createdAt,files:[...]}] }
+ *   POST /api/skills/:name/rollback {version} → { skill:{name,path}, restored } */
+async function onSkillInstall(source) {
+  const src = String(source || '').trim();
+  if (!src) { banner('Indiquez une source : URL git https:, URL raw de SKILL.md, ou skills.sh:id.', true); return; }
+  try {
+    const data = await api('/api/skills/install', { method: 'POST', body: { source: src } });
+    const s = (data && data.skill) || {};
+    banner('Skill « ' + (s.name || '?') + ' » installée' +
+      (data && data.versioned ? ' (état précédent versionné : ' + (data.version || '') + ')' : '') + '.', false);
+    await refreshSkills();
+  } catch (e) {
+    if (e.status !== 401) banner('Install : ' + e.message, true);
+  }
+}
+
+async function onSkillCatalog() {
+  const q = byId('skill-catalog-q').value.trim();
+  const box = byId('skill-catalog-results');
+  box.replaceChildren();
+  box.appendChild(el('p', 'dim small', 'recherche dans le catalogue…'));
+  try {
+    const data = await api('/api/skills/catalog?q=' + encodeURIComponent(q));
+    const results = (data && data.results) || [];
+    box.replaceChildren();
+    if (!results.length) {
+      box.appendChild(el('p', 'empty', 'Aucun résultat pour « ' + q + ' ».'));
+      return;
+    }
+    for (const r of results) {
+      const card = el('div', 'card');
+      const head = el('div', 'card-head');
+      head.appendChild(el('strong', null, String(r.name || '')));
+      const inst = el('button', 'btn-mini primary', 'Installer');
+      inst.type = 'button';
+      inst.dataset.action = 'install-catalog';
+      inst.dataset.source = String(r.source || ('skills.sh:' + String(r.name || '')));
+      head.appendChild(inst);
+      card.appendChild(head);
+      if (r.description) card.appendChild(el('p', 'dim', truncate(String(r.description), 200)));
+      if (r.source) card.appendChild(el('p', 'dim small', 'source : ' + String(r.source)));
+      box.appendChild(card);
+    }
+  } catch (e) {
+    box.replaceChildren();
+    if (e.status !== 401) box.appendChild(el('p', 'empty', 'Catalogue : ' + e.message));
+  }
+}
+
+function onSkillCatalogResultsClick(ev) {
+  const b = ev.target.closest('button[data-action="install-catalog"]');
+  if (b) onSkillInstall(b.dataset.source);
+}
+
+function renderSkillVersions(name, box, versions) {
+  box.replaceChildren();
+  if (!versions.length) {
+    box.appendChild(el('p', 'dim small',
+      'Aucune version enregistrée pour « ' + name + ' » — une version est créée à chaque install/rollback qui écrase un dossier existant.'));
+    return;
+  }
+  box.appendChild(el('p', 'dim small', versions.length + ' version(s) de « ' + name + ' » — restaurer = rollback (l’état courant est d’abord versionné).'));
+  for (const v of versions) {
+    const row = el('div', 'version-row');
+    row.appendChild(el('span', 'badge dir', String(v.id || '')));
+    if (v.createdAt) row.appendChild(el('span', 'dim small', fmtTs(v.createdAt)));
+    const files = Array.isArray(v.files) ? v.files : [];
+    row.appendChild(el('span', 'dim small', files.length + ' fichier(s)' +
+      (files.length ? ' : ' + files.slice(0, 6).join(', ') + (files.length > 6 ? '…' : '') : '')));
+    const rb = el('button', 'btn-mini', 'Restaurer');
+    rb.type = 'button';
+    rb.dataset.action = 'rollback';
+    rb.dataset.name = name;
+    rb.dataset.version = String(v.id || '');
+    row.appendChild(rb);
+    box.appendChild(row);
+  }
+}
+
+/* ---------- v9 §48.5/§48.7 — catégorie Réglages « v9 » (options de run par source) ----------
+ * Persistance : PUT /api/settings { v9:{ platformApprovals:{source:policy},
+ * platformToolsets:{source:[globs]}, injectSoul:bool } } — la clé v9 est normalisée côté serveur
+ * (store.saveSettings → sanitizeV9, whitelists + plafonds). GET /api/settings ne renvoie pas
+ * encore la clé v9 : le formulaire retombe sur le cache local (localStorage vcw.settingsV9). */
+const V9_SOURCES = ['web', 'telegram', 'discord', 'slack', 'whatsapp', 'cron'];
+const V9_CACHE_KEY = 'vcw.settingsV9';
+
+function currentV9() {
+  const fromServer = state.settings && state.settings.v9;
+  if (fromServer && typeof fromServer === 'object' && !Array.isArray(fromServer)) return fromServer;
+  if (state.settingsV9 && typeof state.settingsV9 === 'object') return state.settingsV9;
+  try {
+    const raw = localStorage.getItem(V9_CACHE_KEY);
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p && typeof p === 'object' && !Array.isArray(p)) return p;
+    }
+  } catch { /* ignore */ }
+  return {};
+}
+
+function fillV9Form() {
+  const v9 = currentV9();
+  const pa = (v9 && v9.platformApprovals) || {};
+  const ts = (v9 && v9.platformToolsets) || {};
+  const m = state.meta || {};
+  const policies = Array.isArray(m.approvalPolicies) && m.approvalPolicies.length
+    ? m.approvalPolicies
+    : ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+  for (const s of V9_SOURCES) {
+    const sel = byId('v9-approval-' + s);
+    if (sel) {
+      fillSelect(sel, [{ value: '', label: 'Par défaut' }].concat(policies.map((p) => ({ value: p, label: p }))), pa[s] || '');
+    }
+    const inp = byId('v9-toolset-' + s);
+    if (inp) inp.value = Array.isArray(ts[s]) ? ts[s].join(', ') : '';
+  }
+  byId('v9-inject-soul').checked = !v9 || v9.injectSoul !== false;
+}
+
+async function onV9Submit(ev) {
+  ev.preventDefault();
+  const v9 = {
+    platformApprovals: {},
+    platformToolsets: {},
+    injectSoul: byId('v9-inject-soul').checked,
+  };
+  for (const s of V9_SOURCES) {
+    const pol = byId('v9-approval-' + s).value;
+    if (pol) v9.platformApprovals[s] = pol;
+    const csv = byId('v9-toolset-' + s).value.trim();
+    if (csv) v9.platformToolsets[s] = csv.split(',').map((g) => g.trim()).filter(Boolean);
+  }
+  const st = byId('v9-status');
+  st.textContent = 'enregistrement…';
+  try {
+    await api('/api/settings', { method: 'PUT', body: { v9 } });
+    state.settingsV9 = v9;
+    try { localStorage.setItem(V9_CACHE_KEY, JSON.stringify(v9)); } catch { /* ignore */ }
+    await refreshSettings();
+    fillV9Form();
+    st.textContent = 'enregistré ' + fmtTime(Date.now());
+    banner('Réglages v9 enregistrés (clé « v9 » des réglages serveur).', false);
+  } catch (e) {
+    st.textContent = '';
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
 /* ---------- wiring ---------- */
 function wireEvents() {
   window.addEventListener('hashchange', route);
@@ -6264,9 +7094,29 @@ function wireEvents() {
     if (kbViewModal && !kbViewModal.hidden) closeKanbanTaskView();
   });
   byId('composer').addEventListener('submit', onSend);
+  // v9 — scroll sticky du chat + bouton « retour en bas »
+  byId('chat-log').addEventListener('scroll', () => {
+    state.chatSticky = isChatAtBottom(chatLog());
+    updateScrollBtn();
+  });
+  byId('scroll-bottom-btn').addEventListener('click', () => {
+    state.chatSticky = true;
+    scrollChat(true);
+  });
   byId('composer-stop').addEventListener('click', onStop);
   byId('composer-input').addEventListener('keydown', onComposerKeydown);
   byId('composer-input').addEventListener('input', autoResize);
+  // v9 vision — Ctrl+V image : sur toute la vue chat (textarea OU journal), le collage de
+  // texte reste natif (on n'intercepte que les items image)
+  byId('chat-view').addEventListener('paste', onComposerPaste);
+  byId('composer-images').addEventListener('click', (ev) => {
+    const rm = ev.target.closest('button.attachment-remove');
+    if (rm && rm.closest('.img-chip')) {
+      const name = rm.closest('.img-chip').dataset.name;
+      state.pendingImages = state.pendingImages.filter((i) => i.name !== name);
+      renderImageChips();
+    }
+  });
   // pièces jointes du composer (§16.2.3)
   byId('composer-attach').addEventListener('click', openFilePicker);
   byId('composer-file').addEventListener('change', onComposerFiles);
@@ -6279,6 +7129,9 @@ function wireEvents() {
   byId('chat-log').addEventListener('click', onChatLogClick);
   byId('subagent-modal-body').addEventListener('click', onChatLogClick); // bouton Copier des blocs de code dans la modale
   byId('team-transcript').addEventListener('click', onChatLogClick);
+  byId('team-transcript').addEventListener('scroll', () => {
+    state.teamSticky = isChatAtBottom(byId('team-transcript'));
+  });
   byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderProjectSidebar(); });
   byId('team-detail-toggle').addEventListener('click', () => {
     state.teamDetail = !state.teamDetail;
@@ -6433,6 +7286,43 @@ function wireEvents() {
   byId('skill-sync-modal-close').addEventListener('click', closeSkillSyncModal);
   byId('skill-sync-modal-backdrop').addEventListener('click', closeSkillSyncModal);
   byId('skill-sync-cancel').addEventListener('click', closeSkillSyncModal);
+  // v9 §48.4 — skills : install depuis une source + recherche catalogue skills.sh
+  byId('skill-install-btn').addEventListener('click', () => onSkillInstall(byId('skill-install-source').value));
+  byId('skill-install-source').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); onSkillInstall(byId('skill-install-source').value); }
+  });
+  byId('skill-catalog-btn').addEventListener('click', onSkillCatalog);
+  byId('skill-catalog-q').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); onSkillCatalog(); }
+  });
+  byId('skill-catalog-results').addEventListener('click', onSkillCatalogResultsClick);
+  // v9 §48.7 — vue Appairage (pairing) : délégation clic (approve/reject/revoke) + change (config)
+  const pairingView = byId('view-pairing');
+  if (pairingView) {
+    pairingView.addEventListener('click', onPairingClick);
+    pairingView.addEventListener('change', onPairingConfigChange);
+  }
+  byId('pair-refresh').addEventListener('click', () => {
+    loadPairing().catch((e) => { if (e.status !== 401) banner(e.message, true); });
+  });
+  // v9 §48.7 — vue Mémoire
+  byId('mem-profile').addEventListener('change', onMemProfileChange);
+  byId('mem-refresh').addEventListener('click', () => {
+    loadMemDocs().catch((e) => { if (e.status !== 401) banner(e.message, true); });
+  });
+  byId('mem-tabs').addEventListener('click', onMemTabClick);
+  byId('mem-save').addEventListener('click', onMemSave);
+  byId('mem-curator').addEventListener('click', onMemCurator);
+  // v9 §48.7 — vue Analytics
+  byId('ana-refresh').addEventListener('click', () => {
+    loadAnalytics().catch((e) => { if (e.status !== 401) banner(e.message, true); });
+  });
+  byId('ana-days').addEventListener('change', () => {
+    loadAnalytics().catch((e) => { if (e.status !== 401) banner(e.message, true); });
+  });
+  // v9 §48.5 — catégorie Réglages « v9 » (options de run par source)
+  const v9Form = byId('v9-form');
+  if (v9Form) v9Form.addEventListener('submit', onV9Submit);
   // vue Kanban (addendum v8 §19) : barre de sélection du board, délégation des cartes, 3 modales
   byId('kanban-board-select').addEventListener('change', onKanbanBoardSelect);
   byId('kanban-board-add').addEventListener('click', () => openKanbanBoardModal(null));

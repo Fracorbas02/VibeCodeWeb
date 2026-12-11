@@ -51,6 +51,19 @@
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="4.6" height="16" rx="1.6"/><rect x="9.7" y="4" width="4.6" height="10" rx="1.6"/><rect x="15.9" y="4" width="4.6" height="13" rx="1.6"/></svg>
         <span class="nav-label">Kanban</span>
       </a>
+      <!-- v9 §48.7 : Appairage (pairing gateway), Mémoire (MEMORY/USER/SOUL), Analytics -->
+      <a href="#/pairing" data-route="#/pairing" title="Appairage des chats gateway">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13.5a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.6 1.6"/><path d="M14 10.5a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.6-1.6"/></svg>
+        <span class="nav-label">Appairage</span>
+      </a>
+      <a href="#/memory" data-route="#/memory" title="Mémoire des profils (MEMORY / USER / SOUL)">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 3.5 8l8.5 4.5L20.5 8z"/><path d="M3.5 12.5 12 17l8.5-4.5"/><path d="M3.5 17 12 21.5 20.5 17"/></svg>
+        <span class="nav-label">Mémoire</span>
+      </a>
+      <a href="#/analytics" data-route="#/analytics" title="Analytics (sessions, runs, tokens) et logs">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 20.5h17"/><path d="M6.5 20.5v-6"/><path d="M11 20.5V8"/><path d="M15.5 20.5v-9"/><path d="M20 20.5V5"/></svg>
+        <span class="nav-label">Analytics</span>
+      </a>
     </nav>
     <span class="topbar-right">
       <button type="button" id="theme-btn" class="icon-btn rail-btn" title="Thème clair / sombre" aria-label="Basculer le thème clair / sombre">
@@ -143,6 +156,7 @@
           </div>
         </div>
         <div id="chat-log" aria-live="polite"><p class="empty">Créez un chat (« + Nouveau chat ») ou sélectionnez une conversation dans la barre latérale.</p></div>
+        <button type="button" id="scroll-bottom-btn" class="scroll-bottom" hidden title="Aller au message le plus récent">↓</button>
         <!-- barre des sous-agents en cours (lecture seule), juste au-dessus du composer -->
         <div id="subagent-bar" hidden>
           <button type="button" id="subagent-toggle">⚙ <span id="subagent-count">0</span> sous-agent(s) en cours <span id="subagent-chev">▸</span></button>
@@ -216,9 +230,10 @@
         </div>
         <form id="composer">
           <div id="composer-attachments" class="attachments" hidden></div>
+          <div id="composer-images" class="attachments" hidden></div>
           <div class="composer-pill">
             <button type="button" id="composer-attach" class="attach-btn" title="Joindre un fichier texte (≤ 400 Ko)" aria-label="Joindre un fichier">+</button>
-            <input type="file" id="composer-file" multiple hidden accept="text/*,.md,.txt,.json,.js,.ts,.py,.css,.html,.csv,.log,.yml,.yaml,.toml">
+            <input type="file" id="composer-file" multiple hidden accept="text/*,.md,.txt,.json,.js,.ts,.py,.css,.html,.csv,.log,.yml,.yaml,.toml,image/png,image/jpeg,image/webp,image/gif">
             <textarea id="composer-input" rows="1" placeholder="Écrivez votre message… (Entrée : envoyer · Maj+Entrée : saut de ligne)" aria-label="Message"></textarea>
             <div class="composer-btns">
               <button type="submit" id="composer-send" class="send-btn" title="Envoyer (Entrée)" aria-label="Envoyer">↑</button>
@@ -415,6 +430,20 @@
             <button type="button" id="skill-sync-btn">+ Synchroniser un dépôt</button>
           </div>
           <div id="skill-list" class="card-list"></div>
+
+          <!-- v9 §48.4 : marketplace — install depuis une source + recherche catalogue skills.sh -->
+          <h3>Installer depuis une source</h3>
+          <p class="dim small">Source acceptée : URL git <code>https:</code> (hosts allowlistés : github.com, raw.githubusercontent.com, codeload.github.com, skills.sh, api.skills.sh), URL raw d’un <code>SKILL.md</code>, ou <code>skills.sh:&lt;id&gt;</code>. Si la skill existe déjà, l’ancien dossier est d’abord versionné (<code>~/.vibe/skills/.versions/</code>) — jamais d’écrasement silencieux.</p>
+          <div class="btn-row tight">
+            <input type="text" id="skill-install-source" maxlength="500" placeholder="https://github.com/org/repo ou skills.sh:mon-id" aria-label="Source d’installation de la skill">
+            <button type="button" id="skill-install-btn" class="primary">Installer</button>
+          </div>
+          <h3>Catalogue skills.sh</h3>
+          <div class="btn-row tight">
+            <input type="search" id="skill-catalog-q" maxlength="200" placeholder="Rechercher dans le catalogue…" aria-label="Recherche dans le catalogue skills.sh">
+            <button type="button" id="skill-catalog-btn">Rechercher</button>
+          </div>
+          <div id="skill-catalog-results" class="card-list"></div>
         </div>
 
         <div class="panel">
@@ -489,6 +518,88 @@
           </div>
         </div>
         <p id="kanban-empty" class="empty" hidden>Aucun board — créez-en un avec « + Board ».</p>
+      </section>
+
+      <!-- Vue Appairage (v9 §48.2) : config pairing + demandes en attente + chats approuvés.
+           Toutes les mutations passent par api() (PATCH /api/pairing/config, POST approve/reject,
+           DELETE approved/:platform/:chatId). -->
+      <section id="view-pairing" class="view" hidden>
+        <h2>Appairage</h2>
+        <p class="dim small">Contrôle d’accès des chats gateway (façon Hermes) : tant qu’un chat n’est pas approuvé, aucun run n’est lancé et un acquittement unique est envoyé. Le code à 6 caractères sert à identifier la demande (il n’est jamais journalisé côté serveur).</p>
+        <div class="panel">
+          <h3>Configuration</h3>
+          <div class="check-row">
+            <label class="check"><input type="checkbox" id="pair-cfg-allow-all"> Autoriser tous les utilisateurs (allowAllUsers)</label>
+            <label class="check"><input type="checkbox" id="pair-cfg-pairing-required"> Exiger un appairage (pairingRequired)</label>
+            <label class="check"><input type="checkbox" id="pair-cfg-dm-only"> Restreindre aux messages privés (dmOnly)</label>
+            <button type="button" id="pair-refresh" class="btn-mini">Rafraîchir</button>
+            <span id="pair-status" class="dim small"></span>
+          </div>
+          <p class="dim small">Les cases sont enregistrées immédiatement (PATCH <code>/api/pairing/config</code>).</p>
+        </div>
+        <h3>Demandes en attente <span class="badge" id="pair-pending-count">0</span></h3>
+        <div id="pair-pending-list" class="card-list"></div>
+        <h3>Chats approuvés <span class="badge ok" id="pair-approved-count">0</span></h3>
+        <div id="pair-approved-list" class="card-list"></div>
+      </section>
+
+      <!-- Vue Mémoire (v9 §48.1) : MEMORY.md / USER.md / SOUL.md d’un profil + curator.
+           GET /api/profiles (liste), GET /api/profiles/:name/memory, PUT …/memory/:kind,
+           POST …/memory/curate → bascule sur la session de curation. -->
+      <section id="view-memory" class="view" hidden>
+        <h2>Mémoire</h2>
+        <p class="dim small">Mémoire persistante façon Hermes : <code>MEMORY.md</code>, <code>USER.md</code> et <code>SOUL.md</code> du profil (<code>~/.vibecodeweb/profiles/&lt;nom&gt;/</code>). Le curator lance un run vibe dédié qui lit/écrit ces fichiers via les outils <code>vcw_memory_read</code> / <code>vcw_memory_write</code>.</p>
+        <div class="panel">
+          <div class="form-grid">
+            <label for="mem-profile">Profil</label>
+            <div class="btn-row tight mem-toolbar">
+              <select id="mem-profile" aria-label="Profil"></select>
+              <button type="button" id="mem-refresh" class="btn-mini">Rafraîchir</button>
+              <button type="button" id="mem-curator" class="primary">Lancer le curator</button>
+              <span id="mem-curator-status" class="dim small"></span>
+            </div>
+          </div>
+          <div id="mem-tabs" class="mem-tabs" role="tablist" aria-label="Document de mémoire">
+            <button type="button" class="active" data-kind="memory" role="tab" aria-selected="true">Mémoire (MEMORY.md)</button>
+            <button type="button" data-kind="user" role="tab" aria-selected="false">Utilisateur (USER.md)</button>
+            <button type="button" data-kind="soul" role="tab" aria-selected="false">SOUL (SOUL.md)</button>
+          </div>
+          <label for="mem-content">Contenu</label>
+          <textarea id="mem-content" rows="18" maxlength="100000" spellcheck="false" placeholder="Contenu du document…"></textarea>
+          <div class="btn-row">
+            <button type="button" id="mem-save" class="primary">Enregistrer</button>
+            <span id="mem-status" class="dim small"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Vue Analytics (v9 §48.6) : totaux + tableau par jour (GET /api/analytics/summary?days=),
+           aperçu des logs (GET /api/logs?file=audit.log) et lien vers #/audit. -->
+      <section id="view-analytics" class="view" hidden>
+        <h2>Analytics</h2>
+        <p class="dim small">Agrégats sur les sessions du serveur (fenêtre UTC) : sessions, runs et tokens consommés. Aucun contenu de message n’est exposé.</p>
+        <div class="btn-row tight">
+          <label for="ana-days" class="dim small">Fenêtre</label>
+          <select id="ana-days" aria-label="Fenêtre en jours">
+            <option value="7" selected>7 jours</option>
+            <option value="30">30 jours</option>
+            <option value="90">90 jours</option>
+          </select>
+          <button type="button" id="ana-refresh" class="btn-mini">Rafraîchir</button>
+          <a href="#/audit" class="btn-like btn-mini" title="Page complète du journal d’audit">Journal d’audit complet →</a>
+        </div>
+        <h3>Totaux</h3>
+        <div id="ana-totals" class="stat-grid"></div>
+        <h3>Par jour</h3>
+        <table class="audit" id="ana-days-table">
+          <thead><tr>
+            <th>Date</th><th>Sessions</th><th>Runs</th><th>Entrée</th><th>Sortie</th><th>Cache read</th><th>Cache write</th><th>Raisonnement</th><th>Total</th>
+          </tr></thead>
+          <tbody id="ana-days-body"></tbody>
+        </table>
+        <h3>Dernières entrées du journal</h3>
+        <p class="dim small">Via <code>GET /api/logs?file=audit.log</code> — page complète : <a href="#/audit">journal d’audit</a>.</p>
+        <div id="ana-logs"></div>
       </section>
 
       <!-- Vue réglages : réglages globaux + MCP + méta + audit -->
@@ -639,6 +750,51 @@
             <div class="btn-row">
               <button type="submit" id="tool-submit" class="primary">Enregistrer</button>
               <button type="button" id="tool-cancel">Annuler</button>
+            </div>
+          </form>
+              </section>
+              <!-- v9 §48.5/§48.7 : catégorie « v9 » — options de run par source (approval, toolsets CSV)
+                   + injection du SOUL. Persistées via PUT /api/settings, clé « v9 » :
+                   { platformApprovals:{source:policy}, platformToolsets:{source:[globs]}, injectSoul:bool }. -->
+              <section class="settings-cat" id="cat-v9" data-cat="v9">
+          <h2>v9 — options de run par source</h2>
+          <p class="dim small">Façon Hermes : la politique d’approbation et les toolsets (globs d’outils) s’appliquent selon la <strong>source</strong> du run (<code>web</code>, plateforme gateway <code>telegram</code>/<code>discord</code>/<code>slack</code>/<code>whatsapp</code>, ou <code>cron</code>) ; le SOUL.md de l’agent est injecté dans le premier message du run. Persisté dans les réglages serveur (clé <code>v9</code> de <code>data/settings.json</code>).</p>
+          <form id="v9-form" class="panel">
+            <h3>Approbation par source</h3>
+            <div class="form-grid">
+              <label for="v9-approval-web">web</label>
+              <select id="v9-approval-web"></select>
+              <label for="v9-approval-telegram">telegram</label>
+              <select id="v9-approval-telegram"></select>
+              <label for="v9-approval-discord">discord</label>
+              <select id="v9-approval-discord"></select>
+              <label for="v9-approval-slack">slack</label>
+              <select id="v9-approval-slack"></select>
+              <label for="v9-approval-whatsapp">whatsapp</label>
+              <select id="v9-approval-whatsapp"></select>
+              <label for="v9-approval-cron">cron</label>
+              <select id="v9-approval-cron"></select>
+            </div>
+            <h3>Toolsets par source (CSV de globs d’outils)</h3>
+            <div class="form-grid">
+              <label for="v9-toolset-web">web</label>
+              <input type="text" id="v9-toolset-web" maxlength="2000" placeholder="fs_*, *vcw_*">
+              <label for="v9-toolset-telegram">telegram</label>
+              <input type="text" id="v9-toolset-telegram" maxlength="2000" placeholder="fs_*, *vcw_*">
+              <label for="v9-toolset-discord">discord</label>
+              <input type="text" id="v9-toolset-discord" maxlength="2000" placeholder="fs_*, *vcw_*">
+              <label for="v9-toolset-slack">slack</label>
+              <input type="text" id="v9-toolset-slack" maxlength="2000" placeholder="fs_*, *vcw_*">
+              <label for="v9-toolset-whatsapp">whatsapp</label>
+              <input type="text" id="v9-toolset-whatsapp" maxlength="2000" placeholder="fs_*, *vcw_*">
+              <label for="v9-toolset-cron">cron</label>
+              <input type="text" id="v9-toolset-cron" maxlength="2000" placeholder="fs_*, *vcw_*">
+            </div>
+            <h3>Injection du SOUL</h3>
+            <label class="check"><input type="checkbox" id="v9-inject-soul" checked> Injecter le SOUL.md de l’agent dans le premier message de chaque run (tronqué à 8 000 car.)</label>
+            <div class="btn-row">
+              <button type="submit" id="v9-save" class="primary">Enregistrer</button>
+              <span id="v9-status" class="dim small"></span>
             </div>
           </form>
               </section>

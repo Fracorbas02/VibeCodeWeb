@@ -13,6 +13,8 @@ import path from 'node:path';
 import { sanitizedChildEnv } from './config.js';
 import { assertWorkdir, RE_ID } from './paths.js';
 import { parseToml } from '../features/mcp.js'; // parseur TOML du kit (même import que vibeconfig.js, aucun cycle)
+import { resolveSessionRunOptions } from './runopts.js'; // addendum v9 §48.5 (B5) — options de run façon Hermes (module pur)
+import { readProfileSoul } from '../features/profiles.js'; // §48.5 — SOUL du profil de l'agent (lecture seule ; aucun cycle : profiles.js n'importe que mcp.js → core/config.js)
 
 const STDERR_MAX = 64 * 1024;
 const KILL_GRACE_MS = 5000;
@@ -103,6 +105,19 @@ export function buildSkillsPrefix(session, config, logger) {
 
 // Prompt effectif : au premier run d'une session, préfixe le texte du bloc skills + séparateur.
 // firstRun explicite (en mode ACP, session.vibeSessionId est déjà renseigné au moment du prompt).
+/* v9 vision — construit le tableau `prompt` de session/prompt : bloc texte + un bloc
+ * ImageContentBlock par image jointe ({type:'image', data:<base64>, mimeType, uri}),
+ * exactement ce que vibe-acp projette en ImageAttachment (png/jpeg/gif/webp, ≤ 8, ≤ 10 MiB encodé). */
+export function buildPromptBlocks(text, images) {
+  const blocks = [{ type: 'text', text }];
+  for (const im of Array.isArray(images) ? images : []) {
+    if (im && typeof im.dataBase64 === 'string' && im.dataBase64 && typeof im.mimeType === 'string') {
+      blocks.push({ type: 'image', data: im.dataBase64, mimeType: im.mimeType, uri: String(im.name || 'image') });
+    }
+  }
+  return blocks;
+}
+
 export function applySkillsPrefix(session, config, text, firstRun, logger) {
   if (!firstRun) return text;
   const block = buildSkillsPrefix(session, config, logger);
@@ -295,6 +310,16 @@ export function scanSubagents(parentSessionId, { withEntries = false, maxEntries
 export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
   const runs = new Map(); // runId -> run
 
+  // addendum v9 §48.5 (B5) — options de run « façon Hermes » résolues pour chaque run.
+  // readSoul lit le SOUL.md du profil de l'agent (readProfileSoul, lecture seule) ;
+  // toute erreur → '' (un SOUL illisible ne bloque jamais le run).
+  const readSoul = (name) => {
+    try { return readProfileSoul({ config }, name); } catch { return ''; }
+  };
+  function runOptsFor(session, opts = {}) {
+    return resolveSessionRunOptions({ config, store, session, gateway: opts.gateway, readSoul });
+  }
+
   // Détection au boot : `vibe-acp --version` exit 0 → ACP dispo
   function detect() {
     return new Promise((resolve) => {
@@ -408,6 +433,16 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     // avant chaque spawn, sinon on refuse le run (le store a pu être altéré hors UI)
     const workdirReal = assertWorkdir(config.allowedDirs, session.workdir);
     const runId = crypto.randomUUID();
+    // addendum v9 §48.5 (B5) — options de run résolues pour cette session
+    // (source = session.gateway || opts.gateway || session.source || 'web')
+    const runOpts = runOptsFor(session, opts);
+    logger.info(
+      'run options',
+      'source=' + runOpts.source,
+      'policy=' + runOpts.approvalPolicy,
+      'toolsets=' + runOpts.toolGlobs.length,
+      'soul=' + (runOpts.promptPrefix ? runOpts.promptPrefix.length + ' car.' : 'non')
+    ); // jamais de contenu (SOUL, prompt, globs) loggué
     // §16.1.3 — premier run d'une session neuve : le prompt sera préfixé des skills préchargées
     // (capturé ici car session.vibeSessionId est renseigné juste après session/new)
     const firstRun = !session.vibeSessionId;
@@ -415,7 +450,7 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       child: null, sessionId: session.id, runId, acpSessionId: null,
       stopRequested: false, timedOut: false, finished: false, ndjsonOverflow: false,
       ip: opts.ip || '-', acc: new Map(), timer: null, notify: null,
-      subTimer: null, subs: [], subLines: {},
+      subTimer: null, subs: [], subLines: {}, runOpts, // §48.5
     };
     runs.set(runId, run);
     session.activeRunId = runId;
@@ -423,7 +458,11 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
     store.saveSession(session);
 
     // entrée user persistée + diffusée (le prompt ACP n'émet pas de user_message_chunk)
-    pushEntry(session, { id: 'user-' + runId, type: 'user', role: 'user', text, ts: Date.now() });
+    // v9 vision — images jointes annotées (métadonnées seulement, jamais le base64)
+    const imgMeta = Array.isArray(opts.images) && opts.images.length
+      ? opts.images.map(({ name, mimeType }) => ({ name, mimeType }))
+      : undefined;
+    pushEntry(session, { id: 'user-' + runId, type: 'user', role: 'user', text, ts: Date.now(), ...(imgMeta ? { images: imgMeta } : {}) });
 
     let stderrBuf = '';
     let child;
@@ -455,7 +494,8 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
       const p = msg.params || {};
       const options = Array.isArray(p.options) ? p.options : [];
       const allow = options.find((o) => o.optionId === 'allow_once') || options.find((o) => o.kind === 'allow_once') || options[0];
-      const policy = session.approvalPolicy || config.defaultApproval;
+      // §48.5 — policy RÉSOLUE du run (session > platformApprovals[source] > défaut)
+      const policy = (run.runOpts && run.runOpts.approvalPolicy) || session.approvalPolicy || config.defaultApproval;
       if (policy === 'ask' || !allow) {
         // mode ask : pas d'UI d'approbation ici → refus propre + ligne d'info dans le flux
         reply(msg.id, { outcome: { outcome: 'cancelled' } });
@@ -630,7 +670,8 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
           store.saveSession(session);
         }
 
-        const modeId = session.approvalPolicy || config.defaultApproval;
+        // §48.5 — policy résolue du run (session > platformApprovals[source] > défaut)
+        const modeId = runOpts.approvalPolicy;
         if (modeId) {
           await request('session/set_mode', { sessionId: acpSessionId, modeId }).catch((e) => logger.warn('set_mode', modeId, ':', e.message));
         }
@@ -644,10 +685,25 @@ export function createAcpBridge({ config, store, logger, sse, audit, emit }) {
         }
         await request('session/set_config_option', { sessionId: acpSessionId, configId: 'max_turns', value: String(config.maxTurns) })
           .catch((e) => logger.warn('set_config_option max_turns:', e.message));
+        // §48.5 — toolsets par source : `vibe-acp` n'a pas de flag CLI (vibe-acp --help),
+        // on passe par set_config_option 'enabled_tools' en best-effort (ignoré si le
+        // binaire ne connaît pas cette clé — loggé en warn, jamais bloquant)
+        if (runOpts.toolGlobs.length > 0) {
+          await request('session/set_config_option', { sessionId: acpSessionId, configId: 'enabled_tools', value: runOpts.toolGlobs })
+            .catch((e) => logger.warn('set_config_option enabled_tools ignoré:', String(e.message || e).slice(0, 120)));
+        }
 
-        // §16.1.3 — au premier session/prompt d'une session neuve, préfixe le prompt du bloc skills
-        const promptText = applySkillsPrefix(session, config, text, firstRun, logger);
-        const res = await request('session/prompt', { sessionId: acpSessionId, prompt: [{ type: 'text', text: promptText }] });
+        // §16.1.3 + §48.5 — au premier session/prompt d'une session neuve, préfixe le prompt
+        // du bloc skills ET du bloc SOUL (injecté au premier message du run uniquement)
+        const textWithSoul = (firstRun && runOpts.promptPrefix) ? runOpts.promptPrefix + text : text;
+        // v9 vision — mentionne les images dans le texte + blocs image ACP (vibe-acp les projette)
+        const imgMention = (Array.isArray(opts.images) && opts.images.length)
+          ? '\n\n[Images jointes : ' + opts.images.map((i) => i.name).join(', ') + ']'
+          : '';
+        // v9.2 — hint de profil au 1er run (comme le SOUL) : l'agent connaît sa clé de profil
+        const hint = (firstRun && runOpts.profileHint) ? runOpts.profileHint : '';
+        const promptText = applySkillsPrefix(session, config, textWithSoul + imgMention + hint, firstRun, logger);
+        const res = await request('session/prompt', { sessionId: acpSessionId, prompt: buildPromptBlocks(promptText, opts.images) });
         // fermeture propre : libère la session dans le catalogue (évite « Session is already open » au run suivant)
         try { await request('session/close', { sessionId: acpSessionId }); } catch {}
         try { child.stdin.end(); } catch {}

@@ -1,0 +1,187 @@
+// src/core/runopts.js — addendum v9 §48.5 (bloc B5) : options de run « façon Hermes ».
+// Module PUREMENT FONCTIONNEL (aucun import, aucune I/O) → testable à l'unité :
+//   - resolveRunOptions({ session, settings, config, soul })
+//       → { source, approvalPolicy, toolGlobs:[], promptPrefix }
+//   - resolveSessionRunOptions({ config, store, settings, session, gateway, readSoul })
+//       → variante « câblée » pour les ponts (vibe.js / vibe-acp.js) : lit les settings
+//         via store.getSettings(), lit le SOUL via readSoul(name) (injecté par l'appelant
+//         pour garder ce module pur — readProfileSoul vient de src/features/profiles.js),
+//         et tient compte d'un gateway passé en option de run (opts.gateway, ex. gateway.js)
+//         quand la session n'a ni gateway ni source.
+//   - sanitizeV9(v9) → normalise la clé settings.v9 (persistée via store.saveSettings).
+//
+// Contrat §48.5 :
+//   source          = session.gateway || session.source || 'web'
+//   approvalPolicy  = session.approvalPolicy || settings.v9.platformApprovals[source] || config.defaultApproval
+//   toolGlobs       = settings.v9.platformToolsets[source] || []
+//   promptPrefix    = (settings.v9.injectSoul !== false && soul non vide)
+//                     ? ("\n\n[SOUL]\n" + soul + "\n[/SOUL]\n").slice(0, 8000) : ''
+//                     → injecté sur le PREMIER message du run uniquement (même pattern que
+//                       applySkillsPrefix : 1er run de la session, !session.vibeSessionId).
+//
+// Sécurité : validation stricte partout (whitelists, regex), aucune confiance dans les
+// settings lus sur disque (ils peuvent être édités à la main ou restaurés d'un backup) :
+// toute valeur invalide retombe sur le défaut sûr. Jamais de contenu loggué.
+
+// même regex que src/core/paths.js (redéfinie ici pour garder ce module 100 % pur)
+export const RE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+// source de run : 'web' | plateforme gateway ('telegram'…) | 'cron'… — whitelist de forme
+export const RE_SOURCE = /^[a-z][a-z0-9-]{0,19}$/;
+// mêmes politiques que server.js / profiles.js (§4)
+export const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+// plafond du prefix SOUL injecté dans le prompt (§48.5 : tronqué à 8 000 car.)
+export const SOUL_MAX_CHARS = 8000;
+// glob d'outils autorisé dans platformToolsets (noms d'outils vibe : file_system.bash,
+// mcp__serveur__outil, *vcw_*…) — pas d'espace, pas de /, pas de contrôle
+export const RE_TOOL_GLOB = /^[A-Za-z0-9_*?[\].:-]{1,128}$/;
+// plafonds anti-abus sur settings.v9 (écriture via store.saveSettings)
+export const V9_SOURCES_MAX = 16; // entrées max par sous-objet
+export const V9_GLOBS_MAX_PER_SOURCE = 32;
+
+function asObj(v) {
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+}
+
+/**
+ * Résout les options d'un run (contrat §48.5). Pure.
+ * @param {object}  args.session  session (champs lus : gateway, source, approvalPolicy, agent)
+ * @param {object}  args.settings réglages persistés (data/settings.json) — clé `v9` optionnelle
+ * @param {object}  args.config   config serveur (champ lu : defaultApproval)
+ * @param {string}  args.soul     contenu du SOUL.md de l'agent de la session ('' si aucun)
+ * @returns {{ source:string, approvalPolicy:string, toolGlobs:string[], promptPrefix:string }}
+ */
+export function resolveRunOptions(args = {}) {
+  const { session, settings, config, soul } = args || {}; // null safe
+  const sess = asObj(session) || {};
+  const st = asObj(settings) || {};
+  const cfg = asObj(config) || {};
+  const v9 = asObj(st.v9) || {};
+
+  // source = session.gateway || session.source || 'web' (valeur invalidée → 'web')
+  let source = sess.gateway || sess.source || 'web';
+  if (typeof source !== 'string' || !RE_SOURCE.test(source)) source = 'web';
+
+  // approvalPolicy = session.approvalPolicy || platformApprovals[source] || config.defaultApproval
+  let approvalPolicy = typeof sess.approvalPolicy === 'string' ? sess.approvalPolicy : '';
+  if (!APPROVAL_POLICIES.includes(approvalPolicy)) approvalPolicy = ''; // valeur session non whitelistée → ignorée
+  if (!approvalPolicy) {
+    const pa = asObj(v9.platformApprovals) || {};
+    const cand = pa[source];
+    if (typeof cand === 'string' && APPROVAL_POLICIES.includes(cand)) approvalPolicy = cand;
+  }
+  if (!approvalPolicy) {
+    approvalPolicy = typeof cfg.defaultApproval === 'string' && APPROVAL_POLICIES.includes(cfg.defaultApproval)
+      ? cfg.defaultApproval
+      : 'smart-approve';
+  }
+
+  // toolGlobs = platformToolsets[source] || [] (chaque glob validé, plafonné)
+  let toolGlobs = [];
+  const ts = asObj(v9.platformToolsets) || {};
+  const raw = ts[source];
+  if (Array.isArray(raw)) {
+    toolGlobs = raw
+      .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g))
+      .slice(0, V9_GLOBS_MAX_PER_SOURCE);
+  }
+  // v9.2 — les toolsets sont une RESTRICTION posée par-dessus la liste de l'agent, jamais un
+  // remplacement brutal : on force toujours '*vcw_*' pour que les outils MCP du pont
+  // « vibecodeweb-tools » (mémoire, kanban, cron, skills…) restent disponibles en session.
+  if (toolGlobs.length && !toolGlobs.includes('*vcw_*')) toolGlobs.push('*vcw_*');
+
+  // promptPrefix : injection du SOUL (sauf injectSoul === false), tronqué à 8 000 car.
+  let promptPrefix = '';
+  const s = typeof soul === 'string' ? soul : '';
+  if (v9.injectSoul !== false && s.trim()) {
+    promptPrefix = ('\n\n[SOUL]\n' + s + '\n[/SOUL]\n').slice(0, SOUL_MAX_CHARS);
+  }
+
+  // v9.2 — hint de profil : l'agent connaît sa clé de profil sans appeler vcw_profiles_list
+  // (injecté au premier run uniquement, comme le SOUL)
+  let profileHint = '';
+  const agent = typeof sess.agent === 'string' ? sess.agent : '';
+  if (agent && RE_ID.test(agent)) {
+    profileHint = `\n\n[Profil VibeCodeWeb : « ${agent} » — pour vcw_memory_read / vcw_memory_write / vcw_soul_read / vcw_profile_memory, passe profile="${agent}".]`;
+  }
+
+  return { source, approvalPolicy, toolGlobs, promptPrefix, profileHint };
+}
+
+/**
+ * Variante « câblée » pour les ponts vibe (src/core/vibe.js, src/core/vibe-acp.js).
+ * - settings : argument explicite, sinon lus via store.getSettings() ;
+ * - soul : lu via readSoul(agent) UNIQUEMENT quand session.agent est renseigné et valide
+ *   (readProfileSoul de profiles.js ; toute erreur → '' — un SOUL illisible ne bloque pas le run) ;
+ * - gateway : opts.gateway du startRun (ex. gateway.js passe la plateforme) sert de source
+ *   seulement si la session n'a ni `gateway` ni `source` (la session persistée reste prioritaire).
+ * Toujours pure (readSoul injecté) : aucun import, aucune I/O directe.
+ */
+export function resolveSessionRunOptions(args = {}) {
+  const { config, store, settings, session, gateway, readSoul } = args || {}; // null safe
+  const st = settings !== undefined ? settings : (store && typeof store.getSettings === 'function' ? store.getSettings() : {});
+  const sess = asObj(session) || {};
+
+  let soul = '';
+  const agent = typeof sess.agent === 'string' ? sess.agent : '';
+  if (agent && RE_ID.test(agent) && typeof readSoul === 'function') {
+    try {
+      const s = readSoul(agent);
+      if (typeof s === 'string') soul = s;
+    } catch {
+      soul = ''; // SOUL illisible → pas d'injection, run inchangé
+    }
+  }
+
+  let eff = sess;
+  if (typeof gateway === 'string' && RE_SOURCE.test(gateway) && !sess.gateway && !sess.source) {
+    eff = { ...sess, gateway };
+  }
+
+  return resolveRunOptions({ session: eff, settings: st, config, soul });
+}
+
+/**
+ * Normalise la clé `v9` des settings avant persistance (store.saveSettings).
+ * Ne throw JAMAIS (la persistance doit rester totale) : toute valeur invalide est
+ * jetée, un v9 non-objet devient {} ; `null` signifie « supprimer la clé ».
+ * - platformApprovals : { source: policy } avec source RE_SOURCE et policy whitelistée ;
+ * - platformToolsets   : { source: [globs RE_TOOL_GLOB] } ;
+ * - injectSoul         : booléen.
+ */
+export function sanitizeV9(v9) {
+  if (v9 === null) return null;
+  const src = asObj(v9);
+  if (!src) return {};
+  const out = {};
+  const pa = asObj(src.platformApprovals);
+  if (pa) {
+    const m = {};
+    let n = 0;
+    for (const [k, val] of Object.entries(pa)) {
+      if (n >= V9_SOURCES_MAX) break;
+      if (!RE_SOURCE.test(k) || !APPROVAL_POLICIES.includes(val)) continue;
+      m[k] = val;
+      n++;
+    }
+    if (Object.keys(m).length > 0) out.platformApprovals = m;
+  }
+  const ts = asObj(src.platformToolsets);
+  if (ts) {
+    const m = {};
+    let n = 0;
+    for (const [k, val] of Object.entries(ts)) {
+      if (n >= V9_SOURCES_MAX) break;
+      if (!RE_SOURCE.test(k) || !Array.isArray(val)) continue;
+      const globs = val
+        .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g))
+        .slice(0, V9_GLOBS_MAX_PER_SOURCE);
+      if (globs.length > 0) {
+        m[k] = globs;
+        n++;
+      }
+    }
+    if (Object.keys(m).length > 0) out.platformToolsets = m;
+  }
+  if (typeof src.injectSoul === 'boolean') out.injectSoul = src.injectSoul;
+  return out;
+}

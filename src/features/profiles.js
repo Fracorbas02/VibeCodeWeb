@@ -40,6 +40,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import {
   HttpError,
   RE_ID,
@@ -216,12 +217,49 @@ function listProfiles(ctx) {
 
 /* ================= synchro vibe (TOML agent + prompt + AGENTS.md) ================= */
 
-function vibeAgentToml(p) {
+/** enabled_tools lus dans le TOML agent existant (~/.vibe/agents/<name>.toml) ; [] si absent/invalide. */
+function existingAgentTools(vd, name) {
+  try {
+    const doc = parseToml(fs.readFileSync(path.join(vd.agents, `${name}.toml`), 'utf8'));
+    return Array.isArray(doc.enabled_tools) ? doc.enabled_tools.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/* v9.2 — installe les skills bundled du repo (répertoire skills/ à la racine) dans
+ * ~/.vibe/skills si absentes (jamais d'écrasement, fichiers copiés sans symlinks en 0600).
+ * Appelé une fois au boot : rend le skill « vcw-tools » (doc de tous les outils MCP vcw_*)
+ * réellement disponible. */
+function ensureBundledSkills(ctx) {
+  try {
+    const repoSkills = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills');
+    const destBase = vibeDirs(ctx).skills[0]; // ~/.vibe/skills (inscriptible)
+    fs.mkdirSync(destBase, { recursive: true });
+    for (const name of fs.readdirSync(repoSkills)) {
+      const srcDir = path.join(repoSkills, name);
+      if (!fs.statSync(srcDir).isDirectory() || !fs.existsSync(path.join(srcDir, 'SKILL.md'))) continue;
+      const destDir = path.join(destBase, name);
+      if (fs.existsSync(path.join(destDir, 'SKILL.md'))) continue; // jamais d'écrasement
+      fs.mkdirSync(destDir, { recursive: true });
+      for (const f of fs.readdirSync(srcDir)) {
+        const s = path.join(srcDir, f);
+        if (!fs.statSync(s).isFile()) continue;
+        fs.copyFileSync(s, path.join(destDir, f));
+        try { fs.chmodSync(path.join(destDir, f), 0o600); } catch { /* best-effort */ }
+      }
+    }
+  } catch { /* best-effort : ne bloque jamais le boot */ }
+}
+
+function vibeAgentToml(p, extraTools = []) {
   // §39 — enabled_tools est une allowlist GLOB (fnmatch, cf. vibe core/utils/matching.py) :
   // on y ajoute toujours '*vcw_*' pour ne jamais bloquer les outils MCP du serveur
   // « vibecodeweb-tools » (mémoire vcw_memory_write, kanban vcw_kanban_*, sessions, cron…)
-  const tools = [...(p.tools || [])];
-  if (!tools.includes('*vcw_*')) tools.push('*vcw_*');
+  // v9 — on PRÉSERVE aussi les outils déjà présents dans le TOML agent existant (ex.
+  // web_search / web_fetch ajoutés à la main dans ~/.vibe/agents/<name>.toml) :
+  // la synchro du profil ne doit jamais rétrécir la liste d'outils de l'agent.
+  const tools = [...new Set([...(p.tools || []), ...extraTools.filter((t) => typeof t === 'string' && t), '*vcw_*'])].slice(0, 200);
   return (
     `# Agent généré par VibeCodeWeb depuis le profil ~/.vibecodeweb/profiles/${p.name}/profile.toml\n` +
     `# Éditez le profil dans l'UI (vue Profils), pas ce fichier.\n` +
@@ -231,7 +269,7 @@ function vibeAgentToml(p) {
       description: p.description || '',
       system_prompt_id: p.name,
       active_model: p.model || '',
-      enabled_skills: p.skills || [],
+      enabled_skills: (Array.isArray(p.skills) && p.skills.length ? p.skills : ['vcw-tools']), // v9.2 — doc des outils vcw_* par défaut
       enabled_tools: tools,
     })
   );
@@ -247,8 +285,10 @@ function vibePromptMd(p) {
     `Ce profil a une mémoire sur disque : ~/.vibecodeweb/profiles/${p.name}/memory/.\n` +
     `- Ta mémoire (MEMORY.md + USER.md + SESSIONS.md) est injectée dans chaque session via AGENTS.md.\n` +
     `- Quand un échange contient une info importante (décision, config, préférence, procédure, URL),\n` +
-    `  résume-la et ajoute-la toi-même avec l'outil MCP \`vcw_memory_write\` (params : profile="${p.name}", content="…").\n` +
+    `  résume-la et ajoute-la toi-même avec l'outil MCP \`vcw_memory_write\` (params : profile="${p.name}", content="…", kind="memory"|"user"|"soul", kind optionnel = "memory").\n` +
+    `- \`vcw_memory_read\` (params : profile="${p.name}", kind?) et \`vcw_soul_read\` (param profile) relisent la mémoire / la persona.\n` +
     `- \`vcw_sessions_search\` (param q) retrouve le plein texte des conversations passées.\n` +
+    `- Self-improvement (façon Hermes) : quand tu établis une procédure réutilisable (debug,\n  déploiement, revue de code…), écris-la TOI-MÊME en skill avec \`vcw_skill_write\`\n  (params : name, description, content) dans ~/.vibe/skills/<name>/SKILL.md.\n` +
     `- VibeCodeWeb indexe aussi automatiquement chaque session terminée dans memory/SESSIONS.md.\n`
   );
 }
@@ -257,8 +297,8 @@ function contextAgentsMd(p) {
   return (
     `# Contexte du profil « ${p.displayName || p.name} » — généré par VibeCodeWeb\n\n` +
     `## Outils MCP vcw_* disponibles dans chaque session (serveur « vcw-tools »)\n\n` +
-    `- Mémoire : \`vcw_memory_write {profile, content}\` (écris toi-même les infos importantes),\n` +
-    `  \`vcw_memory_search {q}\`, \`vcw_profile_memory {name}\`, \`vcw_profiles_list\`.\n` +
+    `- Mémoire : \`vcw_memory_write {profile, content, kind?}\` (écris toi-même les infos importantes ; kind = memory|user|soul, défaut memory),\n` +
+    `  \`vcw_memory_read {profile, kind?}\`, \`vcw_soul_read {profile}\`, \`vcw_memory_search {q}\`, \`vcw_profile_memory {name}\`, \`vcw_profiles_list\`.\n` +
     `- Sessions : \`vcw_sessions_search {q}\`, \`vcw_sessions_read {sessionId}\`, \`vcw_sessions_fork {sessionId}\`.\n` +
     `- Kanban : \`vcw_kanban_list/next/add/claim/move/read\`. Skills : \`vcw_skills_list/read\`.\n` +
     `- Cron : \`vcw_cron_list\`. Délégation : \`vcw_delegate {task}\`.\n` +
@@ -274,7 +314,7 @@ async function syncVibe(ctx, p) {
   const vd = vibeDirs(ctx);
   fs.mkdirSync(vd.agents, { recursive: true });
   fs.mkdirSync(vd.prompts, { recursive: true });
-  await writeAtomic(path.join(vd.agents, `${p.name}.toml`), vibeAgentToml(p));
+  await writeAtomic(path.join(vd.agents, `${p.name}.toml`), vibeAgentToml(p, existingAgentTools(vd, p.name)));
   await writeAtomic(path.join(vd.prompts, `${p.name}.md`), vibePromptMd(p));
 }
 
@@ -304,6 +344,20 @@ async function writeProfile(ctx, p) {
   await writeAtomic(path.join(dir, 'context', 'AGENTS.md'), contextAgentsMd(p));
   await syncVibe(ctx, p);
   return readProfile(ctx, p.name);
+}
+
+/* ================= v9 §48.1 — régénération du contexte après édition mémoire =================
+ * Utilisé par src/features/memory.js (PUT /api/profiles/:name/memory/:kind) : régénère
+ * profiles/<name>/context/AGENTS.md depuis l'état courant du profil (mémoire à jour, injectée
+ * par vibe à la prochaine session). Option withVibeSync:true (kind 'soul') → resynchronise aussi
+ * le TOML agent + le prompt vibe (~/.vibe/prompts/<name>.md = SOUL.md). */
+export async function refreshProfileContext(ctx, name, { withVibeSync = false } = {}) {
+  const p = readProfile(ctx, name); // 404 si profil absent
+  const dir = profileDir(ctx, name);
+  fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
+  await writeAtomic(path.join(dir, 'context', 'AGENTS.md'), contextAgentsMd(p));
+  if (withVibeSync) await syncVibe(ctx, p);
+  return p;
 }
 
 /* ================= auto-sync profil ← agent (appelé par agents.js) ================= */
@@ -568,6 +622,8 @@ function checkModel(ctx, model) {
 export function register(ctx) {
   const { app } = ctx;
 
+  ensureBundledSkills(ctx); // v9.2 — skills bundled du repo (vcw-tools…) installées si absentes
+
   // hook mémoire : indexe chaque session terminée dans la mémoire du profil
   if (ctx.vibe && typeof ctx.vibe.onRunFinished === 'function') {
     ctx.vibe.onRunFinished(sessionMemoryHook(ctx));
@@ -757,3 +813,5 @@ export function register(ctx) {
     });
   }));
 }
+
+export const __test = { vibeAgentToml, existingAgentTools, syncVibe, ensureBundledSkills };

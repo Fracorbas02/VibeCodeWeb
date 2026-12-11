@@ -1579,3 +1579,167 @@ Rapport d'audit : 0 CRITIQUE, 3 HAUTE, 14 MOYENNE, 19 BASSE. Corrections intégr
   liste Agents, avatar des messages, **thème de la vue chat** (accent, citations, liens, envoi —
   variables CSS posées par CSSOM, CSP inchangée), avatar + nom des membres dans les salles d'équipe.
 - Vérification : 80 tests, 0 fail (nouveau test d'intégration §46).
+
+## 48. Addendum v9 — Agentique « façon Hermes » autour de vibe (branche `v9/hermes-agentics`)
+
+**Principe** : `vibe` reste le moteur et le fournisseur (spawn du binaire, modèles, MCP, sessions).
+On porte au-dessus la **couche agentique** d'Hermes (NousResearch/hermes-agent) : mémoire
+MEMORY.md / USER.md / SOUL.md + curator, pairing/ACL gateway, cron avec livraison gateway +
+historique d'exécutions, skills marketplace + versions, options de run (toolsets par source,
+approvals, injection du SOUL), analytics/logs. Référence inspectée : `~/.hermes` d'une instance
+Hermes en prod (voir §48.0).
+
+Règles : toutes celles de §1–§9 (zéro dépendance npm, sécurité §5 sans exception, pas de secrets
+loggués, écritures atomiques 0600 dans `data/`). **Ne pas modifier `server.js`** : les features
+sont auto-chargées depuis `src/features/*.js` (`src/core/features.js`), chaque module exporte
+`register(ctx)`. Les nouveaux fichiers de données : `data/pairing.json`,
+`data/cron-executions.json` (0600, atomiques). Tests : un fichier `tests/v9.<bloc>.test.js` par
+bloc, style `tests/api.v8.test.js` (boot serveur en process fils) ou unitaires purs.
+Commande de test dans le bac à sable : `env -u LD_LIBRARY_PATH /usr/bin/node --test tests/v9.*.test.js`
+(le `node` du PATH est celui de Vibe Desktop et est cassé ici) ; `node --check` sur chaque fichier.
+Ne rien push. Ne toucher que son périmètre.
+
+### 48.0 Périmètre des blocs (disjoints — ne toucher que ceux-là)
+
+| Bloc | Fichiers propres (création/modification) | Lecture seule autorisée |
+|---|---|---|
+| B1 mémoire/persona | `src/features/profiles.js`, `src/mcp-tools-server.js`, NEW `src/features/memory.js`, NEW `src/core/memory.js`, `tests/v9.memory.test.js` | `src/core/store.js`, `src/core/vibe.js` (via `ctx.vibe`) |
+| B2 pairing gateway | `src/features/gateway.js`, NEW `src/core/pairing.js`, `tests/v9.pairing.test.js` | `src/features/mcp.js` (kit), `src/core/store.js` |
+| B3 cron delivery/history | `src/features/cron.js`, `src/core/cron.js`, `tests/v9.cron.test.js` | `src/features/gateway.js` (import `sendToPlatform`) |
+| B4 skills marketplace | `src/features/skills.js`, `tests/v9.skills.test.js` | — |
+| B5 run options | `src/core/vibe.js`, `src/core/vibe-acp.js`, `src/core/store.js`, NEW `src/core/runopts.js`, `tests/v9.runopts.test.js` | `src/features/profiles.js` (import `readProfileSoul`) |
+| B6 analytics/logs | NEW `src/features/analytics.js`, NEW `src/core/analytics.js`, `tests/v9.analytics.test.js` | `src/core/store.js`, `data/*` (read) |
+| B7 UI v9 (onde 2) | `public/index.html`, `public/app.js`, `public/style.css` | toutes les routes §48.1–§48.6 |
+| QA (onde 3) | corrections minimales sur l'ensemble | tout |
+
+### 48.1 B1 — Mémoire & persona (MEMORY.md / USER.md / SOUL.md + curator)
+- Stockage existant (ne pas casser) : `~/.vibecodeweb/profiles/<name>/SOUL.md`, `memory/MEMORY.md`,
+  `memory/USER.md` (voir `writeProfile` dans profiles.js). Helpers purs dans NEW `src/core/memory.js`
+  : `readDoc(ctx, name, kind)`, `writeDoc(ctx, name, kind, content)` (kind ∈ `memory|user|soul`,
+  validation `RE_ID` sur name, taille max 100 000 car., écriture atomique 0600), `RE_KIND`.
+- Routes (NEW `src/features/memory.js`, auto-chargé, kit `./mcp.js` comme gateway.js) :
+  - `GET /api/profiles/:name/memory` → `{memory, user, soul}` (contenus)
+  - `GET /api/profiles/:name/memory/:kind` → `{kind, content}` (`404` si profil inconnu)
+  - `PUT /api/profiles/:name/memory/:kind` body `{content}` → `{kind, bytes}`
+  - `POST /api/profiles/:name/memory/curate` body `{sessionId?}` → `202 {sessionId, runId}` :
+    crée/réutilise une session dédiée (titre `Curator <name>`, workdir = homeDir) et y lance un run
+    vibe via `ctx.vibe` avec un prompt de curation (constante dans memory.js) invitant l'agent à lire
+    MEMORY.md/USER.md via `vcw_memory_read` et à écrire via `vcw_memory_write` — le serveur ne parse
+    pas le diff, l'agent édite via les outils.
+- Outils MCP (dans `src/mcp-tools-server.js`, même pattern que `NATIVE_TOOLS`) :
+  - `vcw_memory_read {profile, kind?}` → `{profile, kind, content}` (kind défaut `memory`)
+  - `vcw_memory_write` : ajoute `kind?` optionnel (défaut `memory`, rétrocompatible)
+  - `vcw_soul_read {profile}` → `{profile, content}`
+- Tests : unitaires core/memory.js (validation, 0600, roundtrip) + intégration boot serveur :
+  PUT/GET mémoire, 404 profil inconnu, tools/call `vcw_memory_read`/`vcw_memory_write`.
+
+### 48.2 B2 — Pairing & ACL gateway (façon Hermes `allow_all_users:false` + pairing)
+- Data : `data/pairing.json` (0600, atomique) =
+  `{migrated:false, config:{allowAllUsers:false, pairingRequired:true, dmOnly:true}, pending:{}, approved:{}}`
+  ; `pending[id] = {id, platform, chatId, label, userId, firstSeenAt, code}` (code = 6 car. alphanum,
+  affiché dans l'UI admin, jamais loggué) ; `approved["<platform>:<chatId>"] = {platform, chatId, label, approvedAt, by}`.
+- Migration : au boot, si `!migrated`, tous les chats déjà connus de `data/gateway.json`
+  (`<platform>.chats`) passent en `approved` (by `migration`), puis `migrated:true`.
+- Comportement : message entrant d'un chat non approuvé → si `pairingRequired && !(allowAllUsers) && (dmOnly ? chat privé : tout chat)` :
+  enregistrer/mettre à jour `pending`, répondre UNE fois via le send interne
+  « Message bien reçu — en attente d'approbation par l'administrateur VibeCodeWeb. » et **ne pas lancer de run** ;
+  sinon comportement actuel. Les messages des bots sont toujours ignorés (existant).
+- B2 ajoute dans `src/features/gateway.js` : `export async function sendToPlatform(ctx, platform, chatId, text, opts = {})`
+  (réexport de la logique d'envoi interne, plateformes `telegram|discord|slack|whatsapp`) — **B3 l'importe en lecture seule**.
+- Routes (dans gateway.js) :
+  - `GET /api/pairing` → `{config, pending:[...], approved:[...]}`
+  - `PATCH /api/pairing/config` body `{allowAllUsers?, pairingRequired?, dmOnly?}` (booleans) → `{config}`
+  - `POST /api/pairing/approve {platform, chatId}` → `200 {approved:{...}}` + message de bienvenue envoyé au chat
+  - `POST /api/pairing/reject {platform, chatId}` → `{ok:true}` (supprime pending, pas de run)
+  - `DELETE /api/pairing/approved/:platform/:chatId` → `{ok:true}`
+  - validation : platform whitelist, chatId `RE_ID`, id `RE_ID` ; audit via `auditCall`.
+- Tests : boot serveur + mock Telegram (style api.v8.test.js) : message chat inconnu → pending + aucune exécution + sendMessage d'acquittement ; approve → run ; config `allowAllUsers:true` → run direct ; migration auto-approve.
+
+### 48.3 B3 — Cron : livraison gateway + historique d'exécutions + run manuel
+- Modèle job : ajout de `job.delivery` = `{type:'session', sessionId?}` (défaut, rétrocompatible avec
+  `ensureSession`) | `{type:'gateway', platform, chatId, label?}`. `validateJobFields` et `publicJob`
+  l'exposent ; `PATCH /api/cron/:id` accepte `delivery` (validation : type whitelist, platform whitelist,
+  chatId `RE_ID`).
+- Exécutions : `data/cron-executions.json` (0600) `{executions:[...]}` ring buffer 500 entrées max,
+  entrée = `{id, jobId, sessionId, runId, manual, startedAt, endedAt, durationMs, status:'done'|'error'|'stopped', error?}`
+  (**jamais de contenu de message**). Enregistrement à la fin de chaque run (hook existant).
+- Livraison : si `delivery.type==='gateway'`, à la fin du run envoyer `lastAssistantText(session)` via
+  `sendToPlatform(ctx, platform, chatId, text)` importé de `./gateway.js` (B2 garantit l'export).
+- Routes : `GET /api/cron/:id/executions?limit=50` → `{executions:[...]}` (récent d'abord) ;
+  `POST /api/cron/:id/run` → `202 {runId, executionId}` (déclenchement manuel, même pipeline + livraison + historique).
+- Tests : unit validation delivery ; intégration boot serveur + mock Telegram : job delivery gateway, run manuel,
+  vérifier sendMessage reçu côté mock + exécution enregistrée (status done) ; job session (rétrocompat) inchangé.
+
+### 48.4 B4 — Skills : marketplace + versions + rollback
+- Routes (dans `src/features/skills.js`) :
+  - `POST /api/skills/install {source}` → `201 {skill:{name, path}, versioned:boolean, version?:string}`.
+    `source` = URL git `https:` (clone `--depth 1` dans tmp) | `file:` (tests) | URL raw SKILL.md
+    `https:` | `skills.sh:<id>`. **Allowlist de hosts** pour toute URL : `github.com`,
+    `raw.githubusercontent.com`, `codeload.github.com`, `skills.sh`, `api.skills.sh` —
+    refus `400 bad_request` sinon (anti-SSRF, CWE-918). Si la skill existe déjà : copier l'ancien
+    répertoire dans `~/.vibe/skills/.versions/<name>/<id>/` (id = `YYYYMMDDTHHMMSSZ`) AVANT écrasement
+    (`versioned:true`), jamais d'écrasement silencieux.
+  - `GET /api/skills/catalog?q=<texte>` → `{results:[{name, description?, source?}]}` via
+    `https://skills.sh/api/search?q=...` (timeout 10 s, sans clé) ; réseau KO → `502 {error:'catalog_unreachable'}`.
+  - `GET /api/skills/:name/versions` → `{versions:[{id, createdAt, files:[...]}]}`
+  - `POST /api/skills/:name/rollback {version}` → restaure le contenu versionné → `{skill:{name}, restored}` (`404` si version inconnue)
+- Validation `RE_SKILL_NAME` (existant) ; nom de répertoire résolu en realpath + préfixe sous `~/.vibe/skills`.
+- Tests : install depuis un repo git local `file://` (comme le sync existant) ; double install → version créée ;
+  rollback → contenu restauré ; host non allowlisté → 400 ; catalog : test réseau réel ou skip propre si KO.
+
+### 48.5 B5 — Options de run : approvals par source + toolsets par plateforme + injection SOUL
+- NEW `src/core/runopts.js` (pur, testable) :
+  `export function resolveRunOptions({session, settings, config, soul})` →
+  `{source, approvalPolicy, toolGlobs:[], promptPrefix}`.
+  - `source = session.gateway || session.source || 'web'`
+  - `settings.v9 = {platformApprovals:{telegram:'ask',...}, platformToolsets:{telegram:['...'],...}, injectSoul:true}`
+    (persisté via `store.getSettings()/saveSettings()` sous la clé `v9`)
+  - `approvalPolicy = session.approvalPolicy || settings.v9?.platformApprovals?.[source] || config.defaultApproval`
+  - `toolGlobs = settings.v9?.platformToolsets?.[source] || []` — application au spawn : B5 vérifie
+    `vibe --help` / `vibe chat --help` ; si un flag existe (ex. `--enabled-tools`) → args ajoutés ;
+    sinon l'implémentation documente le choix retenu dans son message final (le test porte sur le resolver).
+  - `promptPrefix` : si `settings.v9?.injectSoul !== false` et `soul` non vide →
+    `"\n\n[SOUL]\n" + soul + "\n[/SOUL]\n"` tronqué à 8 000 car. ; injecté sur le **premier** message
+    du run uniquement (pattern existant `applySkillsPrefix` dans vibe-acp.js pour l'ACP, et prepend
+    du texte dans `createVibeBridge` pour le CLI).
+  - `soul` fourni par l'appelant via `readProfileSoul(ctx, session.agent)` (import read-only depuis
+    `../features/profiles.js`) quand `session.agent` est renseigné.
+- `src/core/vibe.js` (`createVibeBridge`) et `src/core/vibe-acp.js` (`createAcpBridge`) : appliquer
+  `resolveRunOptions` au lancement de chaque run sans casser l'API existante de `ctx.vibe` (B1/B3 en dépendent).
+- Tests : unit `resolveRunOptions` (matrice sources × settings, troncature SOUL, defaults) ;
+  intégration avec **binaire vibe stub** (`VIBECODEWEB_VIBE_BIN` pointant vers un script qui loggue
+  ses argv en JSON) : session avec `gateway:'telegram'` → vérifier `--approval-policy` résolu et le
+  prefix SOUL dans le premier `-p`.
+
+### 48.6 B6 — Analytics & logs
+- NEW `src/core/analytics.js` (pur) : `summarizeSessions(sessions, {days})` →
+  `{days:[{date, sessions, runs, tokens:{input, output, cacheRead, cacheWrite, reasoning}}], totals}` ;
+  `sessionStats(session)` ; `tailJsonLines(file, limit)` (parse lignes JSON, ignore les invalides) ;
+  `parseAuditLine`. Les tokens sont extraits des entrées de session contenant des champs d'usage
+  (inspecter la shape réelle de `data/sessions.json` — clés uniquement — entry `type`/`usage`/champs
+  `*tokens*` ; sommer ce qui existe, 0 sinon). `runs` = nombre d'entrées de statut/run ou `activeRunId`.
+- Routes (NEW `src/features/analytics.js`) :
+  - `GET /api/analytics/summary?days=7` → `{days:[...], totals:{...}}` (days ∈ 1..90)
+  - `GET /api/analytics/sessions/:id` → `{session:{id, title, source, createdAt, runs, tokens}}` (`404` si inconnu)
+  - `GET /api/logs?file=audit.log&limit=200` → `{entries:[{ts, ip, action, target, status}]}` — **whitelist** `file` ∈ `['audit.log']` uniquement, `limit` ≤ 500.
+- Tests : unit agrégation sur store temporaire peuplé de sessions synthétiques (avec entrées d'usage) ;
+  route boot serveur : summary + logs tail + 400 file interdit.
+
+### 48.7 B7 — UI v9 (public/ uniquement, ids préfixés, zéro emoji, français)
+- Ajouter aux `ROUTES`/`VIEW_IDS` existants (`public/app.js` ~ligne 467) : `#/pairing`, `#/memory`, `#/analytics`
+  + entrées `<a data-route>` dans `#nav` (icônes SVG inline sobres, comme les existantes).
+- Vues (sections `<section id="view-pairing" class="view" hidden>` etc. dans index.html) :
+  - **Pairing** (`pair-*`) : toggles config (allowAllUsers, pairingRequired, dmOnly) → PATCH /api/pairing/config ;
+    liste pending (label, platform, chatId, code, date) avec boutons Approuver/Refuser ; liste approved avec Révoquer.
+  - **Mémoire** (`mem-*`) : select profil (`vcw_profiles_list` via GET /api/profiles — voir routes existantes) ;
+    3 onglets Mémoire / Utilisateur / SOUL (textarea + Enregistrer → PUT) ; bouton « Lancer le curator » → POST curate → bascule sur la session retournée.
+  - **Analytics** (`ana-*`) : totaux + tableau par jour (runs, sessions, tokens) via GET /api/analytics/summary?days= ; liens logs → `#/audit` existant.
+  - **Cron** : dans la vue Tâches existante, par job : bouton « Exécuter » (POST /api/cron/:id/run) + liste des exécutions (GET executions) — horodatage, statut, durée.
+  - **Skills** : dans la vue skills existante (Réglages) : champ source + Installer (POST /api/skills/install), recherche catalog (GET catalog?q=), versions + rollback par skill.
+  - **Réglages** : nouvelle catégorie « v9 » : selects approval par source (web/telegram/discord/slack/whatsapp/cron), champs toolsets par source (CSV de globs), toggle injectSoul — PATCH settings existant (`/api/settings` si exposé, sinon la route settings du store).
+- Contraintes : helper `api()` existant, `textContent` uniquement (jamais `innerHTML` avec données), CSP OK, ids jamais renvoyés, `node --check public/app.js`, grep croisé ids HTML ↔ JS.
+
+### 48.8 Vérification exigée de chaque bloc v9
+- `node --check` sur chaque fichier modifié ; `env -u LD_LIBRARY_PATH /usr/bin/node --test tests/v9.<bloc>.test.js` → 0 fail ;
+  boot serveur réel (style api.v8.test.js) pour les routes ; aucun secret loggué ; nouveaux fichiers data en 0600.
+- Message final (§10) : fichiers, commandes + résultats, écarts, besoins hors périmètre.
