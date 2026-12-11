@@ -207,3 +207,9 @@ test('v9 vision — composer : paste Ctrl+V image, chips, accept image/*, envoi 
 test('v9 badge selfimprove — le préfixe MCP « mcp_<serveur>. » est retiré avant le matching', () => {
   assert.ok(/raw\.replace\(\/\^mcp_\[A-Za-z0-9_-\]\+\[\._\]\//.test(appJs), 'toolNameOf strippe le préfixe mcp_serveur.');
 });
+
+test('v9 vision — noms d\'images collées assainis (espaces/accents/apostrophes) + paste sur toute la vue chat', () => {
+  assert.ok(appJs.includes('function sanitizeImageName(name, mimeType)'), 'sanitizeImageName présent');
+  assert.ok(appJs.includes("byId('chat-view').addEventListener('paste', onComposerPaste)"), 'paste sur #chat-view (pas seulement le textarea)');
+  assert.ok(appJs.includes('cd.files'), 'fallback clipboardData.files (Firefox)');
+});

@@ -2483,21 +2483,42 @@ function clearAttachments() {
 /* v9 vision — images collées (Ctrl+V) ou choisies via le picker : aperçu en chip sous le
  * composer, envoyées en base64 avec le message (blocs ImageContentBlock côté ACP vibe-acp). */
 const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const IMAGE_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
 const MAX_IMAGE_BYTES = 7864320; // 10 MiB encodés * 3/4 = plafond décodé de vibe-acp (MAX_IMAGE_BYTES)
 const MAX_IMAGES_PER_MSG = 8;   // = MAX_IMAGES_PER_MESSAGE de vibe-acp
+
+/* v9 — assainit le nom d'une image collée (ex. « Capture d'écran du 2026-12-04 17-13-41.png » macOS) :
+ * accents retirés, caractères hors [A-Za-z0-9_.-] → '-', extension forcée depuis le mime,
+ * dédupliqué contre les images déjà en attente. */
+function sanitizeImageName(name, mimeType) {
+  const ext = IMAGE_EXT[mimeType] || 'png';
+  let base = String(name || '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '') // accents combinants retirés (U+0300–U+036F)
+    .split('/').pop()
+    .replace(/[^A-Za-z0-9_.-]+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .replace(/\.[^.]+$/, '')
+    .slice(0, 72);
+  if (!base) base = 'image';
+  const taken = new Set(state.pendingImages.map((i) => i.name));
+  let candidate = base + '.' + ext;
+  let n = 2;
+  while (taken.has(candidate)) candidate = base + '-' + n++ + '.' + ext;
+  return candidate;
+}
 
 function addPendingImage(file) {
   if (!file) return;
   if (!IMAGE_MIMES.includes(file.type)) { banner('Image ignorée : png, jpeg, webp ou gif uniquement.', true); return; }
-  if (!ATTACH_NAME_RE.test(file.name || '')) { banner('« ' + (file.name || '?') + ' » ignoré : nom non autorisé.', true); return; }
   if (file.size > MAX_IMAGE_BYTES) { banner('Image trop lourde (max ~7,5 MiB décodés).', true); return; }
   if (state.pendingImages.length >= MAX_IMAGES_PER_MSG) { banner('Max ' + MAX_IMAGES_PER_MSG + ' images par message.', true); return; }
+  const name = sanitizeImageName(file.name, file.type);
   const reader = new FileReader();
   reader.onload = () => {
     const dataUrl = String(reader.result || '');
     const dataBase64 = dataUrl.split(',')[1] || '';
     if (!dataBase64) { banner('Lecture de l’image impossible.', true); return; }
-    state.pendingImages.push({ name: file.name, mimeType: file.type, dataUrl, dataBase64 });
+    state.pendingImages.push({ name, mimeType: file.type, dataUrl, dataBase64 });
     renderImageChips();
   };
   reader.onerror = () => banner('Lecture de l’image impossible.', true);
@@ -2505,8 +2526,14 @@ function addPendingImage(file) {
 }
 
 function onComposerPaste(ev) {
-  const items = ev.clipboardData && ev.clipboardData.items ? Array.from(ev.clipboardData.items) : [];
-  const imgs = items.filter((it) => it.kind === 'file' && /^image\//.test(it.type)).map((it) => it.getAsFile()).filter(Boolean);
+  const cd = ev.clipboardData;
+  if (!cd) return;
+  const items = Array.from(cd.items || []);
+  const files = Array.from(cd.files || []);
+  const imgs = [
+    ...items.filter((it) => it.kind === 'file' && /^image\//.test(it.type)).map((it) => it.getAsFile()),
+    ...files.filter((f) => /^image\//.test(f.type)),
+  ].filter(Boolean);
   if (!imgs.length) return; // collage de texte : comportement natif
   ev.preventDefault();
   for (const f of imgs) addPendingImage(f);
@@ -7042,7 +7069,9 @@ function wireEvents() {
   byId('composer-stop').addEventListener('click', onStop);
   byId('composer-input').addEventListener('keydown', onComposerKeydown);
   byId('composer-input').addEventListener('input', autoResize);
-  byId('composer-input').addEventListener('paste', onComposerPaste); // v9 vision — Ctrl+V image
+  // v9 vision — Ctrl+V image : sur toute la vue chat (textarea OU journal), le collage de
+  // texte reste natif (on n'intercepte que les items image)
+  byId('chat-view').addEventListener('paste', onComposerPaste);
   byId('composer-images').addEventListener('click', (ev) => {
     const rm = ev.target.closest('button.attachment-remove');
     if (rm && rm.closest('.img-chip')) {
