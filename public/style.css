@@ -1414,6 +1414,82 @@ table.audit th { color: var(--fg-faint); font-weight: 700; font-family: var(--fo
 table.audit td:nth-child(4) { font-family: var(--mono); }
 table.audit tr:last-child td { border-bottom: none; }
 
+/* ---------- onglets de navigation (top bar) ---------- */
+#nav { display: flex; align-items: center; gap: 2px; margin-left: 8px; min-width: 0; overflow-x: auto; }
+#nav a {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-dim);
+  text-decoration: none;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+#nav a:hover { color: var(--fg); background: var(--bg-panel); }
+#nav a.active { color: var(--on-accent); background: var(--grad-btn); box-shadow: 0 2px 10px var(--glow); }
+
+/* ---------- export de session (header de la vue chat) ---------- */
+#chat-export { margin: 0; flex: 0 0 auto; }
+
+/* ---------- vue Tâches (cron façon Hermes, addendum v8) ---------- */
+#task-actions { margin: 0 0 14px; }
+.task-card .card-head .btn-row { margin-top: 0; }
+.task-card .task-meta {
+  display: flex; flex-wrap: wrap; gap: 4px 14px;
+  margin: 2px 0 0; font-size: 12px; color: var(--fg-dim);
+}
+.task-card details.task-prompt { margin-top: 8px; }
+.task-card details.task-prompt summary { cursor: pointer; color: var(--fg-faint); font-size: 12px; font-weight: 600; }
+.task-card details.task-prompt summary:hover { color: var(--m3); }
+.task-card details.task-prompt pre { margin-top: 6px; max-height: 220px; overflow: auto; }
+#task-every { width: 110px; }
+#task-expr { width: 160px; font-family: var(--mono); }
+.task-advanced { margin: 2px 0; }
+.task-advanced summary { cursor: pointer; color: var(--fg-faint); font-size: 12px; font-weight: 600; }
+.task-advanced summary:hover { color: var(--fg-dim); }
+.task-advanced .form-grid { margin-top: 10px; }
+#task-form { overflow-y: auto; }
+#task-form > .form-grid { padding: 12px 14px; }
+#task-form .btn-row.task-actions { padding: 0 14px 14px; margin-top: 0; }
+
+/* ---------- gestionnaire de skills (vue Agents, addendum v8) ---------- */
+#skill-actions { margin: 0 0 14px; }
+.skill-card .card-head .btn-row { margin-top: 0; }
+.skill-card .skill-detail { margin-top: 8px; }
+.skill-card .skill-detail pre.skill-content { max-height: 320px; overflow: auto; margin: 6px 0 0; }
+#skill-form { overflow-y: auto; }
+#skill-form > .form-grid { padding: 12px 14px; }
+#skill-form .btn-row.skill-actions { padding: 0 14px 14px; margin-top: 0; }
+#skill-content { font-family: var(--mono); font-size: 12px; }
+
+/* ---------- modales « Tâche cron » et « Skill » (même pattern que #project-modal) ---------- */
+#task-modal, #skill-modal { position: fixed; inset: 0; z-index: 63; display: flex; align-items: center; justify-content: center; }
+#task-modal[hidden], #skill-modal[hidden] { display: none; }
+#task-modal-backdrop, #skill-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
+#task-modal-card, #skill-modal-card {
+  position: relative;
+  width: min(640px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 24px 64px rgba(2, 4, 10, 0.55);
+  overflow: hidden;
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
+}
+#task-modal-head, #skill-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+#task-modal-title, #skill-modal-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
+#task-modal-close, #skill-modal-close {
+  flex: 0 0 auto;
+  width: 28px; height: 28px;
+  background: none; border: 1px solid var(--border); border-radius: 50%;
+  color: var(--fg-dim); cursor: pointer; font-size: 14px; line-height: 1;
+}
+#task-modal-close:hover, #skill-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
+
 /* ---------- responsive ---------- */
 @media (max-width: 900px) {
   #sidebar { width: 230px; }
@@ -1433,4 +1509,6 @@ table.audit tr:last-child td { border-bottom: none; }
   button, .side-list .session-item, .mode-opt { min-height: 40px; }
   .send-btn, .stop-btn { width: 42px; height: 42px; }
   #subagent-modal-card, #conv-modal-card, #room-modal-card { width: min(94vw, 480px); }
+  #task-modal-card, #skill-modal-card { width: min(94vw, 480px); }
+  #nav a { padding: 6px 8px; font-size: 12px; }
 }

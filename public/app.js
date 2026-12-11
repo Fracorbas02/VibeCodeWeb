@@ -98,6 +98,8 @@ const state = {
   skills: [],            // GET /api/skills (skills ~/.vibe/skills)
   mcp: [],
   tools: [],             // GET /api/tools (outils personnalisés, addendum v4 §13.4)
+  cronJobs: [],          // GET /api/cron (tâches planifiées façon Hermes, addendum v8)
+  taskRunSessions: {},   // jobId -> sessionId du dernier run manuel (POST /api/cron/:id/run → 202)
   teams: [],             // GET /api/teams
   projects: [],          // GET /api/projects
   currentProjectId: null,
@@ -392,11 +394,12 @@ async function bootData() {
 }
 
 /* ---------- routeur de hachage ---------- */
-const ROUTES = ['#/chat', '#/teams', '#/agents', '#/settings', '#/audit'];
+const ROUTES = ['#/chat', '#/teams', '#/agents', '#/tasks', '#/settings', '#/audit'];
 const VIEW_IDS = {
   '#/chat': 'chat-view',
   '#/teams': 'view-teams',
   '#/agents': 'view-agents',
+  '#/tasks': 'view-tasks',
   '#/settings': 'view-settings',
   '#/audit': 'view-audit',
 };
@@ -414,6 +417,7 @@ function route() {
     '#/chat': loadChatView,
     '#/teams': loadTeamsView,
     '#/agents': loadAgentsView,
+    '#/tasks': loadTasksView,
     '#/settings': loadSettingsView,
     '#/audit': loadAuditView,
   };
@@ -3283,6 +3287,7 @@ async function loadAgentsView() {
     renderAgentList();
     renderAgentContextNote();
     renderAgentTools([]);
+    renderSkillList(); // gestionnaire de skills (addendum v8) dans la vue Agents
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -4195,6 +4200,506 @@ async function onToolInstall() {
   }
 }
 
+/* ---------- vue Tâches (cron façon Hermes, addendum v8) ----------
+ * Contrat API : GET /api/cron → { jobs:[job] } ; job = { id, name, prompt,
+ * schedule:{kind:'interval',everySec}|{kind:'cron',expr}, sessionId, workdir, agent, profile,
+ * model, approvalPolicy, enabled, createdAt, updatedAt, nextRunAt (ms), nextRunAtIso,
+ * lastRunAt, lastRunId, lastStatus, lastError, runCount }.
+ * Mutations : POST /api/cron (201 {job}), PUT /api/cron/:id (champs partiels),
+ * DELETE /api/cron/:id, POST /api/cron/:id/toggle → {job}, POST /api/cron/:id/run → 202
+ * {runId, sessionId, job} (409 si run déjà actif sur la session cible). */
+async function loadTasks() {
+  const box = byId('task-list');
+  try {
+    const data = await api('/api/cron');
+    state.cronJobs = (data && data.jobs) || [];
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.cronJobs = [];
+    if (box) {
+      box.replaceChildren();
+      box.appendChild(el('p', 'empty',
+        'Route /api/cron indisponible pour l’instant (backend v8 requis) — ' + e.message + '.'));
+    }
+    return;
+  }
+  renderTaskList();
+}
+
+async function loadTasksView() {
+  try { await loadTasks(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+}
+
+function fmtEverySec(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return String(sec) + ' s';
+  if (n % 86400 === 0) return (n / 86400) + ' j';
+  if (n % 3600 === 0) return (n / 3600) + ' h';
+  if (n % 60 === 0) return (n / 60) + ' min';
+  return n + ' s';
+}
+
+function scheduleLabel(s) {
+  if (!s || typeof s !== 'object') return 'planning inconnu';
+  if (s.kind === 'interval') return 'intervalle · toutes les ' + fmtEverySec(s.everySec);
+  if (s.kind === 'cron') return 'cron · « ' + String(s.expr || '') + ' »';
+  return String(s.kind || '');
+}
+
+const CRON_STATUS_LABEL = { running: 'en cours', error: 'erreur', done: 'terminé', stopped: 'interrompu' };
+
+function renderTaskList() {
+  const box = byId('task-list');
+  if (!box) return;
+  box.replaceChildren();
+  if (!state.cronJobs.length) {
+    box.appendChild(el('p', 'empty', 'Aucune tâche planifiée — créez-en une avec « + Nouvelle tâche ».'));
+    return;
+  }
+  const sorted = [...state.cronJobs].sort((a, b) =>
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+  for (const job of sorted) renderTaskCard(job);
+}
+
+function renderTaskCard(job) {
+  const box = byId('task-list');
+  if (!box || !job) return;
+  const card = el('div', 'card task-card');
+  card.dataset.id = job.id;
+  const head = el('div', 'card-head');
+  head.appendChild(el('strong', null, job.name || job.id));
+  head.appendChild(el('span', 'badge ' + (job.enabled ? 'ok' : 'off'), job.enabled ? 'active' : 'désactivée'));
+  head.appendChild(el('span', 'badge', scheduleLabel(job.schedule)));
+  if (job.lastStatus) {
+    head.appendChild(el('span', 'badge st-' + job.lastStatus, CRON_STATUS_LABEL[job.lastStatus] || job.lastStatus));
+  }
+  const btns = el('div', 'btn-row');
+  const tg = el('button', null, job.enabled ? 'Désactiver' : 'Activer');
+  tg.type = 'button';
+  tg.dataset.action = 'toggle';
+  tg.dataset.id = job.id;
+  const run = el('button', null, '▶ Exécuter');
+  run.type = 'button';
+  run.dataset.action = 'run';
+  run.dataset.id = job.id;
+  btns.appendChild(tg);
+  btns.appendChild(run);
+  const sessionId = job.sessionId || state.taskRunSessions[job.id];
+  if (sessionId) {
+    const ses = el('button', null, 'Ouvrir la session');
+    ses.type = 'button';
+    ses.dataset.action = 'session';
+    ses.dataset.id = job.id;
+    ses.dataset.session = sessionId;
+    ses.title = 'Ouvrir la session de livraison ' + sessionId + ' dans le chat';
+    btns.appendChild(ses);
+  }
+  const edit = el('button', null, 'Modifier');
+  edit.type = 'button';
+  edit.dataset.action = 'edit';
+  edit.dataset.id = job.id;
+  const del = el('button', 'danger', 'Supprimer');
+  del.type = 'button';
+  del.dataset.action = 'delete';
+  del.dataset.id = job.id;
+  btns.appendChild(edit);
+  btns.appendChild(del);
+  head.appendChild(btns);
+  card.appendChild(head);
+
+  const meta = el('div', 'task-meta');
+  meta.appendChild(el('span', null, 'prochaine exécution : ' + (job.nextRunAtIso
+    ? fmtTs(job.nextRunAtIso) + (job.nextRunAt ? ' (' + fmtRel(job.nextRunAt) + ')' : '')
+    : '—')));
+  meta.appendChild(el('span', null, 'dernier run : ' + (job.lastRunAt
+    ? fmtTs(job.lastRunAt) + (job.lastStatus ? ' · ' + (CRON_STATUS_LABEL[job.lastStatus] || job.lastStatus) : '')
+    : 'jamais')));
+  meta.appendChild(el('span', null, 'runs : ' + (job.runCount || 0)));
+  card.appendChild(meta);
+  if (job.lastError) card.appendChild(el('p', 'dim small', 'dernière erreur : ' + job.lastError));
+
+  const adv = [];
+  if (job.agent) adv.push('agent @' + job.agent);
+  if (job.profile) adv.push('profil ' + job.profile);
+  if (job.model) adv.push('modèle ' + job.model);
+  if (job.approvalPolicy) adv.push('approbation ' + job.approvalPolicy);
+  if (job.workdir) adv.push('workdir ' + job.workdir);
+  if (job.sessionId) adv.push('session ' + job.sessionId);
+  if (adv.length) card.appendChild(el('p', 'dim small', adv.join(' · ')));
+
+  const det = el('details', 'task-prompt');
+  det.appendChild(el('summary', null, 'Prompt'));
+  det.appendChild(el('pre', 'kv', job.prompt || ''));
+  card.appendChild(det);
+
+  box.appendChild(card);
+}
+
+async function onTaskListClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  const id = b.dataset.id;
+  const job = state.cronJobs.find((j) => j.id === id);
+  if (!job) return;
+  const action = b.dataset.action;
+  try {
+    if (action === 'toggle') {
+      await api('/api/cron/' + encodeURIComponent(id) + '/toggle', { method: 'POST', body: {} });
+    } else if (action === 'run') {
+      const data = await api('/api/cron/' + encodeURIComponent(id) + '/run', { method: 'POST', body: {} });
+      if (data && data.sessionId) state.taskRunSessions[id] = data.sessionId;
+      banner('Run lancé pour « ' + (job.name || id) + ' »' +
+        (data && data.runId ? ' (run ' + String(data.runId).slice(0, 8) + '…)' : '') + '.', false);
+    } else if (action === 'session') {
+      // même pattern que partout ailleurs : selectSession via loadSessions(sid) puis hash #/chat
+      const sid = b.dataset.session;
+      if (sid) {
+        await loadSessions(sid);
+        if (location.hash !== '#/chat') location.hash = '#/chat';
+        else route();
+      }
+      return;
+    } else if (action === 'edit') {
+      openTaskModal(job);
+      return;
+    } else if (action === 'delete') {
+      if (!confirm('Supprimer la tâche « ' + (job.name || id) + ' » ?')) return;
+      await api('/api/cron/' + encodeURIComponent(id), { method: 'DELETE' });
+      banner('Tâche supprimée.', false);
+    }
+    await loadTasks(); // rafraîchit la liste après chaque mutation
+  } catch (e) {
+    if (e.status === 409) banner('Un run est déjà actif sur la session cible de ce job.', true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ----- modale tâche (création / édition) ----- */
+
+function onTaskSchedChange() {
+  const checked = document.querySelector('input[name="task-sched"]:checked');
+  const kind = checked ? checked.value : 'interval';
+  byId('task-every-wrap').hidden = kind !== 'interval';
+  byId('task-expr-wrap').hidden = kind !== 'cron';
+}
+
+// select approbation façon /api/meta + option « Par défaut » (les autres selects avancés
+// utilisent fillAgentSelect/fillProfileSelects/fillModelSelect qui ont déjà une option vide)
+function fillTaskApprovalSelect(selected) {
+  const m = state.meta || {};
+  const policies = Array.isArray(m.approvalPolicies) && m.approvalPolicies.length
+    ? m.approvalPolicies
+    : ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
+  const opts = [{ value: '', label: 'Par défaut' }]
+    .concat(policies.map((p) => ({ value: p, label: p })));
+  fillSelect(byId('task-approval'), opts, selected || '');
+}
+
+function openTaskModal(job) {
+  const modal = byId('task-modal');
+  if (!modal) return;
+  const form = byId('task-form');
+  if (form) form.reset();
+  byId('task-id').value = job ? job.id : '';
+  byId('task-modal-title').textContent = job ? 'Modifier « ' + (job.name || job.id) + ' »' : 'Nouvelle tâche';
+  byId('task-submit').textContent = job ? 'Enregistrer' : 'Créer la tâche';
+  fillAgentSelect(byId('task-agent'), true);
+  fillProfileSelects(['task-profile'], '');
+  fillModelSelect(byId('task-model'), true);
+  fillTaskApprovalSelect('');
+  if (job) {
+    byId('task-name').value = job.name || '';
+    byId('task-prompt').value = job.prompt || '';
+    const sched = job.schedule || { kind: 'interval', everySec: 3600 };
+    const radio = document.querySelector('input[name="task-sched"][value="' + (sched.kind === 'cron' ? 'cron' : 'interval') + '"]');
+    if (radio) radio.checked = true;
+    byId('task-every').value = sched.kind === 'interval' ? String(sched.everySec || 3600) : '3600';
+    byId('task-expr').value = sched.kind === 'cron' ? String(sched.expr || '') : '';
+    byId('task-session').value = job.sessionId || '';
+    byId('task-agent').value = job.agent || '';
+    byId('task-profile').value = job.profile || '';
+    byId('task-model').value = job.model || '';
+    byId('task-approval').value = job.approvalPolicy || '';
+  }
+  onTaskSchedChange();
+  modal.hidden = false;
+  byId('task-name').focus();
+}
+
+function closeTaskModal() {
+  const m = byId('task-modal');
+  if (m) m.hidden = true;
+}
+
+function collectTaskBody(isEdit) {
+  const name = byId('task-name').value.trim();
+  if (!name) throw new Error('Le nom est requis (1..80 caractères).');
+  const prompt = byId('task-prompt').value;
+  if (!prompt.trim()) throw new Error('Le prompt est requis.');
+  if (prompt.length > 20000) throw new Error('Prompt trop long (> 20 000 car.).');
+  const checked = document.querySelector('input[name="task-sched"]:checked');
+  const kind = checked ? checked.value : 'interval';
+  let schedule;
+  if (kind === 'interval') {
+    const raw = byId('task-every').value;
+    const n = Number(raw);
+    if (raw === '' || !Number.isInteger(n) || n < 30 || n > 31536000) {
+      throw new Error('Intervalle invalide : entier 30..31536000 secondes attendu.');
+    }
+    schedule = { kind: 'interval', everySec: n };
+  } else {
+    const expr = byId('task-expr').value.trim().replace(/\s+/g, ' ');
+    if (expr.split(' ').length !== 5) {
+      throw new Error('Expression cron invalide : 5 champs attendus (ex. « 0 9 * * 1-5 »).');
+    }
+    schedule = { kind: 'cron', expr };
+  }
+  const body = { name, prompt, schedule };
+  if (!isEdit) body.enabled = true;
+  // champs avancés optionnels : vide → null (désassocie côté serveur)
+  body.sessionId = byId('task-session').value.trim() || null;
+  body.agent = byId('task-agent').value || null;
+  body.profile = byId('task-profile').value || null;
+  body.model = byId('task-model').value || null;
+  body.approvalPolicy = byId('task-approval').value || null;
+  return body;
+}
+
+async function onTaskSubmit(ev) {
+  ev.preventDefault();
+  const id = byId('task-id').value;
+  let body;
+  try { body = collectTaskBody(Boolean(id)); } catch (e) { banner(e.message, true); return; }
+  try {
+    if (id) await api('/api/cron/' + encodeURIComponent(id), { method: 'PUT', body });
+    else await api('/api/cron', { method: 'POST', body });
+    closeTaskModal();
+    banner(id ? 'Tâche « ' + body.name + ' » mise à jour.' : 'Tâche « ' + body.name + ' » créée.', false);
+    await loadTasks();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- gestionnaire de skills (vue Agents, addendum v8) ----------
+ * Contrat API : GET /api/skills → { skills:[{name,description,path,scope}] } ;
+ * GET /api/skills/:name → { skill:{name,description,path,scope,writable,content,mtime} } ;
+ * POST /api/skills {name,description?,content} → 201 (409 doublon, 400 name invalide) ;
+ * PUT /api/skills/:name {description?,content?} (403 si !writable) ;
+ * DELETE /api/skills/:name (403 si !writable). */
+const RE_SKILL_NAME_CLIENT = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+// writable connu via le détail (GET /api/skills/:name) ; sinon dérivé du scope
+// (les deux bases du backend : ~/.vibe/skills inscriptible, ~/.agents/skills lecture seule)
+function skillIsWritable(s) {
+  if (!s) return false;
+  if (s.writable !== undefined) return !!s.writable;
+  return s.scope === '~/.vibe/skills';
+}
+
+// Parse light du SKILL.md (miroir de parseSkillMd côté serveur) : frontmatter + corps,
+// pour pré-remplir la modale d'édition (le PUT renvoie le corps, le frontmatter est regénéré).
+function parseSkillMdLight(raw) {
+  const text = String(raw ?? '');
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  if (!m) return { name: '', description: '', body: text };
+  const fm = m[1];
+  const grab = (key) => {
+    const r = new RegExp('^' + key + ':\\s*(.*)$', 'm').exec(fm);
+    return r ? r[1].trim() : '';
+  };
+  return { name: grab('name'), description: grab('description'), body: text.slice(m[0].length) };
+}
+
+function renderSkillList() {
+  const box = byId('skill-list');
+  if (!box) return;
+  box.replaceChildren();
+  const skills = [...(state.skills || [])].sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  if (!skills.length) {
+    box.appendChild(el('p', 'empty', 'Aucune skill — créez-en une avec « + Nouvelle skill ».'));
+    return;
+  }
+  for (const s of skills) {
+    const card = el('div', 'card skill-card');
+    card.dataset.name = s.name;
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, s.name));
+    head.appendChild(el('span', 'badge', s.scope || ''));
+    const writable = skillIsWritable(s);
+    head.appendChild(el('span', 'badge ' + (writable ? 'ok' : 'off'), writable ? 'inscriptible' : 'lecture seule'));
+    const btns = el('div', 'btn-row');
+    const view = el('button', null, 'Voir');
+    view.type = 'button';
+    view.dataset.action = 'view';
+    view.dataset.name = s.name;
+    btns.appendChild(view);
+    if (writable) {
+      const edit = el('button', null, 'Modifier');
+      edit.type = 'button';
+      edit.dataset.action = 'edit';
+      edit.dataset.name = s.name;
+      const del = el('button', 'danger', 'Supprimer');
+      del.type = 'button';
+      del.dataset.action = 'delete';
+      del.dataset.name = s.name;
+      btns.appendChild(edit);
+      btns.appendChild(del);
+    }
+    head.appendChild(btns);
+    card.appendChild(head);
+    if (s.description) card.appendChild(el('p', 'dim', truncate(s.description, 200)));
+    const detail = el('div', 'skill-detail');
+    detail.hidden = true;
+    card.appendChild(detail);
+    box.appendChild(card);
+  }
+}
+
+async function refreshSkills() {
+  try { await loadSkills(); } catch (e) { if (e.status === 401) throw e; }
+  renderSkillList();
+  renderAgentSkills(); // recoche aussi les cases « Skills » du formulaire d’agent
+}
+
+async function onSkillListClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  const name = b.dataset.name;
+  const action = b.dataset.action;
+  if (!name) return;
+  if (action === 'view') {
+    const card = b.closest('.skill-card');
+    const detail = card && card.querySelector('.skill-detail');
+    if (!detail) return;
+    if (!detail.hidden) { detail.hidden = true; detail.replaceChildren(); return; } // replier
+    try {
+      const data = await api('/api/skills/' + encodeURIComponent(name));
+      const s = (data && data.skill) || {};
+      detail.replaceChildren();
+      detail.appendChild(el('p', 'dim small',
+        (s.path || '') + (s.mtime ? ' · modifié ' + fmtRel(s.mtime) : '') +
+        ' · ' + (skillIsWritable(s) ? 'inscriptible' : 'lecture seule')));
+      detail.appendChild(el('pre', 'kv skill-content', s.content || ''));
+      detail.hidden = false;
+    } catch (e) {
+      if (e.status !== 401) banner(e.message, true);
+    }
+    return;
+  }
+  if (action === 'edit') {
+    try {
+      // détail d’abord : PUT interdit si !writable (403) → on bloque avant la modale
+      const data = await api('/api/skills/' + encodeURIComponent(name));
+      const s = (data && data.skill) || {};
+      if (!skillIsWritable(s)) {
+        banner('Skill « ' + name + ' » en lecture seule (scope ' + (s.scope || '?') + ') — modification interdite.', true);
+        return;
+      }
+      openSkillModal(s);
+    } catch (e) {
+      if (e.status !== 401) banner(e.message, true);
+    }
+    return;
+  }
+  if (action === 'delete') {
+    if (!confirm('Supprimer la skill « ' + name + ' » (dossier entier « ' + name + '/ ») ?')) return;
+    try {
+      await api('/api/skills/' + encodeURIComponent(name), { method: 'DELETE' });
+      banner('Skill « ' + name + ' » supprimée.', false);
+      await refreshSkills();
+    } catch (e) {
+      if (e.status === 403) banner('Skill « ' + name + ' » en lecture seule : ' + e.message, true);
+      else if (e.status !== 401) banner(e.message, true);
+    }
+  }
+}
+
+function openSkillModal(skill) {
+  const modal = byId('skill-modal');
+  if (!modal) return;
+  const form = byId('skill-form');
+  if (form) form.reset();
+  byId('skill-id').value = skill ? skill.name : '';
+  byId('skill-modal-title').textContent = skill ? 'Modifier « ' + skill.name + ' »' : 'Nouvelle skill';
+  byId('skill-submit').textContent = skill ? 'Enregistrer' : 'Créer la skill';
+  const nameInput = byId('skill-name');
+  nameInput.disabled = Boolean(skill); // le nom est la clé : non modifiable en édition
+  nameInput.value = skill ? skill.name : '';
+  // GET renvoie le SKILL.md brut (frontmatter inclus) ; le PUT attend le corps seul
+  const parsed = skill ? parseSkillMdLight(skill.content) : { description: '', body: '' };
+  byId('skill-description').value = (skill && skill.description) || parsed.description || '';
+  byId('skill-content').value = skill ? parsed.body : '';
+  modal.hidden = false;
+  nameInput.focus();
+}
+
+function closeSkillModal() {
+  const m = byId('skill-modal');
+  if (m) m.hidden = true;
+}
+
+async function onSkillSubmit(ev) {
+  ev.preventDefault();
+  const editing = byId('skill-id').value;
+  const name = byId('skill-name').value.trim();
+  if (!RE_SKILL_NAME_CLIENT.test(name)) {
+    banner('Nom invalide : ^[a-z0-9][a-z0-9-]{0,63}$ requis (ex. ma-skill).', true);
+    return;
+  }
+  const description = byId('skill-description').value.trim();
+  const content = byId('skill-content').value;
+  if (!content.trim()) { banner('Le contenu (corps markdown) est requis.', true); return; }
+  try {
+    if (editing) {
+      await api('/api/skills/' + encodeURIComponent(editing), { method: 'PUT', body: { description, content } });
+      banner('Skill « ' + editing + ' » mise à jour.', false);
+    } else {
+      await api('/api/skills', { method: 'POST', body: { name, description, content } });
+      banner('Skill « ' + name + ' » créée.', false);
+    }
+    closeSkillModal();
+    await refreshSkills();
+  } catch (e) {
+    if (e.status === 409) banner('Une skill « ' + name + ' » existe déjà.', true);
+    else if (e.status === 403) banner('Skill en lecture seule : ' + e.message, true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- export de la session courante (JSON / MD, addendum v8) ----------
+ * GET /api/sessions/:id/export?format=json|md → pièce jointe (Content-Disposition).
+ * GET : pas de header X-Requested-With requis ; fetch en connect-src 'self', téléchargement
+ * via blob + <a download> (même pattern que onToolExport). */
+async function onSessionExport(format) {
+  const id = state.currentSessionId;
+  if (!id) { banner('Sélectionnez d’abord une conversation à exporter.', true); return; }
+  const fmt = format === 'md' ? 'md' : 'json';
+  try {
+    const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/export?format=' + fmt,
+      { credentials: 'same-origin' });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) {
+      let msg = 'HTTP ' + res.status;
+      try { const d = await res.json(); msg = d.message || d.error || msg; } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = /filename="([^"]+)"/.exec(cd);
+    const blob = await res.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = m ? m[1] : ('session-' + id + '.' + fmt);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    banner('Export ' + (fmt === 'md' ? 'Markdown' : 'JSON') + ' téléchargé (' + blob.size + ' octets).', false);
+  } catch (e) {
+    if (e.status !== 401) banner('Export : ' + e.message, true);
+  }
+}
+
 /* ---------- wiring ---------- */
 function wireEvents() {
   window.addEventListener('hashchange', route);
@@ -4254,6 +4759,10 @@ function wireEvents() {
     if (projectModal && !projectModal.hidden) closeProjectModal();
     const agentModal = byId('agent-modal');
     if (agentModal && !agentModal.hidden) closeAgentModal();
+    const taskModal = byId('task-modal');
+    if (taskModal && !taskModal.hidden) closeTaskModal();
+    const skillModal = byId('skill-modal');
+    if (skillModal && !skillModal.hidden) closeSkillModal();
   });
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
@@ -4362,6 +4871,37 @@ function wireEvents() {
   byId('tool-form').addEventListener('submit', onToolSubmit);
   byId('tool-cancel').addEventListener('click', toolFormReset);
   byId('tool-type').addEventListener('change', syncToolTypeBlocks);
+  // onglets de la top bar (#nav) : le mode de la sidebar suit le hash (même règle que boot :
+  // #/teams → bots, sinon chat) ; la navigation elle-même est gérée par le hashchange → route()
+  const nav = byId('nav');
+  if (nav) nav.addEventListener('click', (ev) => {
+    const a = ev.target.closest('a[data-route]');
+    if (a) syncSidebarMode(a.dataset.route === '#/teams' ? 'bots' : 'chat');
+  });
+  // export de la session courante (JSON / MD, pièce jointe) — boutons du header de la vue chat
+  byId('export-json-btn').addEventListener('click', () => onSessionExport('json'));
+  byId('export-md-btn').addEventListener('click', () => onSessionExport('md'));
+  // vue Tâches (cron) : liste + modale création/édition
+  byId('task-new').addEventListener('click', () => openTaskModal(null));
+  byId('task-list').addEventListener('click', onTaskListClick);
+  const taskForm = byId('task-form');
+  if (taskForm) {
+    taskForm.addEventListener('submit', onTaskSubmit);
+    taskForm.addEventListener('change', (ev) => {
+      if (ev.target && ev.target.name === 'task-sched') onTaskSchedChange();
+    });
+  }
+  byId('task-modal-close').addEventListener('click', closeTaskModal);
+  byId('task-modal-backdrop').addEventListener('click', closeTaskModal);
+  byId('task-cancel').addEventListener('click', closeTaskModal);
+  // gestionnaire de skills (vue Agents) : liste + modale création/édition
+  byId('skill-new').addEventListener('click', () => openSkillModal(null));
+  byId('skill-list').addEventListener('click', onSkillListClick);
+  const skillForm = byId('skill-form');
+  if (skillForm) skillForm.addEventListener('submit', onSkillSubmit);
+  byId('skill-modal-close').addEventListener('click', closeSkillModal);
+  byId('skill-modal-backdrop').addEventListener('click', closeSkillModal);
+  byId('skill-cancel').addEventListener('click', closeSkillModal);
 }
 
 /* ---------- démarrage ---------- */

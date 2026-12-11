@@ -216,6 +216,17 @@ test('/api/sessions/search (pas shadowé par /:id) + validation q + export json/
   assert.equal((await api('GET', `/api/sessions/${sid}`)).status, 200);
 });
 
+test('statique : index.html servi contient la vue Tâches (UI v8)', async () => {
+  const r = await fetch(`${BASE}/`);
+  assert.equal(r.status, 200);
+  const html = await r.text();
+  assert.match(html, /id="view-tasks"/);
+  assert.match(html, /data-route="#\/tasks"/);
+  assert.match(html, /id="skill-list"/);
+  assert.match(html, /id="export-json-btn"/);
+  assert.match(r.headers.get('content-security-policy') || '', /script-src 'self'/);
+});
+
 test('audit : loggé sans secret ni contenu', async () => {
   await api('POST', '/api/cron', { name: 'audit-check', prompt: 'secret-prompt-ne-doit-pas-fuir', schedule: { kind: 'interval', everySec: 3600 } });
   const audit = await api('GET', '/api/audit?limit=50');

@@ -28,6 +28,13 @@
 <div id="app" hidden>
   <header id="topbar">
     <span class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">VibeCodeWeb</span></span>
+    <nav id="nav" aria-label="Navigation principale">
+      <a href="#/chat" data-route="#/chat">Chat</a>
+      <a href="#/teams" data-route="#/teams">Équipes</a>
+      <a href="#/agents" data-route="#/agents">Agents</a>
+      <a href="#/tasks" data-route="#/tasks">Tâches</a>
+      <a href="#/settings" data-route="#/settings">Réglages</a>
+    </nav>
     <span class="topbar-right">
       <span id="model-badge" class="badge model" title="Modèle actif">—</span>
       <button type="button" id="settings-btn" class="icon-btn" title="Réglages" aria-label="Réglages">⚙</button>
@@ -89,6 +96,10 @@
           <div class="chat-head-row">
             <h2 id="session-title">Aucune conversation sélectionnée</h2>
             <div id="chat-badges"></div>
+            <div id="chat-export" class="btn-row tight">
+              <button type="button" id="export-json-btn" class="btn-mini" title="Exporter la session en JSON (pièce jointe)">JSON</button>
+              <button type="button" id="export-md-btn" class="btn-mini" title="Exporter le transcript en Markdown (pièce jointe)">MD</button>
+            </div>
           </div>
         </div>
         <div id="chat-log" aria-live="polite"><p class="empty">Créez un chat (« + Nouveau chat ») ou sélectionnez une conversation dans la barre latérale.</p></div>
@@ -337,6 +348,16 @@
           </div>
         </div>
 
+        <!-- Gestionnaire de skills (addendum v8) : ~/.vibe/skills (inscriptible) + ~/.agents/skills (lecture seule) -->
+        <div class="panel">
+          <h3>Skills</h3>
+          <p class="dim small">Chaque skill = un dossier <code>&lt;nom&gt;/SKILL.md</code> (frontmatter <code>name</code>/<code>description</code> + corps markdown). La base <code>~/.vibe/skills</code> est inscriptible depuis cette UI ; <code>~/.agents/skills</code> est en lecture seule. Cochez les skills dans le formulaire d’agent ci-dessus pour les activer (<code>enabled_skills</code>).</p>
+          <div class="btn-row" id="skill-actions">
+            <button type="button" id="skill-new" class="primary">+ Nouvelle skill</button>
+          </div>
+          <div id="skill-list" class="card-list"></div>
+        </div>
+
         <div class="panel">
           <h3>Agents managés Mistral (Studio Agents API)</h3>
           <p id="mistral-status" class="dim">Vérification de la configuration…</p>
@@ -366,6 +387,16 @@
             </div>
           </form>
         </div>
+      </section>
+
+      <!-- Vue tâches planifiées (cron façon Hermes, addendum v8) -->
+      <section id="view-tasks" class="view" hidden>
+        <h2>Tâches</h2>
+        <p class="dim small">Tâches planifiées façon Hermes : chaque job exécute son prompt périodiquement via le pont vibe et livre le résultat dans une session de chat (session liée, ou session dédiée « cron: &lt;nom&gt; » créée automatiquement). « {{now}} » dans le prompt est remplacé par l’horodatage du run.</p>
+        <div class="btn-row" id="task-actions">
+          <button type="button" id="task-new" class="primary">+ Nouvelle tâche</button>
+        </div>
+        <div id="task-list" class="card-list"></div>
       </section>
 
       <!-- Vue réglages : réglages globaux + MCP + méta + audit -->
@@ -553,6 +584,84 @@
         <div class="btn-row">
           <button type="submit" class="primary">Créer</button>
           <button type="button" id="agent-modal-cancel">Annuler</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- modale « Nouvelle tâche / Modifier » (cron façon Hermes, addendum v8) : même pattern que
+       #project-modal, placée APRÈS #layout (sœur des vues, visible quel que soit le hash) -->
+  <div id="task-modal" hidden>
+    <div id="task-modal-backdrop"></div>
+    <div id="task-modal-card" role="dialog" aria-modal="true" aria-label="Tâche planifiée">
+      <div id="task-modal-head">
+        <div id="task-modal-title">Nouvelle tâche</div>
+        <button type="button" id="task-modal-close" title="Fermer (Échap)">×</button>
+      </div>
+      <form id="task-form">
+        <input type="hidden" id="task-id">
+        <div class="form-grid">
+          <label for="task-name">Nom</label>
+          <input type="text" id="task-name" required maxlength="80" placeholder="veille-techno">
+          <label for="task-prompt">Prompt</label>
+          <textarea id="task-prompt" rows="5" maxlength="20000" required spellcheck="false" placeholder="Consigne exécutée à chaque run… « {{now}} » = horodatage du run"></textarea>
+          <label>Planning</label>
+          <div>
+            <div class="check-row">
+              <label class="check"><input type="radio" name="task-sched" value="interval" checked> Toutes les</label>
+              <span id="task-every-wrap"><input type="number" id="task-every" min="30" max="31536000" step="1" value="3600"> <span class="dim small">secondes (30…31536000)</span></span>
+            </div>
+            <div class="check-row">
+              <label class="check"><input type="radio" name="task-sched" value="cron"> Expression cron (5 champs)</label>
+              <span id="task-expr-wrap" hidden><input type="text" id="task-expr" maxlength="64" placeholder="0 9 * * 1-5"></span>
+            </div>
+          </div>
+          <label>Avancés (optionnel)</label>
+          <details class="task-advanced">
+            <summary>session de livraison, agent, profil, modèle, approbation…</summary>
+            <div class="form-grid">
+              <label for="task-session">Session de livraison</label>
+              <input type="text" id="task-session" maxlength="64" placeholder="id d’une session existante (sinon session dédiée « cron: &lt;nom&gt; » auto)">
+              <label for="task-agent">Agent</label>
+              <select id="task-agent"></select>
+              <label for="task-profile">Profil</label>
+              <select id="task-profile"></select>
+              <label for="task-model">Modèle</label>
+              <select id="task-model"></select>
+              <label for="task-approval">Approbation</label>
+              <select id="task-approval"></select>
+            </div>
+          </details>
+        </div>
+        <div class="btn-row task-actions">
+          <button type="submit" id="task-submit" class="primary">Créer la tâche</button>
+          <button type="button" id="task-cancel">Annuler</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- modale « Nouvelle skill / Modifier » (gestionnaire de skills, addendum v8) : même pattern -->
+  <div id="skill-modal" hidden>
+    <div id="skill-modal-backdrop"></div>
+    <div id="skill-modal-card" role="dialog" aria-modal="true" aria-label="Skill">
+      <div id="skill-modal-head">
+        <div id="skill-modal-title">Nouvelle skill</div>
+        <button type="button" id="skill-modal-close" title="Fermer (Échap)">×</button>
+      </div>
+      <form id="skill-form">
+        <input type="hidden" id="skill-id">
+        <div class="form-grid">
+          <label for="skill-name">Nom (id)</label>
+          <input type="text" id="skill-name" required maxlength="64" pattern="[a-z0-9][a-z0-9-]{0,63}" placeholder="ma-skill">
+          <label for="skill-description">Description</label>
+          <input type="text" id="skill-description" maxlength="1024" placeholder="À quoi sert cette skill…">
+          <label for="skill-content">Contenu (corps markdown du SKILL.md)</label>
+          <textarea id="skill-content" rows="12" maxlength="100000" required spellcheck="false" placeholder="# Ma skill&#10;&#10;Corps markdown…"></textarea>
+        </div>
+        <div class="btn-row skill-actions">
+          <button type="submit" id="skill-submit" class="primary">Créer la skill</button>
+          <button type="button" id="skill-cancel">Annuler</button>
         </div>
       </form>
     </div>
