@@ -1015,3 +1015,38 @@ constant** (HMAC-SHA256 + `crypto.timingSafeEqual`) :
   changée, /bidon « Commande inconnue », puis message normal → « pong(message normal) ») ; MCP :
   `vcw_sessions_read` retourne la session + « pong(contenu-lu) » (inconnu → isError) ;
   `vcw_memory_search` trouve `neo/memory/MEMORY.md` (« mot-cle-memoire »), `q` < 2 car. → isError.
+
+## 26. Addendum v8 §26 — CLI terminal `vcw` (façon « hermes » CLI)
+
+### 26.1 `bin/vcw.js` (nouveau, zéro dépendance, Node >= 20, `bin.vcw` dans package.json)
+
+Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_URL` (défaut
+`http://127.0.0.1:8787`) + `VIBECODEWEB_TOKEN` (env, jamais affiché/loggué ; exit 2 si absent).
+
+- `vcw health | meta`
+- `vcw sessions [--json]` ; `sessions search <q...>` ; `sessions read <id> [--entries N]` ;
+  `sessions export <id> <fichier> [--md]` (pièce jointe téléchargée)
+- `vcw run <texte...> [--agent A] [--model M] [--workdir W]` → crée une session, envoie le message,
+  **stream SSE** `/api/sessions/:id/stream` jusqu'au `status` done/error/stopped, affiche la dernière
+  réponse assistant (reader cancelé en fin de stream pour libérer la socket)
+- `vcw cron list|show <id>|add <nom> <prompt...> (--every <sec>|--cron "expr")|run <id>|toggle <id>|rm <id>`
+- `vcw kanban list [--status S]|next|add <titre...>|claim <id> <assignee>|move <id> <status> [note...]|read <id>`
+- `vcw skills list|read <nom>|sync <url>`
+- `vcw gateway status`
+- `vcw backup export <fichier>`
+- `--json` = JSON brut partout ; en-tête `X-Requested-With: vibecodeweb` sur toute mutation (§4) ;
+  exit 1 sur erreur API (message `code: message`), 2 sur usage/token absent.
+
+### 26.2 Périmètre v8 §26
+
+- **Nouveaux** : `bin/vcw.js`. **Modifiés** : `package.json` (`bin`), `tests/api.v8.test.js`.
+
+### 26.3 Vérification exigée v8 §26
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 53 tests, 0 fail, dont :
+  le CLI est spawné contre le vrai serveur de test : `health`, `sessions` (liste « cli-test »),
+  `sessions search mot-cle-cli`, `sessions read <id>` (avec « pong(mot-cle-cli) »),
+  `sessions export <id> <file>` (fichier écrit, session.id OK), `cron list`, `kanban next`,
+  `skills list` (« backup-skill » restaurée), `gateway status` (telegram), `cron add --every 3600`,
+  **`run bonjour cli` → streaming SSE → affiche « pong(bonjour cli) »**, token absent → exit 2,
+  mauvais token sur route protégée → exit 1.

@@ -1139,3 +1139,100 @@ test('pont MCP : vcw_sessions_read (session + entrée) + vcw_memory_search (prof
   assert.match(res[3].result.content[0].text, /mot-cle-memoire/);
   assert.equal(res[4].result.isError, true);
 });
+
+/* ---------- v8 §26 : CLI vcw (bin/vcw.js) ---------- */
+
+function cli(cliArgs, extraEnv = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(ROOT, 'bin', 'vcw.js'), ...cliArgs], {
+      env: {
+        PATH: process.env.PATH || '/usr/bin:/bin',
+        HOME: base,
+        VIBECODEWEB_URL: BASE,
+        VIBECODEWEB_TOKEN: TOKEN,
+        ...extraEnv,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('close', (code) => resolve({ code, out, err }));
+  });
+}
+
+test('CLI vcw : health, sessions list/search/read/export, cron list, kanban next, skills list, gateway status, run (SSE), sans token → exit 2', async () => {
+  // session avec contenu pour search/read
+  const s = await api('POST', '/api/sessions', { title: 'cli-test' });
+  const sid = s.json.session.id;
+  await api('POST', `/api/sessions/${sid}/messages`, { text: 'mot-cle-cli' });
+  {
+    const deadline = Date.now() + 5000;
+    let sess;
+    while (Date.now() < deadline) {
+      sess = (await api('GET', `/api/sessions/${sid}`)).json.session;
+      if (!sess.activeRunId && sess.entries.length >= 1) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(sess.entries.length >= 1);
+  }
+
+  const h = await cli(['health']);
+  assert.equal(h.code, 0);
+  assert.match(h.out, /ok/);
+
+  const ls = await cli(['sessions']);
+  assert.equal(ls.code, 0);
+  assert.match(ls.out, /cli-test/);
+
+  const sr = await cli(['sessions', 'search', 'mot-cle-cli']);
+  assert.equal(sr.code, 0);
+  assert.match(sr.out, /mot-cle-cli/);
+
+  const rd = await cli(['sessions', 'read', sid]);
+  assert.equal(rd.code, 0);
+  assert.match(rd.out, /cli-test/);
+  assert.match(rd.out, /pong\(mot-cle-cli\)/);
+
+  const exFile = path.join(base, 'export-cli.json');
+  const ex = await cli(['sessions', 'export', sid, exFile]);
+  assert.equal(ex.code, 0);
+  assert.ok(fs.existsSync(exFile));
+  assert.match(JSON.parse(fs.readFileSync(exFile, 'utf8')).session.id, new RegExp(sid));
+
+  const cr = await cli(['cron', 'list']);
+  assert.equal(cr.code, 0);
+
+  const ka = await cli(['kanban', 'next']);
+  assert.equal(ka.code, 0);
+
+  const sk = await cli(['skills', 'list']);
+  assert.equal(sk.code, 0);
+  assert.match(sk.out, /backup-skill/); // restaurée par le test backup
+
+  const gw = await cli(['gateway', 'status']);
+  assert.equal(gw.code, 0);
+  assert.match(gw.out, /telegram/);
+
+  // run : session + message + streaming SSE jusqu'à la fin du run
+  const run = await cli(['run', 'bonjour cli']);
+  assert.equal(run.code, 0, run.err);
+  assert.match(run.out, /pong\(bonjour cli\)/);
+
+  // cron add via CLI (intervalle) puis list
+  const cadd = await cli(['cron', 'add', 'job-cli', 'rappel', '--every', '3600']);
+  assert.equal(cadd.code, 0, cadd.err);
+  assert.match(cadd.out, /job créé/);
+  const crl = await cli(['cron', 'list', '--json']);
+  assert.match(crl.out, /job-cli/);
+
+  // token absent → exit 2
+  const noTok = await cli(['health'], { VIBECODEWEB_TOKEN: '' });
+  assert.equal(noTok.code, 2);
+
+  // mauvais token sur une route protégée → exit 1 (health est public, donc on teste sessions)
+  const badTok = await cli(['sessions'], { VIBECODEWEB_TOKEN: 'mauvais-token-12345678' });
+  assert.equal(badTok.code, 1);
+  assert.match(badTok.err, /unauthorized|401/);
+});

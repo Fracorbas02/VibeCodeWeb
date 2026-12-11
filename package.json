@@ -8,6 +8,9 @@
     "start": "node server.js",
     "test": "node --test tests/"
   },
+  "bin": {
+    "vcw": "bin/vcw.js"
+  },
   "engines": {
     "node": ">=20"
   },
