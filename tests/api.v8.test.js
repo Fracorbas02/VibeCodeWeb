@@ -1058,3 +1058,84 @@ test('cron deliver : le résultat d’un job est envoyé à la room gateway (tel
   assert.equal(upd.json.job.deliver, null);
   await api('DELETE', `/api/cron/${created.json.job.id}`);
 });
+
+/* ---------- v8 §25 : commandes bot gateway + vcw_sessions_read + vcw_memory_search ---------- */
+
+async function waitTgSent(n, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (tgSent.length < n && Date.now() < deadline) await new Promise((r) => setTimeout(r, 150));
+}
+
+test('gateway : commandes bot /help /status /stop /new /inconnue via la route test', async () => {
+  const chatId = '31337';
+  let n = tgSent.length;
+
+  await api('POST', '/api/gateway/telegram/test', { chatId, text: '/help' });
+  await waitTgSent(n + 1);
+  assert.match(String(tgSent[n].text), /commandes : \/help/);
+  n = tgSent.length;
+
+  await api('POST', '/api/gateway/telegram/test', { chatId, text: '/status' });
+  await waitTgSent(n + 1);
+  assert.match(String(tgSent[n].text), /Session « telegram:/);
+  n = tgSent.length;
+
+  await api('POST', '/api/gateway/telegram/test', { chatId, text: '/stop' });
+  await waitTgSent(n + 1);
+  assert.match(String(tgSent[n].text), /Aucun run actif/);
+  n = tgSent.length;
+
+  // /new : nouvelle session pour la room
+  const before = await api('GET', '/api/gateway/telegram/chats');
+  const oldSessionId = before.json.chats.find((c) => c.chatId === chatId).sessionId;
+  await api('POST', '/api/gateway/telegram/test', { chatId, text: '/new' });
+  await waitTgSent(n + 1);
+  assert.match(String(tgSent[n].text), /Nouvelle conversation créée/);
+  const after = await api('GET', '/api/gateway/telegram/chats');
+  const newSessionId = after.json.chats.find((c) => c.chatId === chatId).sessionId;
+  assert.notEqual(newSessionId, oldSessionId);
+  n = tgSent.length;
+
+  await api('POST', '/api/gateway/telegram/test', { chatId, text: '/bidon' });
+  await waitTgSent(n + 1);
+  assert.match(String(tgSent[n].text), /Commande inconnue/);
+
+  // un message normal reste un message (pas une commande) → run + réponse pong
+  await api('POST', '/api/gateway/telegram/test', { chatId, text: 'message normal' });
+  await waitTgSent(n + 2);
+  assert.match(String(tgSent[tgSent.length - 1].text), /pong\(message normal\)/);
+});
+
+test('pont MCP : vcw_sessions_read (session + entrée) + vcw_memory_search (profils)', async () => {
+  // session avec une entry
+  const s = await api('POST', '/api/sessions', { title: 'sess-mcp' });
+  const sid = s.json.session.id;
+  await api('POST', `/api/sessions/${sid}/messages`, { text: 'contenu-lu' });
+  const deadline = Date.now() + 5000;
+  let sess;
+  while (Date.now() < deadline) {
+    sess = (await api('GET', `/api/sessions/${sid}`)).json.session;
+    if (!sess.activeRunId && sess.entries.length >= 1) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(sess.entries.length >= 1);
+
+  // mémoire d'un profil dans le home du serveur de test
+  const profDir = path.join(base, 'home', 'profiles', 'neo');
+  fs.mkdirSync(path.join(profDir, 'memory'), { recursive: true });
+  fs.writeFileSync(path.join(profDir, 'profile.toml'), 'display_name = "Neo"\n');
+  fs.writeFileSync(path.join(profDir, 'memory', 'MEMORY.md'), '# Mémoire\n\nmot-cle-memoire ici\n');
+
+  const res = await mcpTools([
+    { id: 1, name: 'vcw_sessions_read', arguments: { sessionId: sid } },
+    { id: 2, name: 'vcw_sessions_read', arguments: { sessionId: 'inconnu' } },
+    { id: 3, name: 'vcw_memory_search', arguments: { q: 'mot-cle' } },
+    { id: 4, name: 'vcw_memory_search', arguments: { q: 'a' } },
+  ]);
+  assert.match(res[1].result.content[0].text, /sess-mcp/);
+  assert.match(res[1].result.content[0].text, /pong\(contenu-lu\)/);
+  assert.equal(res[2].result.isError, true);
+  assert.match(res[3].result.content[0].text, /neo\/memory\/MEMORY\.md/);
+  assert.match(res[3].result.content[0].text, /mot-cle-memoire/);
+  assert.equal(res[4].result.isError, true);
+});

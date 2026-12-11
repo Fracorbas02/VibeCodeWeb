@@ -237,7 +237,7 @@ export function register(ctx) {
           const roomId = String((message.chat && message.chat.id) ?? '');
           if (!RE_TG_CHAT_ID.test(roomId)) continue;
           const label = message.chat.title || [message.from && message.from.first_name, message.from && message.from.last_name].filter(Boolean).join(' ') || roomId;
-          await onIncoming({ roomId, text: message.text.slice(0, MAX_IN_TEXT), label, command: message.text.trim().startsWith('/start') ? '/start' : null });
+          await onIncoming({ roomId, text: message.text.slice(0, MAX_IN_TEXT), label });
         }
         if (changed) store.persist();
       },
@@ -407,7 +407,7 @@ export function register(ctx) {
               .replace(/\s{2,}/g, ' ')
               .trim();
             if (!text) continue;
-            await onIncoming({ roomId: ch.id, text: text.slice(0, MAX_IN_TEXT), label: ch.name || ch.id, command: null });
+            await onIncoming({ roomId: ch.id, text: text.slice(0, MAX_IN_TEXT), label: ch.name || ch.id });
           }
         }
         if (changed) store.persist();
@@ -471,7 +471,7 @@ export function register(ctx) {
               const text = m.text.body.trim();
               if (!text) continue;
               n++;
-              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), command: null });
+              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId) });
             }
           }
         }
@@ -572,16 +572,59 @@ export function register(ctx) {
     }
   }
 
+  // Commandes du bot (façon Hermes gateway) : /help /new /stop /status — tout autre « /… » inconnu → aide
+  async function handleCommand(pf, roomId, label, text) {
+    const cmd = (text.trim().split(/\s+/)[0] || '').toLowerCase();
+    const chats = store.data[pf.key].chats;
+    const mapping = chats[roomId];
+    const session = mapping ? ctx.store.getSession(mapping.sessionId) : null;
+    const reply = (t) => pf.sendReply(roomId, t).catch(() => {});
+    switch (cmd) {
+      case '/start':
+      case '/help':
+        ensureRoom(pf, roomId, label);
+        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status. Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        break;
+      case '/new':
+        if (mapping) delete chats[roomId];
+        store.persist();
+        ensureRoom(pf, roomId, label);
+        await reply('Nouvelle conversation créée.');
+        break;
+      case '/stop':
+        if (session && ctx.vibe.hasActiveRun(session)) {
+          ctx.vibe.stopSession(session);
+          await reply('Run arrêté.');
+        } else {
+          await reply('Aucun run actif.');
+        }
+        break;
+      case '/status': {
+        if (!session) {
+          ensureRoom(pf, roomId, label);
+          await reply('Aucune conversation active — envoyez un message pour en créer une.');
+          break;
+        }
+        const active = ctx.vibe.hasActiveRun(session);
+        await reply(`Session « ${session.title || roomId} » — ${(session.entries || []).length} entrée(s), run ${active ? 'EN COURS' : 'inactif'}.`);
+        break;
+      }
+      default:
+        await reply('Commande inconnue. /help pour la liste.');
+    }
+    auditCall(ctx, pf.key, 'gateway.command', `${pf.key}:${roomId}`, cmd.slice(0, 20)); // jamais le texte
+  }
+
   async function handleIncoming(pf, inc) {
     if (!pf.validateRoomId(inc.roomId)) return;
-    if (inc.command === '/start') {
-      ensureRoom(pf, inc.roomId, inc.label);
-      await pf.sendReply(inc.roomId, 'VibeCodeWeb : vos messages sont transmis à l’agent vibe. La conversation apparaît aussi dans l’UI web.');
-      auditCall(ctx, pf.key, 'gateway.message', inc.roomId, '/start');
+    const text = String(inc.text || '');
+    if (text.trim().startsWith('/')) {
+      // commande bot (pas de run) — telegram avait un champ command='/start', désormais détecté ici
+      await handleCommand(pf, inc.roomId, inc.label, text);
       return;
     }
     ensureRoom(pf, inc.roomId, inc.label);
-    enqueue(pf, inc.roomId, inc.text);
+    enqueue(pf, inc.roomId, text);
     await drain(pf, inc.roomId);
   }
 
@@ -697,11 +740,11 @@ export function register(ctx) {
     if (!pf.validateRoomId(chatId)) throw new HttpError(400, 'bad_request', 'chatId invalide');
     const text = typeof body.text === 'string' ? body.text : '';
     if (!text.trim() || text.length > MAX_IN_TEXT) throw new HttpError(400, 'bad_request', `text requis (1..${MAX_IN_TEXT} car.)`);
-    ensureRoom(pf, chatId, body.label || chatId);
-    const depth = enqueue(pf, chatId, text.slice(0, MAX_IN_TEXT));
-    await drain(pf, chatId);
+    // passe par handleIncoming : les « /commandes » bot sont traitées, le reste est enfilé
+    await handleIncoming(pf, { roomId: chatId, text: text.slice(0, MAX_IN_TEXT), label: body.label || chatId });
+    const depth = (queues.get(`${pf.key}:${chatId}`) || []).length;
     auditCall(ctx, c.ip, 'gateway.test', `${pf.key}:${chatId}`, `len:${text.length}`);
-    sendJson(c.res, 202, { enqueued: true, queueDepth: depth });
+    sendJson(c.res, 202, { enqueued: depth > 0, queueDepth: depth });
   }));
 
   /* ---------- Webhook WhatsApp (routes PUBLIQUES mais protégées : secret de path + verify token,

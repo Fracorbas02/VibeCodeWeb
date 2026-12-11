@@ -551,6 +551,75 @@ function nativeDelegate(args) {
   });
 }
 
+/* vcw_sessions_read : lit une session précise (métadonnées + dernières entrées textuelles).
+ * vcw_memory_search : recherche plein texte dans la mémoire de tous les profils (memory/*.md). */
+function nativeSessionRead(args) {
+  const id = String((args && args.sessionId) || '').trim();
+  if (!RE_ID.test(id)) return { isError: true, text: 'sessionId invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  let maxEntries = Number.parseInt(String((args && args.maxEntries) || ''), 10);
+  if (!Number.isInteger(maxEntries) || maxEntries < 1) maxEntries = 50;
+  if (maxEntries > 500) maxEntries = 500;
+  let sessions = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sessions.json'), 'utf8'));
+    sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
+  } catch {
+    return { isError: true, text: 'sessions.json illisible' };
+  }
+  const s = sessions.find((x) => x && x.id === id);
+  if (!s) return { isError: true, text: `session « ${id} » introuvable` };
+  const entries = (s.entries || []).slice(-maxEntries);
+  const lines = entries
+    .map((e) => {
+      const role = e && e.role ? String(e.role) : String((e && e.type) || 'entry');
+      const text = e && typeof e.text === 'string' ? e.text : e && typeof e.content === 'string' ? e.content : '';
+      return text ? `[${role}] ${text.slice(0, 500)}` : null;
+    })
+    .filter(Boolean);
+  return {
+    text:
+      `Session ${s.id} — « ${s.title || '(sans titre)'} » (kind=${s.kind || 'vibe'}, profil=${s.profile || '-'}, workdir=${s.workdir || '-'}, ${(s.entries || []).length} entrée(s) au total, dernières ${entries.length}) :\n\n` +
+      (lines.join('\n') || '(aucune entrée textuelle)'),
+  };
+}
+
+function nativeMemorySearch(args) {
+  const q = String((args && args.q) || '').trim().toLowerCase();
+  if (q.length < 2) return { isError: true, text: 'q requis (>= 2 caractères)' };
+  const root = path.join(HOME_DIR, 'profiles');
+  let profiles = [];
+  try {
+    profiles = fs.readdirSync(root).filter((n) => RE_ID.test(n) && fs.statSync(path.join(root, n)).isDirectory());
+  } catch {
+    return { text: 'Aucun profil (mémoire vide).' };
+  }
+  const hits = [];
+  for (const name of profiles.sort()) {
+    const memDir = path.join(root, name, 'memory');
+    let files = [];
+    try { files = fs.readdirSync(memDir).filter((f) => f.endsWith('.md')); } catch { continue; }
+    for (const f of files) {
+      const content = readTextSafe(path.join(memDir, f));
+      const lower = content.toLowerCase();
+      let i = lower.indexOf(q);
+      let count = 0;
+      while (i >= 0 && hits.length < 20 && count < 5) {
+        hits.push({ profile: name, file: f, snippet: content.slice(Math.max(0, i - 100), i + 200) });
+        count++;
+        i = lower.indexOf(q, i + 1);
+      }
+      if (hits.length >= 20) break;
+    }
+    if (hits.length >= 20) break;
+  }
+  return {
+    text: hits.length
+      ? `Mémoire — « ${q} » : ${hits.length} occurrence(s)${hits.length >= 20 ? ' (tronqué)' : ''}\n\n` +
+          hits.map((h) => `[${h.profile}/memory/${h.file}]\n${h.snippet}`).join('\n\n')
+      : `Aucune occurrence de « ${q} » dans la mémoire des profils.`,
+  };
+}
+
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
@@ -681,6 +750,29 @@ const NATIVE_TOOLS = [
       required: ['task'],
     },
     run: nativeDelegate,
+  },
+  {
+    name: 'vcw_sessions_read',
+    description: 'Lit une session précise (métadonnées + dernières entrées user/assistant) par son id. Complète vcw_sessions_search.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'id de la session' },
+        maxEntries: { type: 'integer', description: 'nombre max d’entrées retournées (défaut 50, max 500)' },
+      },
+      required: ['sessionId'],
+    },
+    run: nativeSessionRead,
+  },
+  {
+    name: 'vcw_memory_search',
+    description: 'Recherche plein texte dans la mémoire persistante de tous les profils (~/.vibecodeweb/profiles/*/memory/*.md).',
+    inputSchema: {
+      type: 'object',
+      properties: { q: { type: 'string', description: 'texte à rechercher (>= 2 caractères)' } },
+      required: ['q'],
+    },
+    run: nativeMemorySearch,
   },
 ];
 

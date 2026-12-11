@@ -980,3 +980,38 @@ constant** (HMAC-SHA256 + `crypto.timingSafeEqual`) :
   nettoyé, `task` vide / `agent` invalide → `isError` ; cron `deliver:{platform:'telegram',
   roomId:'424242'}` → run manuel → le mock Telegram reçoit `sendMessage` « pong(rappel cron) » ;
   `deliver` invalide → 400 ; `PUT deliver:null` → livraison retirée.
+
+## 25. Addendum v8 §25 — Commandes bot gateway + outils MCP sessions_read / memory_search
+
+### 25.1 Commandes du bot (toutes plateformes) — `src/features/gateway.js`
+
+- `handleIncoming` détecte tout message commençant par « / » → `handleCommand` (aucun run lancé) :
+  `/help` (ou `/start`) → bienvenue + liste ; `/new` → supprime le mapping et crée une **nouvelle
+  session** pour la room ; `/stop` → `vibe.stopSession` si un run est actif (« Run arrêté. » / « Aucun
+  run actif. ») ; `/status` → titre de session + nombre d'entrées + run EN COURS/inactif ;
+  commande inconnue → « Commande inconnue. /help… ». Audit = `gateway.command` + commande (20 car.),
+  jamais le texte du message.
+- La route `POST /api/gateway/:platform/test` passe désormais par `handleIncoming` (les commandes
+  sont donc testables sans plateforme réelle) ; réponse `202 { enqueued, queueDepth }`.
+- Les parseurs de plateformes ne posent plus de champ `command` (détection centralisée sur le texte).
+
+### 25.2 Outils MCP natifs — `src/mcp-tools-server.js`
+
+- `vcw_sessions_read { sessionId, maxEntries? (1..500, défaut 50) }` → métadonnées de la session +
+  dernières entrées textuelles `[role] texte` (complète `vcw_sessions_search`) ; session inconnue →
+  `isError`.
+- `vcw_memory_search { q }` (`q` ≥ 2 car.) → scan de `~/.vibecodeweb/profiles/*/memory/*.md`,
+  max 20 occurrences avec extraits `[profil/memory/FICHIER]`.
+
+### 25.3 Périmètre v8 §25
+
+- **Modifiés** : `src/features/gateway.js`, `src/mcp-tools-server.js`, `tests/api.v8.test.js`.
+
+### 25.4 Vérification exigée v8 §25
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 52 tests, 0 fail, dont :
+  commandes bot via `POST /api/gateway/telegram/test` (réponses reçues côté mock Telegram : /help, /status
+  « Session « telegram:… », /stop « Aucun run actif », /new « Nouvelle conversation » + sessionId
+  changée, /bidon « Commande inconnue », puis message normal → « pong(message normal) ») ; MCP :
+  `vcw_sessions_read` retourne la session + « pong(contenu-lu) » (inconnu → isError) ;
+  `vcw_memory_search` trouve `neo/memory/MEMORY.md` (« mot-cle-memoire »), `q` < 2 car. → isError.
