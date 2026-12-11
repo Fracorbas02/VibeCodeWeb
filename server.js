@@ -492,6 +492,52 @@ api('POST', '/api/sessions/import', ({ res, body, ip }) => {
   sendJson(res, 201, { session });
 });
 
+// addendum v8 §31 — fork d'une session (façon Hermes) : copie complète (transcript inclus) dans une
+// NOUVELLE session, vibeSessionId remis à zéro (le prochain run repart à neuf côté vibe avec le
+// transcript déjà chargé dans le store). Body optionnel { title?, maxEntries? }.
+api('POST', '/api/sessions/:id/fork', ({ res, params, body, ip }) => {
+  const src = getSessionOrError(params, res);
+  if (!src) return;
+  if (body && typeof body !== 'object') return httpError(res, 400, 'bad_request', 'corps JSON objet requis');
+  let maxEntries = 5000;
+  if (body && body.maxEntries !== undefined) {
+    if (!Number.isInteger(body.maxEntries) || body.maxEntries < 0 || body.maxEntries > 5000) {
+      return httpError(res, 400, 'bad_request', 'maxEntries entier requis (0–5000)');
+    }
+    maxEntries = body.maxEntries;
+  }
+  const srcEntries = Array.isArray(src.entries) ? src.entries : [];
+  const entries = srcEntries.slice(-maxEntries);
+  const now = new Date().toISOString();
+  const title = body && typeof body.title === 'string' && body.title.trim()
+    ? body.title.trim().slice(0, 200)
+    : `${(src.title || 'session').slice(0, 180)} (fork)`;
+  const forked = {
+    id: crypto.randomUUID(),
+    title,
+    titleAuto: false,
+    workdir: src.workdir,
+    model: src.model || null,
+    agent: src.agent || '',
+    profile: src.profile || null,
+    projectId: src.projectId || null,
+    promptId: src.promptId || null,
+    mode: src.mode || null,
+    approvalPolicy: src.approvalPolicy || null,
+    kind: src.kind === 'mistral' ? 'mistral' : 'vibe',
+    mistralAgentId: src.kind === 'mistral' ? src.mistralAgentId : null,
+    vibeSessionId: null, // repart à neuf côté vibe
+    createdAt: now,
+    updatedAt: now,
+    activeRunId: null,
+    entries,
+    ...(src.gateway ? { gateway: src.gateway } : {}),
+  };
+  store.insertSession(forked);
+  audit(ip, 'session.fork', forked.id, `from:${src.id},entries:${entries.length}`);
+  sendJson(res, 201, { session: forked });
+});
+
 api('GET', '/api/sessions/:id', ({ res, params }) => {
   const s = getSessionOrError(params, res);
   if (!s) return;

@@ -12,6 +12,7 @@
  *   vcw sessions search <q...> [--json]        recherche plein texte
  *   vcw sessions read <id> [--entries N] [--json]
  *   vcw sessions export <id> <fichier> [--md]  export JSON (défaut) ou markdown
+ *   vcw sessions fork <id> [--title <titre>] [--json]   fork (nouvelle session, transcript copié)
  *   vcw run <texte...> [--agent A] [--model M] [--workdir W] [--json]
  *                                               nouvelle session + message + streaming SSE jusqu'à la fin du run
  *   vcw cron list [--json] | show <id> | add <nom> <prompt...> (--every <sec> | --cron "expr") [--json]
@@ -130,6 +131,18 @@ async function cmdSessions(rest) {
     const buf = Buffer.from(await r.arrayBuffer());
     fs.writeFileSync(path.resolve(file), buf);
     console.log(`exporté vers ${path.resolve(file)} (${buf.length} octets, format ${format})`);
+    return;
+  }
+  if (sub === 'fork') {
+    // v8 §31 — fork d'une session (façon Hermes) : nouvelle session, transcript copié
+    const id = rest[1];
+    if (!id) throw new Error('usage: vcw sessions fork <id> [--title <titre>] [--json]');
+    const body = {};
+    const ti = rest.indexOf('--title');
+    if (ti >= 0 && rest[ti + 1]) body.title = rest[ti + 1];
+    const { json } = await api('POST', `/api/sessions/${encodeURIComponent(id)}/fork`, body); // lève déjà si HTTP != 2xx
+    if (JSON_FLAG) return out(json.session);
+    console.log(`fork créé : ${json.session.id}  ${json.session.title || '(sans titre)'}  (${json.session.entries.length} entrée(s) copiée(s))`);
     return;
   }
   throw new Error(`sous-commande sessions inconnue: ${sub}`);

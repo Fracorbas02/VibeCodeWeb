@@ -1456,3 +1456,73 @@ test('gateway : /profile — voir, invalide, introuvable, activer (session agent
 
   await api('DELETE', `/api/gateway/telegram/chats/${chatId}`);
 });
+
+/* ---------- v8 §31 : fork de session (API + CLI + MCP vcw_sessions_fork) ---------- */
+
+test('fork de session : POST /api/sessions/:id/fork (copie transcript, nouvel id, vibeSessionId=null) + CLI + MCP', async () => {
+  // session source avec un échange
+  const s = await api('POST', '/api/sessions', { title: 'src-fork' });
+  const sid = s.json.session.id;
+  await api('POST', `/api/sessions/${sid}/messages`, { text: 'avant fork' });
+  {
+    const deadline = Date.now() + 8000;
+    let sess;
+    while (Date.now() < deadline) {
+      sess = (await api('GET', `/api/sessions/${sid}`)).json.session;
+      if (!sess.activeRunId && sess.entries.length >= 1) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(sess.entries.length >= 1);
+  }
+
+  // 404 sur id inconnu, 400 sur maxEntries invalide
+  assert.equal((await api('POST', '/api/sessions/inexistant/fork', {})).status, 404);
+  assert.equal((await api('POST', `/api/sessions/${sid}/fork`, { maxEntries: -1 })).status, 400);
+  assert.equal((await api('POST', `/api/sessions/${sid}/fork`, { maxEntries: 99999 })).status, 400);
+
+  // fork par défaut
+  const f = await api('POST', `/api/sessions/${sid}/fork`, {});
+  assert.equal(f.status, 201);
+  const forked = f.json.session;
+  assert.notEqual(forked.id, sid);
+  assert.equal(forked.title, 'src-fork (fork)');
+  assert.equal(forked.vibeSessionId, null);
+  assert.equal(forked.workdir, s.json.session.workdir);
+  assert.ok(forked.entries.length >= 1, 'transcript copié');
+  assert.equal(forked.activeRunId, null);
+
+  // fork avec titre + maxEntries
+  const f2 = await api('POST', `/api/sessions/${sid}/fork`, { title: 'ma branche', maxEntries: 1 });
+  assert.equal(f2.status, 201);
+  assert.equal(f2.json.session.title, 'ma branche');
+  assert.equal(f2.json.session.entries.length, 1);
+
+  // persistance : le fork est lisible via l'API
+  const got = await api('GET', `/api/sessions/${forked.id}`);
+  assert.equal(got.status, 200);
+  assert.equal(got.json.session.id, forked.id);
+
+  // CLI : vcw sessions fork <id>
+  const cf = await cli(['sessions', 'fork', sid]);
+  assert.equal(cf.code, 0, cf.err);
+  const m = cf.out.match(/fork créé : ([A-Za-z0-9-]{36})/);
+  assert.ok(m, 'id du fork parsé: ' + cf.out);
+  assert.equal((await api('GET', `/api/sessions/${m[1]}`)).status, 200);
+
+  // MCP : vcw_sessions_fork écrit data/sessions.json (visible dans le fichier, comme le kanban)
+  const res = await mcpTools([{ id: 1, name: 'vcw_sessions_fork', arguments: { sessionId: sid, title: 'fork-mcp' } }]);
+  const txt = res[1].result.content[0].text;
+  assert.match(txt, /Session fork/);
+  const mcpId = (txt.match(/([A-Za-z0-9-]{36})/) || [])[1];
+  assert.ok(mcpId, 'id du fork MCP parsé: ' + txt);
+  const rawSessions = JSON.parse(fs.readFileSync(path.join(base, 'data', 'sessions.json'), 'utf8'));
+  const arr = Array.isArray(rawSessions) ? rawSessions : rawSessions.sessions;
+  const inFile = arr.find((x) => x && x.id === mcpId);
+  assert.ok(inFile, 'fork MCP persisté dans sessions.json');
+  assert.equal(inFile.title, 'fork-mcp');
+  assert.equal(inFile.vibeSessionId, null);
+  assert.ok(inFile.entries.length >= 1);
+  // maxEntries invalide côté MCP → erreur propre
+  const resBad = await mcpTools([{ id: 2, name: 'vcw_sessions_fork', arguments: { sessionId: 'bad!!' } }]);
+  assert.match(resBad[2].result.content[0].text, /invalide/);
+});

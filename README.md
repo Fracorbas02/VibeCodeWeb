@@ -232,6 +232,9 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
 - **Profil par room gateway (v8 §30)** : commande bot `/profile` (`/profile <nom>` active un
   profil/agent pour la room — nouvelle session créée avec `agent=<nom>` ; `/profile none` revient
   au défaut ; la mapping persiste `profile` et `GET /api/gateway/:platform/chats` l'expose).
+- **Fork de session (v8 §31)** : `POST /api/sessions/:id/fork {title?, maxEntries?}` → 201 (nouvelle
+  session, transcript copié depuis la fin, `vibeSessionId` remis à zéro) ; `vcw sessions fork <id>` ;
+  outil MCP `vcw_sessions_fork` pour que l'agent fork sa propre conversation.
 - **CLI terminal (v8 §26)** — façon « hermes » CLI : `bin/vcw.js` (binaire `vcw` via `package.json`)
   pilote l'API du serveur en ligne de commande : `vcw sessions [search|read|export]`,
   **`vcw run <texte>`** (nouvelle session + streaming SSE jusqu'à la fin du run), `vcw cron …`,

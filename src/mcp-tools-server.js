@@ -88,6 +88,7 @@ const enabledTools = () => loadTools().filter((t) => t.enabled !== false);
 /* ================= Outils natifs vcw_* (mémoire / historique) =================
  * Exposés à vibe en plus des outils custom de tools.json. Toujours résolus côté serveur :
  * - vcw_sessions_search : recherche plein texte dans data/sessions.json (discussions passées)
+ * - vcw_sessions_read   : lit une session par id ; vcw_sessions_fork : fork (copie le transcript)
  * - vcw_profile_memory  : lit la mémoire d'un profil (profiles/<nom>/memory/)
  * - vcw_profiles_list   : liste les profils disponibles
  * Aucun secret n'est jamais loggé (stderr uniquement, sans contenu). */
@@ -583,6 +584,58 @@ function nativeSessionRead(args) {
   };
 }
 
+/* vcw_sessions_fork (v8 §31) : fork d'une session — nouvelle session, transcript copié,
+ * vibeSessionId remis à zéro. Écrit data/sessions.json en atomique 0600. */
+function nativeSessionFork(args) {
+  const id = String((args && args.sessionId) || '').trim();
+  if (!RE_ID.test(id)) return { isError: true, text: 'sessionId invalide (^[A-Za-z0-9_-]{1,64}$)' };
+  const titleArg = args && typeof args.title === 'string' ? args.title.trim().slice(0, 200) : '';
+  let maxEntries = Number.parseInt(String((args && args.maxEntries) || ''), 10);
+  if (!Number.isInteger(maxEntries) || maxEntries < 0) maxEntries = 5000;
+  if (maxEntries > 5000) maxEntries = 5000;
+  const file = path.join(DATA_DIR, 'sessions.json');
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return { isError: true, text: 'sessions.json illisible' };
+  }
+  const sessions = Array.isArray(raw) ? raw : raw && Array.isArray(raw.sessions) ? raw.sessions : [];
+  const src = sessions.find((x) => x && x.id === id);
+  if (!src) return { isError: true, text: `session « ${id} » introuvable` };
+  const now = new Date().toISOString();
+  const entries = (Array.isArray(src.entries) ? src.entries : []).slice(-maxEntries);
+  const forked = {
+    id: randomUUID(),
+    title: titleArg || `${(src.title || 'session').slice(0, 180)} (fork)`,
+    titleAuto: false,
+    workdir: src.workdir || HOME_DIR,
+    model: src.model || null,
+    agent: src.agent || '',
+    profile: src.profile || null,
+    projectId: src.projectId || null,
+    promptId: src.promptId || null,
+    mode: src.mode || null,
+    approvalPolicy: src.approvalPolicy || null,
+    kind: src.kind === 'mistral' ? 'mistral' : 'vibe',
+    mistralAgentId: src.kind === 'mistral' ? src.mistralAgentId || null : null,
+    vibeSessionId: null,
+    createdAt: now,
+    updatedAt: now,
+    activeRunId: null,
+    entries,
+    ...(src.gateway ? { gateway: src.gateway } : {}),
+  };
+  sessions.push(forked);
+  const out = Array.isArray(raw) ? sessions : { ...raw, sessions };
+  const tmp = `${file}.tmp-${randomUUID()}`;
+  fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
+  try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+  return { text: `Session forké : ${forked.id} — « ${forked.title} » (${entries.length} entrée(s) copiée(s) depuis ${src.id}).` };
+}
+
 function nativeMemorySearch(args) {
   const q = String((args && args.q) || '').trim().toLowerCase();
   if (q.length < 2) return { isError: true, text: 'q requis (>= 2 caractères)' };
@@ -763,6 +816,20 @@ const NATIVE_TOOLS = [
       required: ['sessionId'],
     },
     run: nativeSessionRead,
+  },
+  {
+    name: 'vcw_sessions_fork',
+    description: 'Fork une session (façon Hermes) : crée une NOUVELLE session avec le transcript copié (vibeSessionId remis à zéro). Utile pour explorer une piste sans perdre la conversation en cours.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'id de la session à forker' },
+        title: { type: 'string', description: 'titre du fork (défaut « <titre> (fork) »)' },
+        maxEntries: { type: 'integer', description: 'nb max d’entrées copiées depuis la fin (défaut 5000, max 5000)' },
+      },
+      required: ['sessionId'],
+    },
+    run: nativeSessionFork,
   },
   {
     name: 'vcw_memory_search',

@@ -1168,3 +1168,33 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   `/profile` (voir), `/profile bogus!!` (400-ish « invalide »), `/profile inexistant` (« introuvable »),
   `/profile testprof` → mapping `profile:'testprof'` + session `agent:'testprof'` + message suivant →
   `pong(…)`, `/profile none` → `profile:null`.
+
+## 31. Addendum v8 §31 — Fork de session (façon Hermes)
+
+### 31.1 Concept
+
+- Hermes permet de « forker » une conversation pour explorer une piste sans perdre le fil. Ici :
+  **nouvelle session** avec le transcript copié, `vibeSessionId` remis à zéro (le prochain run repart
+  à neuf côté vibe), mêmes réglages (workdir, modèle, agent/profil, projet, approvalPolicy, kind).
+
+### 31.2 Implémentation
+
+- **API** (`server.js`) : `POST /api/sessions/:id/fork` body optionnel `{ title?, maxEntries? }`
+  (`maxEntries` entier 0–5000, défaut 5000 — copie depuis la fin) → `201 {session}` ; 404 si session
+  inconnue, 400 si `maxEntries` invalide. Titre défaut « `<titre>` (fork) ». Audit `session.fork`
+  (`from:<id>,entries:<n>`).
+- **CLI** (`bin/vcw.js`) : `vcw sessions fork <id> [--title <titre>] [--json]`.
+- **MCP** (`src/mcp-tools-server.js`) : outil natif `vcw_sessions_fork {sessionId, title?, maxEntries?}`
+  — l'agent fork sa propre session ; écrit `data/sessions.json` en atomique 0600 (même pattern que le
+  kanban, rechargé par le store à chaque accès).
+
+### 31.3 Périmètre v8 §31
+
+- **Modifiés** : `server.js`, `bin/vcw.js`, `src/mcp-tools-server.js`, `tests/api.v8.test.js`.
+
+### 31.4 Vérification exigée v8 §31
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 59 tests, 0 fail, dont :
+  fork API (201, nouvel id, `vibeSessionId:null`, entries copiées, titre « (fork) », `maxEntries:1` →
+  1 entry, 400/404), CLI `vcw sessions fork` (exit 0, fork lisible via API), MCP `vcw_sessions_fork`
+  (persisté dans `data/sessions.json`, `sessionId` invalide → erreur propre).
