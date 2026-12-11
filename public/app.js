@@ -5296,6 +5296,24 @@ async function onSessionExport(format) {
   }
 }
 
+/* ---------- fork de la session courante (v8 §31, façon Hermes) ----------
+ * POST /api/sessions/:id/fork → 201 {session} (transcript copié, vibeSessionId remis à zéro),
+ * puis on recharge la liste et on ouvre le fork. */
+async function onSessionFork() {
+  const id = state.currentSessionId;
+  if (!id) { banner('Sélectionnez d’abord une conversation à forker.', true); return; }
+  try {
+    const data = await api('/api/sessions/' + encodeURIComponent(id) + '/fork', { method: 'POST', body: {} });
+    await loadSessions(data.session.id);
+    if (state.currentSessionId !== data.session.id) await selectSession(data.session.id);
+    if (location.hash !== '#/chat') location.hash = '#/chat';
+    else route();
+    banner('Conversation forké : « ' + (data.session.title || 'sans titre') + ' » (' + (data.session.entries || []).length + ' entrée(s) copiée(s)).', false);
+  } catch (e) {
+    if (e.status !== 401) banner('Fork : ' + e.message, true);
+  }
+}
+
 /* ---------- panneau « Sauvegarde » (vue Réglages, backend v8 §23 src/features/backup.js) ----------
  * GET  /api/backup/export  → pièce jointe JSON (Content-Disposition attachment
  *     filename="vibecodeweb-backup-….json") : fetch credentials same-origin → blob → <a download>
@@ -5947,9 +5965,10 @@ function wireEvents() {
     const a = ev.target.closest('a[data-route]');
     if (a) syncSidebarMode(a.dataset.route === '#/teams' ? 'bots' : 'chat');
   });
-  // export de la session courante (JSON / MD, pièce jointe) — boutons du header de la vue chat
+  // export de la session courante (JSON / MD, pièce jointe) + fork — boutons du header de la vue chat
   byId('export-json-btn').addEventListener('click', () => onSessionExport('json'));
   byId('export-md-btn').addEventListener('click', () => onSessionExport('md'));
+  byId('fork-btn').addEventListener('click', onSessionFork);
   // vue Tâches (cron) : liste + modale création/édition
   byId('task-new').addEventListener('click', () => openTaskModal(null));
   byId('task-list').addEventListener('click', onTaskListClick);

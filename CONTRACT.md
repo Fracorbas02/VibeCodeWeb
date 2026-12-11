@@ -1190,7 +1190,9 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
 
 ### 31.3 Périmètre v8 §31
 
-- **Modifiés** : `server.js`, `bin/vcw.js`, `src/mcp-tools-server.js`, `tests/api.v8.test.js`.
+- **Modifiés** : `server.js`, `bin/vcw.js`, `src/mcp-tools-server.js`, `public/index.html`,
+  `public/app.js` (bouton « Fork » dans le header de la vue chat → fork + ouverture du fork),
+  `tests/api.v8.test.js`.
 
 ### 31.4 Vérification exigée v8 §31
 
