@@ -1279,3 +1279,25 @@ test('autotitle : session sans titre → titre provisoire (60 car.) puis titre L
   const leftovers = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('vcw-title-'));
   assert.equal(leftovers.length, 0, 'workdir temporaire du titre nettoyé');
 });
+
+/* ---------- v8 §28 : historique des runs cron ---------- */
+
+test('cron : historique des runs (status final + runId) renseigné à la fin du run', async () => {
+  const created = await api('POST', '/api/cron', { name: 'hist', prompt: 'p', schedule: { kind: 'interval', everySec: 3600 } });
+  const id = created.json.job.id;
+  assert.deepEqual(created.json.job.history, []);
+  const run = await api('POST', `/api/cron/${id}/run`, {});
+  assert.equal(run.status, 202);
+  const deadline = Date.now() + 8000;
+  let job;
+  while (Date.now() < deadline) {
+    job = (await api('GET', `/api/cron/${id}`)).json.job;
+    if (job.history.length >= 1 && job.lastStatus === 'done') break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.equal(job.lastStatus, 'done');
+  assert.equal(job.history.length, 1);
+  assert.equal(job.history[0].status, 'done');
+  assert.equal(job.history[0].runId, run.json.runId);
+  await api('DELETE', `/api/cron/${id}`);
+});

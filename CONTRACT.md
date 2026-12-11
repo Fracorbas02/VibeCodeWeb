@@ -1077,3 +1077,27 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   session créée sans titre (`titleAuto:true`) → 1er message → run factice terminé → le hook génère le
   titre (« pong(…) » avec le faux binaire), `titleAuto:false` ; `PATCH {title}` fige le titre manuel ;
   aucun répertoire `vcw-title-*` restant.
+
+## 28. Addendum v8 §28 — Historique des runs cron + recherche plein texte serveur dans la sidebar
+
+### 28.1 Historique des runs cron — `src/features/cron.js`
+
+- Le job gagne `history: [{ ts, runId, status }]` (plafonné aux **50 derniers** runs). Le hook
+  `vibe.onRunFinished` déjà présent (§24, livraison gateway) enregistre désormais aussi le **status
+  final** (`job.lastStatus = state`) et pousse l'entrée d'historique avec `job.lastRunId`.
+
+### 28.2 Recherche serveur dans la sidebar (UI)
+
+- Le champ `#session-search` de la sidebar interroge `GET /api/sessions/search?q=` (debounce 300 ms,
+  q ≥ 2 car., max 20 hits) et affiche les hits (sessionId + titre + extrait) ; < 2 car. → filtre local
+  habituel ; clic sur un hit → ouvre la session. 400/erreur → repli sur le filtre local.
+
+### 28.3 Périmètre v8 §28
+
+- **Modifiés** : `src/features/cron.js` (history), `public/` (recherche sidebar), `tests/api.v8.test.js`.
+
+### 28.4 Vérification exigée v8 §28
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 55 tests, 0 fail, dont :
+  run manuel d'un job cron → `history[0] = { status:'done', runId }` (runId = celui du 202) et
+  `lastStatus:'done'`.

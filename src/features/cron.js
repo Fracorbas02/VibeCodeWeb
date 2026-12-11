@@ -404,17 +404,24 @@ export function register(ctx) {
   }, TICK_MS);
   if (typeof timer.unref === 'function') timer.unref();
 
-  // §24 — à la fin d'un run de job cron avec deliver, le résultat est envoyé à la room gateway
-  // (ctx.gatewaySend est exposé par gateway.js au boot ; features chargées avant elle, mais le hook
-  // ne s'exécute qu'à runtime, quand gatewaySend est renseigné)
+  // §24/§28 — à la fin d'un run de job cron : historique du run (status final) + livraison gateway
+  // si deliver est renseigné (ctx.gatewaySend est exposé par gateway.js au boot ; features chargées
+  // avant elle, mais le hook ne s'exécute qu'à runtime, quand gatewaySend est renseigné)
   if (typeof ctx.vibe.onRunFinished === 'function') {
     ctx.vibe.onRunFinished((session, state) => {
       try {
         if (!session || !session.cronJobId) return;
-        if (state !== 'done' && state !== 'stopped') return;
         const job = store.get(session.cronJobId);
-        if (!job || !job.deliver) return;
-        if (typeof ctx.gatewaySend !== 'function') return;
+        if (!job) return;
+        // §28 — historique des runs du job (plafonné à 50), status final
+        job.lastStatus = state;
+        job.history = Array.isArray(job.history) ? job.history : [];
+        job.history.push({ ts: new Date().toISOString(), runId: job.lastRunId || null, status: state });
+        if (job.history.length > 50) job.history = job.history.slice(job.history.length - 50);
+        job.updatedAt = new Date().toISOString();
+        try { store.save(job); } catch { /* ignore */ }
+        if (state !== 'done' && state !== 'stopped') return;
+        if (!job.deliver || typeof ctx.gatewaySend !== 'function') return;
         const text = lastAssistantText(session);
         Promise.resolve(
           ctx.gatewaySend(job.deliver.platform, job.deliver.roomId, text || '(run cron terminé sans réponse textuelle)')
@@ -454,6 +461,7 @@ export function register(ctx) {
       lastStatus: null,
       lastError: null,
       runCount: 0,
+      history: [], // §28 — [{ ts, runId, status }] des 50 derniers runs
     };
     store.save(job);
     auditCall(ctx, c.ip, 'cron.create', `${job.id}:${job.name}`, 'created');
