@@ -65,6 +65,14 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
 > MCP stdio, NDJSON JSON-RPC sur stdin/stdout), qui lit `data/tools.json` et expose les outils
 > personnalisés à vibe sous les noms **`vcw_<name>`** — voir
 > [Outils personnalisés (v4)](#outils-personnalisés-v4).
+>
+> **Outils natifs `vcw_*` du pont** : en plus des outils personnalisés, `src/mcp-tools-server.js`
+> expose des outils natifs résolus côté serveur (jamais de secret loggué) — `vcw_sessions_search`
+> (recherche plein texte dans l'historique des conversations), `vcw_profile_memory` /
+> `vcw_profiles_list` / `vcw_memory_write` (mémoire persistante des profils), et depuis la **v8** :
+> `vcw_skills_list` / `vcw_skills_read` (catalogue des skills `~/.vibe/skills` et
+> `~/.agents/skills`) et `vcw_cron_list` (liste des tâches planifiées — **lecture seule**, la gestion
+> cron passe par l'API web `/api/cron`).
 
 En développement local (sans reverse proxy) : `http://127.0.0.1:8787`.
 En production : `https://vibe.example.com` (voir [docs/DEPLOY.md](docs/DEPLOY.md)).

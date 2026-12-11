@@ -277,7 +277,12 @@ function publicJob(job) {
 
 async function runJob(ctx, store, job, { manual = false, ip = 'cron' } = {}) {
   const session = ensureSession(ctx, job);
-  if (ctx.vibe.hasActiveRun(session)) {
+  // session kind=mistral → pont Mistral (comme POST /api/sessions/:id/messages)
+  const isMistral = session.kind === 'mistral';
+  const active = isMistral
+    ? Boolean(ctx.mistral && ctx.mistral.hasActiveRun(session))
+    : ctx.vibe.hasActiveRun(session);
+  if (active || ctx.vibe.hasActiveRun(session)) {
     if (manual) throw new HttpError(409, 'conflict', 'un run est déjà actif sur la session cible de ce job');
     // run auto : on reporte (la session est encore occupée)
     job.nextRunAt = Date.now() + 60_000;
@@ -290,7 +295,9 @@ async function runJob(ctx, store, job, { manual = false, ip = 'cron' } = {}) {
   const nowIso = new Date().toISOString();
   let runId;
   try {
-    runId = await ctx.vibe.startRun(session, prompt, { ip, cronJobId: job.id });
+    runId = isMistral
+      ? ctx.mistral.startRun(session, prompt, { ip, cronJobId: job.id })
+      : await ctx.vibe.startRun(session, prompt, { ip, cronJobId: job.id });
   } catch (err) {
     if (err && err.code === 'conflict') {
       if (manual) throw new HttpError(409, 'conflict', 'un run est déjà actif sur la session cible de ce job');
