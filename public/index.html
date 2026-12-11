@@ -33,6 +33,7 @@
       <a href="#/teams" data-route="#/teams">Équipes</a>
       <a href="#/agents" data-route="#/agents">Agents</a>
       <a href="#/tasks" data-route="#/tasks">Tâches</a>
+      <a href="#/kanban" data-route="#/kanban">Kanban</a>
       <a href="#/settings" data-route="#/settings">Réglages</a>
     </nav>
     <span class="topbar-right">
@@ -404,6 +405,39 @@
         <div id="task-list" class="card-list"></div>
       </section>
 
+      <!-- Vue Kanban (façon Hermes, addendum v8 §19) : 4 colonnes todo/in_progress/blocked/done -->
+      <section id="view-kanban" class="view" hidden>
+        <h2>Kanban</h2>
+        <p class="dim small">Tableau de tâches façon Hermes (persisté dans <code>data/kanban.json</code> côté serveur, aussi piloté par les outils MCP <code>vcw_kanban_*</code>). Compteurs du sélecteur, dans l’ordre : à faire / en cours / bloquées / terminées.</p>
+        <div id="kanban-bar" class="btn-row">
+          <select id="kanban-board-select" aria-label="Board kanban"></select>
+          <button type="button" id="kanban-board-add" class="primary">+ Board</button>
+          <button type="button" id="kanban-board-edit" title="Renommer le board et/ou changer son projet (PUT)">Modifier</button>
+          <button type="button" id="kanban-board-delete" class="danger" title="Supprimer le board et toutes ses tâches (interdit si c’est le dernier)">Supprimer le board</button>
+          <button type="button" id="kanban-task-add" class="primary">+ Tâche</button>
+        </div>
+        <h3 id="kanban-board-title"></h3>
+        <div id="kanban-board" class="kanban-board" hidden>
+          <div class="kanban-col" data-status="todo">
+            <div class="kanban-col-head"><h3>À faire</h3><span class="badge" id="kanban-count-todo">0</span></div>
+            <div class="kanban-col-body" id="kanban-col-todo"></div>
+          </div>
+          <div class="kanban-col" data-status="in_progress">
+            <div class="kanban-col-head"><h3>En cours</h3><span class="badge" id="kanban-count-in_progress">0</span></div>
+            <div class="kanban-col-body" id="kanban-col-in_progress"></div>
+          </div>
+          <div class="kanban-col" data-status="blocked">
+            <div class="kanban-col-head"><h3>Bloquée</h3><span class="badge" id="kanban-count-blocked">0</span></div>
+            <div class="kanban-col-body" id="kanban-col-blocked"></div>
+          </div>
+          <div class="kanban-col" data-status="done">
+            <div class="kanban-col-head"><h3>Terminée</h3><span class="badge" id="kanban-count-done">0</span></div>
+            <div class="kanban-col-body" id="kanban-col-done"></div>
+          </div>
+        </div>
+        <p id="kanban-empty" class="empty" hidden>Aucun board — créez-en un avec « + Board ».</p>
+      </section>
+
       <!-- Vue réglages : réglages globaux + MCP + méta + audit -->
       <section id="view-settings" class="view" hidden>
         <h2>Réglages</h2>
@@ -730,6 +764,73 @@
           <button type="button" id="skill-sync-cancel">Annuler</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- modale « Nouveau board / Modifier un board » (kanban, addendum v8 §19) : même pattern que #task-modal -->
+  <div id="kanban-board-modal" hidden>
+    <div id="kanban-board-modal-backdrop"></div>
+    <div id="kanban-board-modal-card" role="dialog" aria-modal="true" aria-label="Board kanban">
+      <div id="kanban-board-modal-head">
+        <div id="kanban-board-modal-title">Nouveau board</div>
+        <button type="button" id="kanban-board-modal-close" title="Fermer (Échap)">×</button>
+      </div>
+      <form id="kanban-board-form">
+        <input type="hidden" id="kanban-board-id">
+        <div class="form-grid">
+          <label for="kanban-board-name">Nom</label>
+          <input type="text" id="kanban-board-name" required maxlength="120" placeholder="général">
+          <label for="kanban-board-project">Projet lié (optionnel)</label>
+          <select id="kanban-board-project"></select>
+        </div>
+        <div class="btn-row kanban-board-actions">
+          <button type="submit" id="kanban-board-submit" class="primary">Créer le board</button>
+          <button type="button" id="kanban-board-cancel">Annuler</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- modale « Nouvelle tâche / Modifier une tâche » (kanban, addendum v8 §19) : même pattern -->
+  <div id="kanban-task-modal" hidden>
+    <div id="kanban-task-modal-backdrop"></div>
+    <div id="kanban-task-modal-card" role="dialog" aria-modal="true" aria-label="Tâche kanban">
+      <div id="kanban-task-modal-head">
+        <div id="kanban-task-modal-title">Nouvelle tâche</div>
+        <button type="button" id="kanban-task-modal-close" title="Fermer (Échap)">×</button>
+      </div>
+      <form id="kanban-task-form">
+        <input type="hidden" id="kanban-task-id">
+        <div class="form-grid">
+          <label for="kanban-task-title">Titre</label>
+          <input type="text" id="kanban-task-title" required maxlength="200" placeholder="Corriger le bug de login…">
+          <label for="kanban-task-description">Description (optionnel)</label>
+          <textarea id="kanban-task-description" rows="5" maxlength="20000" spellcheck="false"></textarea>
+          <label for="kanban-task-assignee">Assigné à (optionnel)</label>
+          <select id="kanban-task-assignee"></select>
+        </div>
+        <div class="btn-row kanban-task-actions">
+          <button type="submit" id="kanban-task-submit" class="primary">Créer la tâche</button>
+          <button type="button" id="kanban-task-cancel">Annuler</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- modale « Détail d'une tâche » (bouton « Voir » d'une carte, GET /api/kanban/tasks/:id) : même pattern -->
+  <div id="kanban-view-modal" hidden>
+    <div id="kanban-view-modal-backdrop"></div>
+    <div id="kanban-view-modal-card" role="dialog" aria-modal="true" aria-label="Détail de la tâche">
+      <div id="kanban-view-modal-head">
+        <div id="kanban-view-title">Tâche</div>
+        <button type="button" id="kanban-view-modal-close" title="Fermer (Échap)">×</button>
+      </div>
+      <div id="kanban-view-body">
+        <div id="kanban-view-meta" class="badge-row"></div>
+        <p id="kanban-view-desc"></p>
+        <h3>Historique</h3>
+        <div id="kanban-view-history"></div>
+      </div>
     </div>
   </div>
 </div>

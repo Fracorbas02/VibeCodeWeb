@@ -1479,11 +1479,15 @@ table.audit tr:last-child td { border-bottom: none; }
 #skill-sync-form > .dim { margin: 0; padding: 10px 14px 0; }
 #skill-sync-form .btn-row.skill-sync-actions { padding: 0 14px 14px; margin-top: 12px; }
 
-/* ---------- modales « Tâche cron », « Skill » et « Sync dépôt de skills » (même pattern que #project-modal) ---------- */
-#task-modal, #skill-modal, #skill-sync-modal { position: fixed; inset: 0; z-index: 63; display: flex; align-items: center; justify-content: center; }
-#task-modal[hidden], #skill-modal[hidden], #skill-sync-modal[hidden] { display: none; }
-#task-modal-backdrop, #skill-modal-backdrop, #skill-sync-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
-#task-modal-card, #skill-modal-card, #skill-sync-modal-card {
+/* ---------- modales « Tâche cron », « Skill », « Sync dépôt de skills » et kanban (même pattern que #project-modal) ---------- */
+#task-modal, #skill-modal, #skill-sync-modal,
+#kanban-board-modal, #kanban-task-modal, #kanban-view-modal { position: fixed; inset: 0; z-index: 63; display: flex; align-items: center; justify-content: center; }
+#task-modal[hidden], #skill-modal[hidden], #skill-sync-modal[hidden],
+#kanban-board-modal[hidden], #kanban-task-modal[hidden], #kanban-view-modal[hidden] { display: none; }
+#task-modal-backdrop, #skill-modal-backdrop, #skill-sync-modal-backdrop,
+#kanban-board-modal-backdrop, #kanban-task-modal-backdrop, #kanban-view-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
+#task-modal-card, #skill-modal-card, #skill-sync-modal-card,
+#kanban-board-modal-card, #kanban-task-modal-card, #kanban-view-modal-card {
   position: relative;
   width: min(640px, 94vw);
   max-height: 84vh;
@@ -1496,15 +1500,103 @@ table.audit tr:last-child td { border-bottom: none; }
   overflow: hidden;
   clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
 }
-#task-modal-head, #skill-modal-head, #skill-sync-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
-#task-modal-title, #skill-modal-title, #skill-sync-modal-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
-#task-modal-close, #skill-modal-close, #skill-sync-modal-close {
+#task-modal-head, #skill-modal-head, #skill-sync-modal-head,
+#kanban-board-modal-head, #kanban-task-modal-head, #kanban-view-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+#task-modal-title, #skill-modal-title, #skill-sync-modal-title,
+#kanban-board-modal-title, #kanban-task-modal-title, #kanban-view-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
+#task-modal-close, #skill-modal-close, #skill-sync-modal-close,
+#kanban-board-modal-close, #kanban-task-modal-close, #kanban-view-modal-close {
   flex: 0 0 auto;
   width: 28px; height: 28px;
   background: none; border: 1px solid var(--border); border-radius: 50%;
   color: var(--fg-dim); cursor: pointer; font-size: 14px; line-height: 1;
 }
-#task-modal-close:hover, #skill-modal-close:hover, #skill-sync-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
+#task-modal-close:hover, #skill-modal-close:hover, #skill-sync-modal-close:hover,
+#kanban-board-modal-close:hover, #kanban-task-modal-close:hover, #kanban-view-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
+
+/* ---------- vue Kanban (façon Hermes, addendum v8 §19) ---------- */
+#kanban-bar { margin: 0 0 14px; }
+#kanban-board-select { width: auto; min-width: 240px; flex: 0 1 auto; }
+#kanban-board-title { margin: 0 0 12px; font-size: 15px; font-weight: 700; }
+.kanban-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.kanban-col {
+  background: var(--bg-inset);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  min-height: 140px;
+  min-width: 0;
+}
+.kanban-col-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.kanban-col-head h3 {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-display);
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 13px;
+}
+.kanban-col[data-status="todo"] .kanban-col-head h3 { color: var(--fg-dim); }
+.kanban-col[data-status="in_progress"] .kanban-col-head h3 { color: var(--warn); }
+.kanban-col[data-status="blocked"] .kanban-col-head h3 { color: var(--ko); }
+.kanban-col[data-status="done"] .kanban-col-head h3 { color: var(--ok); }
+.kanban-col-body {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: calc(100vh - 330px);
+  overflow-y: auto;
+  min-height: 0;
+}
+.kanban-col-body .empty { margin: 2px; }
+.kanban-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+}
+.kanban-card-head { display: flex; align-items: flex-start; gap: 8px; }
+.kanban-card-head strong { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 13.5px; }
+.kanban-card-meta { margin-top: 2px; }
+.kanban-card details { margin-top: 6px; }
+.kanban-card summary { cursor: pointer; color: var(--fg-faint); font-size: 12px; font-weight: 600; }
+.kanban-card summary:hover { color: var(--fg-dim); }
+.kanban-desc-text { margin: 6px 0 0; font-size: 12.5px; color: var(--fg-dim); white-space: pre-wrap; overflow-wrap: anywhere; }
+ul.kanban-history { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+ul.kanban-history li { font-family: var(--mono); font-size: 11px; color: var(--fg-dim); overflow-wrap: anywhere; }
+.kanban-card-actions { margin-top: 8px; }
+/* badges de statut kanban */
+.badge.kb-todo { color: var(--fg-dim); }
+.badge.kb-in_progress { color: var(--warn); border-color: var(--warn-border); background: rgba(242, 179, 77, 0.08); }
+.badge.kb-blocked { color: var(--ko); border-color: var(--ko-border); background: rgba(255, 107, 94, 0.08); }
+.badge.kb-done { color: var(--ok); border-color: var(--ok-border); background: rgba(43, 209, 163, 0.08); }
+/* modales kanban : formulaires + corps de la modale de détail */
+#kanban-board-form, #kanban-task-form { overflow-y: auto; }
+#kanban-board-form > .form-grid, #kanban-task-form > .form-grid { padding: 12px 14px; }
+#kanban-board-form .btn-row.kanban-board-actions,
+#kanban-task-form .btn-row.kanban-task-actions { padding: 0 14px 14px; margin-top: 0; }
+#kanban-view-body { padding: 12px 14px 14px; overflow-y: auto; }
+#kanban-view-meta { margin: 0 0 8px; }
+#kanban-view-desc { margin: 0 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#kanban-view-body h3 { margin: 10px 0 6px; }
+@media (max-width: 900px) {
+  .kanban-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kanban-col-body { max-height: none; }
+}
+@media (max-width: 640px) {
+  .kanban-board { grid-template-columns: 1fr; }
+  #kanban-board-select { width: 100%; min-width: 0; }
+}
 
 /* ---------- responsive ---------- */
 @media (max-width: 900px) {
@@ -1525,6 +1617,7 @@ table.audit tr:last-child td { border-bottom: none; }
   button, .side-list .session-item, .mode-opt { min-height: 40px; }
   .send-btn, .stop-btn { width: 42px; height: 42px; }
   #subagent-modal-card, #conv-modal-card, #room-modal-card { width: min(94vw, 480px); }
-  #task-modal-card, #skill-modal-card, #skill-sync-modal-card { width: min(94vw, 480px); }
+  #task-modal-card, #skill-modal-card, #skill-sync-modal-card,
+  #kanban-board-modal-card, #kanban-task-modal-card, #kanban-view-modal-card { width: min(94vw, 480px); }
   #nav a { padding: 6px 8px; font-size: 12px; }
 }

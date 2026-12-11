@@ -17,6 +17,10 @@
  *     POST …/telegram/test) ; « + Synchroniser un dépôt » dans la section Skills de #/agents
  *     (POST /api/skills/sync) ; « Importer une session » à côté de la recherche des
  *     conversations (POST /api/sessions/import, contenu du fichier envoyé UNIQUEMENT là).
+ *   - Addendum v8 §19 (frontend) : vue « Kanban » (#/kanban) — sélecteur de board (+/modifier/
+ *     supprimer), tableau 4 colonnes (todo/in_progress/blocked/done), modales board / tâche /
+ *     détail, déplacements avec note facultative (POST …/move) ; boards + tâches rafraîchis
+ *     à l’affichage de la vue et après chaque mutation.
  * Conservé de v3 : équipes multi-agents, agents managés Mistral, MCP dans Réglages, hash routing.
  *
  * Règles de sécurité appliquées ici :
@@ -107,6 +111,10 @@ const state = {
   gatewayChats: [],      // GET /api/gateway/telegram/chats → { chats:[{chatId,sessionId,title,createdAt}] }
   cronJobs: [],          // GET /api/cron (tâches planifiées façon Hermes, addendum v8)
   taskRunSessions: {},   // jobId -> sessionId du dernier run manuel (POST /api/cron/:id/run → 202)
+  kanbanBoards: [],      // GET /api/kanban → boards + taskCounts (kanban façon Hermes, addendum v8 §19)
+  kanbanBoardId: null,   // board affiché dans la vue #/kanban
+  kanbanBoard: null,     // détail du board courant (GET /api/kanban/boards/:id)
+  kanbanTasks: [],       // tâches du board courant
   teams: [],             // GET /api/teams
   projects: [],          // GET /api/projects
   currentProjectId: null,
@@ -401,12 +409,13 @@ async function bootData() {
 }
 
 /* ---------- routeur de hachage ---------- */
-const ROUTES = ['#/chat', '#/teams', '#/agents', '#/tasks', '#/settings', '#/audit'];
+const ROUTES = ['#/chat', '#/teams', '#/agents', '#/tasks', '#/kanban', '#/settings', '#/audit'];
 const VIEW_IDS = {
   '#/chat': 'chat-view',
   '#/teams': 'view-teams',
   '#/agents': 'view-agents',
   '#/tasks': 'view-tasks',
+  '#/kanban': 'view-kanban',
   '#/settings': 'view-settings',
   '#/audit': 'view-audit',
 };
@@ -425,6 +434,7 @@ function route() {
     '#/teams': loadTeamsView,
     '#/agents': loadAgentsView,
     '#/tasks': loadTasksView,
+    '#/kanban': loadKanbanView,
     '#/settings': loadSettingsView,
     '#/audit': loadAuditView,
   };
@@ -4978,6 +4988,396 @@ async function onSessionExport(format) {
   }
 }
 
+/* ---------- vue Kanban (façon Hermes, addendum v8 §19) ----------
+ * Contrat API (src/features/kanban.js) :
+ *   GET    /api/kanban                        → { boards:[{ id, name, projectId, createdAt, updatedAt, taskCounts:{todo,in_progress,blocked,done} }] }
+ *   POST   /api/kanban/boards                 → 201 { board }   body { name, projectId? }
+ *   GET    /api/kanban/boards/:id             → { board, tasks:[…] }
+ *   PUT    /api/kanban/boards/:id             → { board }       body { name?, projectId? }
+ *   DELETE /api/kanban/boards/:id             → { ok:true }     (400 « dernier board » si unique)
+ *   GET    /api/kanban/tasks?boardId=&status=&assignee= → { tasks:[{ id, boardId, title, description, status, assignee, createdAt, updatedAt, history:[{ts,field,from,to,by}] }] }
+ *   POST   /api/kanban/tasks                  → 201 { task }    body { boardId?, title, description?, assignee? }
+ *   GET    /api/kanban/tasks/:id              → { task }
+ *   PUT    /api/kanban/tasks/:id              → { task }        body { title?, description?, assignee? }
+ *   POST   /api/kanban/tasks/:id/move         → { task }        body { status, note?, by? } (status ∈ todo|in_progress|blocked|done)
+ *   DELETE /api/kanban/tasks/:id              → { ok:true }
+ * Toutes les mutations passent par api() (header X-Requested-With). */
+const KANBAN_STATUSES = [
+  { key: 'todo', label: 'À faire' },
+  { key: 'in_progress', label: 'En cours' },
+  { key: 'blocked', label: 'Bloquée' },
+  { key: 'done', label: 'Terminée' },
+];
+const KANBAN_STATUS_LABEL = Object.fromEntries(KANBAN_STATUSES.map((s) => [s.key, s.label]));
+// boutons de déplacement proposés sur chaque carte : [data-action, libellé, statut cible]
+const KANBAN_MOVES = [
+  ['start', '▶ Commencer', 'in_progress'],
+  ['done', '✓ Terminer', 'done'],
+  ['block', '⚠ Bloquer', 'blocked'],
+  ['todo', '↩ À faire', 'todo'],
+];
+
+// « by » des moves : profil par défaut si connu dans state, sinon agent effectif, sinon 'ui'
+function kanbanBy() {
+  const re = /^[A-Za-z0-9_-]{1,64}$/; // même forme que RE_ID (attendu par le backend)
+  const p = (state.settings && state.settings.defaultProfile) || '';
+  if (re.test(p)) return p;
+  const a = effSettings().agent || '';
+  if (re.test(a)) return a;
+  return 'ui';
+}
+
+async function loadKanbanView() {
+  try { await loadProjects(); } catch (e) { if (e.status !== 401) banner(e.message, true); } // sélecteur « projet » de la modale board
+  try { await loadKanbanBoards(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+}
+
+// GET /api/kanban → boards + taskCounts ; sélectionne le board courant (ou le 1er) puis charge ses tâches.
+async function loadKanbanBoards() {
+  const data = await api('/api/kanban');
+  state.kanbanBoards = (data && data.boards) || [];
+  if (!state.kanbanBoardId || !state.kanbanBoards.some((b) => b.id === state.kanbanBoardId)) {
+    state.kanbanBoardId = state.kanbanBoards.length ? state.kanbanBoards[0].id : null;
+  }
+  renderKanbanBoardSelect();
+  await loadKanbanBoard();
+}
+
+// GET /api/kanban/boards/:id → { board, tasks } du board courant.
+async function loadKanbanBoard() {
+  const id = state.kanbanBoardId;
+  if (!id) {
+    state.kanbanBoard = null;
+    state.kanbanTasks = [];
+    renderKanbanBoard();
+    return;
+  }
+  const data = await api('/api/kanban/boards/' + encodeURIComponent(id));
+  state.kanbanBoard = (data && data.board) || null;
+  state.kanbanTasks = (data && data.tasks) || [];
+  renderKanbanBoard();
+}
+
+function renderKanbanBoardSelect() {
+  const sel = byId('kanban-board-select');
+  const opts = state.kanbanBoards.map((b) => {
+    const c = b.taskCounts || {};
+    const counts = (c.todo || 0) + '/' + (c.in_progress || 0) + '/' + (c.blocked || 0) + '/' + (c.done || 0);
+    const proj = b.projectId ? ' · 📁 ' + projectNameOf(b.projectId) : '';
+    return { value: b.id, label: (b.name || b.id) + '  (' + counts + ')' + proj };
+  });
+  fillSelect(sel, opts, state.kanbanBoardId || '');
+  const has = Boolean(state.kanbanBoardId);
+  byId('kanban-board-edit').disabled = !has;
+  byId('kanban-board-delete').disabled = !has;
+  byId('kanban-task-add').disabled = !has;
+}
+
+function renderKanbanBoard() {
+  const wrap = byId('kanban-board');
+  const empty = byId('kanban-empty');
+  const board = state.kanbanBoard;
+  if (!board) {
+    wrap.hidden = true;
+    empty.hidden = false;
+    byId('kanban-board-title').textContent = '';
+    return;
+  }
+  empty.hidden = true;
+  wrap.hidden = false;
+  byId('kanban-board-title').textContent =
+    board.name + (board.projectId ? ' — projet : ' + projectNameOf(board.projectId) : '');
+  for (const st of KANBAN_STATUSES) {
+    const col = byId('kanban-col-' + st.key);
+    if (!col) continue;
+    col.replaceChildren();
+    const tasks = state.kanbanTasks
+      .filter((t) => t.status === st.key)
+      .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+    byId('kanban-count-' + st.key).textContent = String(tasks.length);
+    if (!tasks.length) {
+      col.appendChild(el('p', 'empty', '—'));
+      continue;
+    }
+    for (const t of tasks) col.appendChild(renderKanbanCard(t));
+  }
+}
+
+// Une ligne d'historique {ts, field, from, to, by} — partagée carte <details> + modale « Voir ».
+function kanbanHistoryLine(h) {
+  const li = el('li');
+  let label;
+  if (h.field === 'status') label = (h.from || '—') + ' → ' + (h.to || '—');
+  else if (h.field === 'note') label = 'note : ' + truncate(String(h.to || ''), 160);
+  else label = h.field + ((h.from != null || h.to != null) ? ' : ' + (h.from == null ? '—' : h.from) + ' → ' + (h.to == null ? '—' : h.to) : '');
+  li.textContent = fmtTs(h.ts) + ' · ' + label + (h.by ? ' · par ' + h.by : '');
+  return li;
+}
+
+function renderKanbanCard(task) {
+  const card = el('div', 'kanban-card');
+  card.dataset.id = task.id;
+  const head = el('div', 'kanban-card-head');
+  head.appendChild(el('strong', null, task.title || '(sans titre)'));
+  if (task.assignee) head.appendChild(el('span', 'badge vibe', '@' + task.assignee));
+  card.appendChild(head);
+  card.appendChild(el('div', 'kanban-card-meta dim small',
+    'maj ' + fmtRel(task.updatedAt || task.createdAt) + ' · créée ' + fmtRel(task.createdAt)));
+  if (task.description) {
+    const det = el('details', 'kanban-card-desc');
+    det.appendChild(el('summary', null, 'Description'));
+    det.appendChild(el('p', 'kanban-desc-text', task.description));
+    card.appendChild(det);
+  }
+  if (Array.isArray(task.history) && task.history.length) {
+    const det = el('details', 'kanban-card-history');
+    det.appendChild(el('summary', null, 'Historique (' + task.history.length + ')'));
+    const ul = el('ul', 'kanban-history');
+    for (const h of [...task.history].reverse()) ul.appendChild(kanbanHistoryLine(h));
+    det.appendChild(ul);
+    card.appendChild(det);
+  }
+  const btns = el('div', 'btn-row kanban-card-actions');
+  for (const [action, label, status] of KANBAN_MOVES) {
+    const b = el('button', 'btn-mini', label);
+    b.type = 'button';
+    b.dataset.action = action;
+    b.dataset.id = task.id;
+    b.dataset.status = status;
+    b.title = 'Déplacer vers « ' + (KANBAN_STATUS_LABEL[status] || status) + ' » (note facultative)';
+    btns.appendChild(b);
+  }
+  const view = el('button', 'btn-mini', 'Voir');
+  view.type = 'button';
+  view.dataset.action = 'view';
+  view.dataset.id = task.id;
+  view.title = 'Détail complet (GET /api/kanban/tasks/:id)';
+  const edit = el('button', 'btn-mini', 'Modifier');
+  edit.type = 'button';
+  edit.dataset.action = 'edit';
+  edit.dataset.id = task.id;
+  const del = el('button', 'btn-mini danger', 'Supprimer');
+  del.type = 'button';
+  del.dataset.action = 'delete';
+  del.dataset.id = task.id;
+  btns.appendChild(view);
+  btns.appendChild(edit);
+  btns.appendChild(del);
+  card.appendChild(btns);
+  return card;
+}
+
+/* ----- barre de sélection du board ----- */
+
+async function onKanbanBoardSelect() {
+  state.kanbanBoardId = byId('kanban-board-select').value || null;
+  try { await loadKanbanBoard(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+}
+
+/* ----- modale board (création / modification) ----- */
+
+function openKanbanBoardModal(board) {
+  const modal = byId('kanban-board-modal');
+  if (!modal) return;
+  const form = byId('kanban-board-form');
+  if (form) form.reset();
+  byId('kanban-board-id').value = board ? board.id : '';
+  byId('kanban-board-modal-title').textContent = board ? 'Modifier « ' + (board.name || board.id) + ' »' : 'Nouveau board';
+  byId('kanban-board-submit').textContent = board ? 'Enregistrer' : 'Créer le board';
+  byId('kanban-board-name').value = board ? (board.name || '') : '';
+  // projets existants (state.projects, comme la modale salle/projet) — « Aucun » = hors projet
+  const popts = [{ value: '', label: 'Aucun — hors projet' }];
+  for (const p of (state.projects || [])) popts.push({ value: p.id, label: p.name || p.id });
+  fillSelect(byId('kanban-board-project'), popts, (board && board.projectId) || '');
+  modal.hidden = false;
+  byId('kanban-board-name').focus();
+}
+
+function closeKanbanBoardModal() {
+  const m = byId('kanban-board-modal');
+  if (m) m.hidden = true;
+}
+
+async function onKanbanBoardSubmit(ev) {
+  ev.preventDefault();
+  const id = byId('kanban-board-id').value;
+  const name = byId('kanban-board-name').value.trim();
+  if (!name) { banner('Le nom du board est requis.', true); return; }
+  const projectId = byId('kanban-board-project').value || '';
+  const body = { name };
+  if (projectId) body.projectId = projectId;
+  else if (id) body.projectId = null; // PUT : null désassocie le projet (accepté par le backend)
+  try {
+    let data;
+    if (id) {
+      data = await api('/api/kanban/boards/' + encodeURIComponent(id), { method: 'PUT', body });
+      banner('Board « ' + name + ' » mis à jour.', false);
+    } else {
+      data = await api('/api/kanban/boards', { method: 'POST', body });
+      if (data && data.board && data.board.id) state.kanbanBoardId = data.board.id; // sélectionne le nouveau
+      banner('Board « ' + name + ' » créé.', false);
+    }
+    closeKanbanBoardModal();
+    await loadKanbanBoards(); // rafraîchit le sélecteur + le tableau
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onKanbanBoardDelete() {
+  const id = state.kanbanBoardId;
+  if (!id) return;
+  const board = state.kanbanBoard || state.kanbanBoards.find((b) => b.id === id) || {};
+  if (!confirm('Supprimer le board « ' + (board.name || id) + ' » et toutes ses tâches ?')) return;
+  try {
+    await api('/api/kanban/boards/' + encodeURIComponent(id), { method: 'DELETE' });
+    banner('Board « ' + (board.name || id) + ' » supprimé.', false);
+    state.kanbanBoardId = null; // loadKanbanBoards retombe sur le premier board restant
+    await loadKanbanBoards();
+  } catch (e) {
+    if (e.status === 400 && /dernier board/i.test(e.message)) banner('Impossible de supprimer le dernier board.', true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ----- modale tâche (création / modification) ----- */
+
+function openKanbanTaskModal(task) {
+  const modal = byId('kanban-task-modal');
+  if (!modal) return;
+  const form = byId('kanban-task-form');
+  if (form) form.reset();
+  byId('kanban-task-id').value = task ? task.id : '';
+  byId('kanban-task-modal-title').textContent = task ? 'Modifier la tâche' : 'Nouvelle tâche';
+  byId('kanban-task-submit').textContent = task ? 'Enregistrer' : 'Créer la tâche';
+  byId('kanban-task-title').value = task ? (task.title || '') : '';
+  byId('kanban-task-description').value = task ? (task.description || '') : '';
+  fillProfileSelects(['kanban-task-assignee'], (task && task.assignee) || ''); // '' = « Aucun »
+  modal.hidden = false;
+  byId('kanban-task-title').focus();
+}
+
+function closeKanbanTaskModal() {
+  const m = byId('kanban-task-modal');
+  if (m) m.hidden = true;
+}
+
+async function onKanbanTaskSubmit(ev) {
+  ev.preventDefault();
+  const id = byId('kanban-task-id').value;
+  const title = byId('kanban-task-title').value.trim();
+  if (!title) { banner('Le titre est requis.', true); return; }
+  const description = byId('kanban-task-description').value;
+  const assignee = byId('kanban-task-assignee').value || null;
+  try {
+    if (id) {
+      await api('/api/kanban/tasks/' + encodeURIComponent(id), {
+        method: 'PUT',
+        body: { title, description, assignee }, // assignee null = désassigner (accepté par le backend)
+      });
+      banner('Tâche « ' + title + ' » mise à jour.', false);
+    } else {
+      const body = { title, description };
+      if (state.kanbanBoardId) body.boardId = state.kanbanBoardId; // board courant (omission = board par défaut)
+      if (assignee) body.assignee = assignee;
+      await api('/api/kanban/tasks', { method: 'POST', body });
+      banner('Tâche « ' + title + ' » créée.', false);
+    }
+    closeKanbanTaskModal();
+    await loadKanbanBoards(); // compteurs + colonnes rafraîchis
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ----- modale détail « Voir » (GET /api/kanban/tasks/:id) ----- */
+
+async function openKanbanTaskView(id) {
+  const modal = byId('kanban-view-modal');
+  if (!modal) return;
+  modal.hidden = false;
+  renderKanbanTaskView(null); // « chargement… »
+  try {
+    const data = await api('/api/kanban/tasks/' + encodeURIComponent(id));
+    renderKanbanTaskView((data && data.task) || null);
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+function closeKanbanTaskView() {
+  const m = byId('kanban-view-modal');
+  if (m) m.hidden = true;
+}
+
+function renderKanbanTaskView(task) {
+  byId('kanban-view-title').textContent = task ? (task.title || 'Tâche') : 'Chargement…';
+  const meta = byId('kanban-view-meta');
+  meta.replaceChildren();
+  const desc = byId('kanban-view-desc');
+  const hist = byId('kanban-view-history');
+  hist.replaceChildren();
+  if (!task) { desc.textContent = ''; return; }
+  meta.appendChild(el('span', 'badge kb-' + task.status, KANBAN_STATUS_LABEL[task.status] || task.status));
+  if (task.assignee) meta.appendChild(el('span', 'badge vibe', '@' + task.assignee));
+  const board = state.kanbanBoards.find((b) => b.id === task.boardId);
+  meta.appendChild(el('span', 'badge dir', 'board : ' + ((board && board.name) || task.boardId || '—')));
+  meta.appendChild(el('span', 'dim small', 'créée ' + fmtTs(task.createdAt) + ' · maj ' + fmtTs(task.updatedAt)));
+  desc.textContent = task.description || 'Aucune description.';
+  if (Array.isArray(task.history) && task.history.length) {
+    const ul = el('ul', 'kanban-history');
+    for (const h of [...task.history].reverse()) ul.appendChild(kanbanHistoryLine(h));
+    hist.appendChild(ul);
+  } else {
+    hist.appendChild(el('p', 'empty', 'Aucun historique.'));
+  }
+}
+
+/* ----- actions des cartes (délégation sur #kanban-board, data-action) ----- */
+
+async function kanbanMoveTask(id, status) {
+  const note = prompt('Note facultative pour ce déplacement (vide = aucune note) :');
+  if (note === null) return; // prompt annulé : aucun move
+  const body = { status, by: kanbanBy() };
+  if (note.trim()) body.note = note.trim().slice(0, 2000);
+  try {
+    await api('/api/kanban/tasks/' + encodeURIComponent(id) + '/move', { method: 'POST', body });
+    banner('Tâche déplacée vers « ' + (KANBAN_STATUS_LABEL[status] || status) + ' ».', false);
+    await loadKanbanBoards(); // rafraîchit compteurs + colonnes après la mutation
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onKanbanBoardClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  const id = b.dataset.id;
+  const action = b.dataset.action;
+  if (!id || !action) return;
+  if (KANBAN_MOVES.some((m) => m[0] === action)) {
+    await kanbanMoveTask(id, b.dataset.status);
+    return;
+  }
+  if (action === 'view') { await openKanbanTaskView(id); return; }
+  if (action === 'edit') {
+    const task = state.kanbanTasks.find((t) => t.id === id);
+    if (task) openKanbanTaskModal(task);
+    return;
+  }
+  if (action === 'delete') {
+    const task = state.kanbanTasks.find((t) => t.id === id);
+    if (!confirm('Supprimer la tâche « ' + ((task && task.title) || id) + ' » ?')) return;
+    try {
+      await api('/api/kanban/tasks/' + encodeURIComponent(id), { method: 'DELETE' });
+      banner('Tâche supprimée.', false);
+      await loadKanbanBoards();
+    } catch (e) {
+      if (e.status !== 401) banner(e.message, true);
+    }
+  }
+}
+
 /* ---------- wiring ---------- */
 function wireEvents() {
   window.addEventListener('hashchange', route);
@@ -5044,6 +5444,12 @@ function wireEvents() {
     if (skillModal && !skillModal.hidden) closeSkillModal();
     const skillSyncModal = byId('skill-sync-modal');
     if (skillSyncModal && !skillSyncModal.hidden) closeSkillSyncModal();
+    const kbBoardModal = byId('kanban-board-modal');
+    if (kbBoardModal && !kbBoardModal.hidden) closeKanbanBoardModal();
+    const kbTaskModal = byId('kanban-task-modal');
+    if (kbTaskModal && !kbTaskModal.hidden) closeKanbanTaskModal();
+    const kbViewModal = byId('kanban-view-modal');
+    if (kbViewModal && !kbViewModal.hidden) closeKanbanTaskView();
   });
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
@@ -5194,6 +5600,31 @@ function wireEvents() {
   byId('skill-sync-modal-close').addEventListener('click', closeSkillSyncModal);
   byId('skill-sync-modal-backdrop').addEventListener('click', closeSkillSyncModal);
   byId('skill-sync-cancel').addEventListener('click', closeSkillSyncModal);
+  // vue Kanban (addendum v8 §19) : barre de sélection du board, délégation des cartes, 3 modales
+  byId('kanban-board-select').addEventListener('change', onKanbanBoardSelect);
+  byId('kanban-board-add').addEventListener('click', () => openKanbanBoardModal(null));
+  byId('kanban-board-edit').addEventListener('click', () => {
+    const b = state.kanbanBoards.find((x) => x.id === state.kanbanBoardId) || state.kanbanBoard;
+    if (b) openKanbanBoardModal(b);
+  });
+  byId('kanban-board-delete').addEventListener('click', onKanbanBoardDelete);
+  byId('kanban-task-add').addEventListener('click', () => {
+    if (!state.kanbanBoardId) { banner('Créez d’abord un board (« + Board »).', true); return; }
+    openKanbanTaskModal(null);
+  });
+  byId('kanban-board').addEventListener('click', onKanbanBoardClick); // cartes : data-action start/done/block/todo/view/edit/delete
+  const kbBoardForm = byId('kanban-board-form');
+  if (kbBoardForm) kbBoardForm.addEventListener('submit', onKanbanBoardSubmit);
+  byId('kanban-board-modal-close').addEventListener('click', closeKanbanBoardModal);
+  byId('kanban-board-modal-backdrop').addEventListener('click', closeKanbanBoardModal);
+  byId('kanban-board-cancel').addEventListener('click', closeKanbanBoardModal);
+  const kbTaskForm = byId('kanban-task-form');
+  if (kbTaskForm) kbTaskForm.addEventListener('submit', onKanbanTaskSubmit);
+  byId('kanban-task-modal-close').addEventListener('click', closeKanbanTaskModal);
+  byId('kanban-task-modal-backdrop').addEventListener('click', closeKanbanTaskModal);
+  byId('kanban-task-cancel').addEventListener('click', closeKanbanTaskModal);
+  byId('kanban-view-modal-close').addEventListener('click', closeKanbanTaskView);
+  byId('kanban-view-modal-backdrop').addEventListener('click', closeKanbanTaskView);
 }
 
 /* ---------- démarrage ---------- */
