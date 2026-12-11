@@ -84,6 +84,10 @@ export function resolveRunOptions(args = {}) {
       .filter((g) => typeof g === 'string' && RE_TOOL_GLOB.test(g))
       .slice(0, V9_GLOBS_MAX_PER_SOURCE);
   }
+  // v9.2 — les toolsets sont une RESTRICTION posée par-dessus la liste de l'agent, jamais un
+  // remplacement brutal : on force toujours '*vcw_*' pour que les outils MCP du pont
+  // « vibecodeweb-tools » (mémoire, kanban, cron, skills…) restent disponibles en session.
+  if (toolGlobs.length && !toolGlobs.includes('*vcw_*')) toolGlobs.push('*vcw_*');
 
   // promptPrefix : injection du SOUL (sauf injectSoul === false), tronqué à 8 000 car.
   let promptPrefix = '';

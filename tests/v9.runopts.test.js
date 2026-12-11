@@ -71,10 +71,13 @@ test('resolveRunOptions — toolGlobs par source (validation + plafond)', () => 
   const r = resolveRunOptions({ session: { gateway: 'telegram' }, settings, config: {}, soul: '' });
   assert.deepEqual(r.toolGlobs, ['fs_*', '*vcw_*', 'mcp__vibecodeweb-tools__*']);
   assert.deepEqual(resolveRunOptions({ session: {}, settings, config: {}, soul: '' }).toolGlobs, []);
-  assert.deepEqual(resolveRunOptions({ session: { gateway: 'discord' }, settings, config: {}, soul: '' }).toolGlobs, ['*']);
-  // plafond à V9_GLOBS_MAX_PER_SOURCE
+  // v9.2 — '*vcw_*' est TOUJOURS ajouté (les outils MCP du pont ne doivent jamais être verrouillés)
+  assert.deepEqual(resolveRunOptions({ session: { gateway: 'discord' }, settings, config: {}, soul: '' }).toolGlobs, ['*', '*vcw_*']);
+  // plafond à V9_GLOBS_MAX_PER_SOURCE (+1 constant pour le '*vcw_*' forcé)
   const many = { v9: { platformToolsets: { web: Array.from({ length: 100 }, (_, i) => `g${i}_*`) } } };
-  assert.equal(resolveRunOptions({ session: {}, settings: many, config: {}, soul: '' }).toolGlobs.length, V9_GLOBS_MAX_PER_SOURCE);
+  const capped = resolveRunOptions({ session: {}, settings: many, config: {}, soul: '' }).toolGlobs;
+  assert.equal(capped.length, V9_GLOBS_MAX_PER_SOURCE + 1);
+  assert.ok(capped.includes('*vcw_*'), '*vcw_* conservé même au plafond');
   // platformToolsets non objet → []
   assert.deepEqual(resolveRunOptions({ session: {}, settings: { v9: { platformToolsets: 'x' } }, config: {}, soul: '' }).toolGlobs, []);
 });
@@ -115,7 +118,7 @@ test('resolveSessionRunOptions — settings via store, SOUL via readSoul, gatewa
   assert.deepEqual(calls, ['neo']);
   assert.equal(r.source, 'telegram');
   assert.equal(r.approvalPolicy, 'ask');
-  assert.deepEqual(r.toolGlobs, ['fs_*']);
+  assert.deepEqual(r.toolGlobs, ['fs_*', '*vcw_*']); // v9.2 : '*vcw_*' toujours forcé
   assert.equal(r.promptPrefix, '\n\n[SOUL]\nSOUL-DE-neo\n[/SOUL]\n');
   // la session persistée reste prioritaire sur l'option gateway
   const r2 = resolveSessionRunOptions({ config: {}, store, session: { gateway: 'discord', agent: '' }, gateway: 'telegram', readSoul });

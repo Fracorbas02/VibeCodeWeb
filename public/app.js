@@ -2528,12 +2528,21 @@ function addPendingImage(file) {
 function onComposerPaste(ev) {
   const cd = ev.clipboardData;
   if (!cd) return;
-  const items = Array.from(cd.items || []);
-  const files = Array.from(cd.files || []);
-  const imgs = [
-    ...items.filter((it) => it.kind === 'file' && /^image\//.test(it.type)).map((it) => it.getAsFile()),
-    ...files.filter((f) => /^image\//.test(f.type)),
-  ].filter(Boolean);
+  // v9.2 — Chrome expose la même image collée à la FOIS dans items (kind=file) et dans files :
+  // on déduplique (name:size:lastModified) pour ne pas afficher l'image en double
+  const fromItems = Array.from(cd.items || [])
+    .filter((it) => it.kind === 'file' && /^image\//.test(it.type))
+    .map((it) => it.getAsFile());
+  const fromFiles = Array.from(cd.files || []).filter((f) => /^image\//.test(f.type));
+  const seen = new Set();
+  const imgs = [];
+  for (const f of [...fromItems, ...fromFiles]) {
+    if (!f) continue;
+    const k = f.name + ':' + f.size + ':' + f.lastModified;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    imgs.push(f);
+  }
   if (!imgs.length) return; // collage de texte : comportement natif
   ev.preventDefault();
   for (const f of imgs) addPendingImage(f);
