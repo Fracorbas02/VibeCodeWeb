@@ -580,7 +580,7 @@ function renderSessionList() {
     const btn = el('button', 'session-item' + (s.id === state.currentSessionId ? ' active' : ''));
     btn.type = 'button';
     btn.dataset.id = s.id;
-    btn.appendChild(el('span', 's-title', (s.pinned ? '📌 ' : '') + (s.title || 'Session sans titre'))); // §37
+    btn.appendChild(el('span', 's-title', (s.pinned ? '★ ' : '') + (s.title || 'Session sans titre'))); // §37 (étoile monochrome)
     const meta = el('span', 's-meta');
     meta.appendChild(el('span', 's-date', fmtRel(s.updatedAt || s.createdAt)));
     if (s.kind === 'mistral') meta.appendChild(el('span', 'badge mistral', 'mistral · ' + (s.mistralAgentId || '')));
@@ -588,7 +588,7 @@ function renderSessionList() {
     btn.appendChild(meta);
     li.appendChild(btn);
     // §37 — épingler/désépingler
-    const pin = el('button', 'del', s.pinned ? '📌' : '☆');
+    const pin = el('button', 'del', s.pinned ? '★' : '☆'); // monochrome
     pin.type = 'button';
     pin.dataset.id = s.id;
     pin.dataset.pin = s.pinned ? '1' : '0';
@@ -4266,13 +4266,14 @@ function renderAudit(entries, containerId) {
  * Ajouter une catégorie plus tard = 1 bloc <section class="settings-cat" data-cat="…"> dans
  * #settings-content (index.html) + 1 entrée ici. Les ids existants du contrat §8 sont
  * inchangés. La dernière catégorie ouverte est persistée (localStorage). */
+// icônes = symboles monochromes uniquement (pas d'emoji) — choix de l'utilisateur
 const SETTINGS_CATS = [
-  { id: 'general', icon: '⚙️', label: 'Général' },
-  { id: 'mcp', icon: '🔌', label: 'Connecteurs MCP' },
-  { id: 'gateway', icon: '✈️', label: 'Gateway messagerie' },
-  { id: 'backup', icon: '💾', label: 'Sauvegarde' },
-  { id: 'tools', icon: '🛠️', label: 'Outils personnalisés' },
-  { id: 'server', icon: '🖥️', label: 'Serveur & audit' },
+  { id: 'general', icon: '⌘', label: 'Général' },
+  { id: 'mcp', icon: '⇄', label: 'Connecteurs MCP' },
+  { id: 'gateway', icon: '➤', label: 'Gateway messagerie' },
+  { id: 'backup', icon: '▣', label: 'Sauvegarde' },
+  { id: 'tools', icon: '✚', label: 'Outils personnalisés' },
+  { id: 'server', icon: '▤', label: 'Serveur & audit' },
 ];
 const SETTINGS_CAT_KEY = 'vcw.settingsCat';
 
@@ -4359,13 +4360,13 @@ const RE_GW_CHAT_ID = {
 const RE_GW_CHAT_ID_FALLBACK = /^[^\s]{1,64}$/; // plateforme future : non vide, sans espace (le serveur revalide)
 const GW_PLATFORM_META = {
   telegram: {
-    label: 'Telegram', icon: '✈️',
+    label: 'Telegram', icon: '➤', // monochrome
     chatIdLabel: 'Chat ID Telegram', chatIdPlaceholder: '-1001234567890',
     chatIdHint: 'entier Telegram attendu, ex. -1001234567890',
     sessionHint: 'id d’une session existante (sinon session « telegram: … » créée)',
   },
   discord: {
-    label: 'Discord', icon: '💬',
+    label: 'Discord', icon: '◉', // monochrome
     chatIdLabel: 'ID de salon Discord', chatIdPlaceholder: '123456789012345678',
     chatIdHint: 'snowflake Discord attendu (chiffres uniquement), ex. 123456789012345678',
     sessionHint: 'id d’une session existante (sinon session « discord: … » créée)',
@@ -4375,7 +4376,7 @@ const gwPanels = new Map(); // platform → { root, dl, note, btn, list } (sous-
 
 function gwMeta(p) {
   return GW_PLATFORM_META[p] || {
-    label: p.charAt(0).toUpperCase() + p.slice(1), icon: '🌐',
+    label: p.charAt(0).toUpperCase() + p.slice(1), icon: '◍', // monochrome (fallback plateforme)
     chatIdLabel: 'ID de room', chatIdPlaceholder: '…',
     chatIdHint: 'identifiant de room attendu par ' + p,
     sessionHint: 'id d’une session existante (sinon session « ' + p + ': … » créée)',

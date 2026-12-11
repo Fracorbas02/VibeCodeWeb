@@ -510,7 +510,7 @@ id/classe existant. Un seul `innerHTML` (renderMarkdown). Listeners : seul le bl
    Ne PAS setBusy(false) sur une simple reconnexion transitoire si le serveur répond et que
    `activeRunId` est encore là.
 3. **Pièce jointe dans le composer** : dans `#chat-view` `.composer-pill`, ajouter un bouton
-   `#composer-attach` (📎, title « Joindre un fichier ») + `<input type="file" id="composer-file" multiple hidden>`
+   `#composer-attach` (＋, title « Joindre un fichier ») + `<input type="file" id="composer-file" multiple hidden>`
    + un conteneur `#composer-attachments` (chips avec nom + ✕). Flux : sélection de fichiers →
    `FileReader.readAsText` (texte uniquement, ≤ 400 Ko chacun, sinon banner) →
    `POST /api/sessions/<id>/attachments {name, content}` → chip ajoutée (ou remplacée si même nom).
@@ -1321,8 +1321,8 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
 
 - **API** (`server.js`) : `PATCH /api/sessions/:id` accepte désormais `pinned` (booléen, 400 sinon) en
   plus de `title` ; persisté dans `sessions.json`.
-- **UI** (`public/app.js`, `index.html` inchangé) : la sidebar trie les épinglées d'abord (📌 dans le
-  titre), bouton ☆/📌 sur chaque item (distingué du ✕ de suppression via `dataset.pin`), handler
+- **UI** (`public/app.js`, `index.html` inchangé) : la sidebar trie les épinglées d'abord (★ dans le
+  titre), bouton ☆/★ sur chaque item (distingué du ✕ de suppression via `dataset.pin`), handler
   `togglePinSession` → PATCH + rechargement.
 
 ### 37.2 Vérification exigée v8 §37
@@ -1360,7 +1360,7 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
 - `POST /api/teams/:id/messages` accepte `attachments: [{name, content}]` (max 4, ≤ 400 000 car.)
   → écrits dans le workdir de la salle (dossier projet si lié, sinon homeDir) avec les mêmes
   règles que les PJ de session (segments `^[A-Za-z0-9_.-]{1,80}$`, profondeur ≤ 4, realpath +
-  préfixe, atomique 0600) ; le texte reçoit `\n[pièce jointe: <rel>]`. UI : bouton 📎 + chips dans
+  préfixe, atomique 0600) ; le texte reçoit `\n[pièce jointe: <rel>]`. UI : bouton ＋ + chips dans
   le composer équipe (`#team-attach-btn`, `#team-attach-file`).
 
 ### 39.4 Autocomplétion `@membre` (UI)
@@ -1444,9 +1444,11 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
 
 ### 42.2 Catégories actuelles
 
-`general` (⚙️ Général : settings-form + raccourci agents), `mcp` (🔌 Connecteurs MCP),
-`gateway` (✈️ Gateway messagerie), `backup` (💾 Sauvegarde), `tools` (🛠️ Outils personnalisés),
-`server` (🖥️ Serveur & audit : meta-view + aperçu journal).
+`general` (⌘ Général : settings-form + raccourci agents), `mcp` (⇄ Connecteurs MCP),
+`gateway` (➤ Gateway messagerie), `backup` (▣ Sauvegarde), `tools` (✚ Outils personnalisés),
+`server` (▤ Serveur & audit : meta-view + aperçu journal).
+
+Icônes = **symboles monochromes uniquement** (pas d'emoji) dans toute l'UI ajoutée en v8.
 
 ### 42.3 Contrat DOM
 

@@ -251,13 +251,13 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   [sessionId] [--label X]`, `unlink`, `on|off <platform>`, `test <platform> <chatId> <texte...>`,
   `send` (§32), `status`.
 - **Conversations épinglées (v8 §37)** : `PATCH /api/sessions/:id {pinned:true|false}` ; la sidebar
-  affiche 📌 et trie les épinglées en premier (bouton ☆/📌 sur chaque conversation).
+  affiche ★ et trie les épinglées en premier (bouton ☆/★ sur chaque conversation).
 - **Commande bot `/compact` (v8 §38)** : réponse honnête — vibe compacte automatiquement le contexte
   quand il approche de la limite.
 - **Chat d'équipe amélioré (v8 §39)** : plus de réponses affichées en double (l'entrée finale
   remplace la bulle live streamée via `runId`/`entryId`) ; un membre ne répond qu'une fois par run à
   une mention `@handle` (anti ping multiple, les messages humains re-pinguent librement) ; **pièces
-  jointes** dans le composer équipe (📎, fichiers texte ≤ 400 Ko écrits en 0600 dans le workdir de
+  jointes** dans le composer équipe (＋, fichiers texte ≤ 400 Ko écrits en 0600 dans le workdir de
   la salle, tag `[pièce jointe: …]`) ; **autocomplétion `@membre`** (↑/↓/Entrée ou clic).
 - **Cache descripteurs MCP (v8 §40)** : vibe cache les `tools/list` MCP 24 h (clé = config, pas le code) ;
   `POST /api/tools/install` purge désormais ce cache pour `vibecodeweb-tools` → après une mise à jour de
