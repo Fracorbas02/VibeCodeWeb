@@ -41,6 +41,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizedChildEnv } from './core/config.js';
 import { readDoc, writeDoc, RE_KIND, MEMORY_KINDS } from './core/memory.js'; // v9 §48.1 — mémoire/persona des profils
+import { writeSkillFile } from './core/skillsmd.js'; // v9 — self-improvement : vcw_skill_write
 
 /* ================= Config ================= */
 
@@ -330,6 +331,23 @@ function nativeSkillRead(args) {
     return { text: `# Skill ${name} (${scope})\n\n${readTextSafe(real)}` };
   }
   return { isError: true, text: `skill « ${name} » introuvable` };
+}
+
+/* v9 — self-improvement façon Hermes : l'agent écrit/met à jour LUI-MÊME une skill dans
+ * ~/.vibe/skills/<name>/SKILL.md (la 1re base, inscriptible ; ~/.agents/skills reste read-only).
+ * Écriture 0600 atomique via writeSkillFile (validation nom, taille, anti-symlink). */
+function nativeSkillWrite(args) {
+  const name = String((args && args.name) || '').trim();
+  const description = String((args && args.description) || '').trim();
+  const content = String((args && args.content) || '');
+  if (!content.trim()) return { isError: true, text: 'content vide — rien à écrire' };
+  const base = skillBases()[0].base;
+  try {
+    const r = writeSkillFile(base, { name, description, content });
+    return { text: `Skill « ${name} » écrite (${r.bytes} octets) : ${r.path}` };
+  } catch (e) {
+    return { isError: true, text: String((e && e.message) || e) };
+  }
 }
 
 function nativeCronList() {
@@ -819,6 +837,20 @@ const NATIVE_TOOLS = [
     description: 'Lit le contenu complet (SKILL.md) d\'une skill par son nom.',
     inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'nom de la skill (dossier)' } }, required: ['name'] },
     run: nativeSkillRead,
+  },
+  {
+    name: 'vcw_skill_write',
+    description: 'Écrit ou met à jour une skill dans ~/.vibe/skills/<name>/SKILL.md (self-improvement façon Hermes : quand tu formalises une procédure réutilisable, écris-la ici).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'nom de la skill (dossier, ^[a-z0-9][a-z0-9-]{0,63}$)' },
+        description: { type: 'string', description: 'frontmatter description (1 ligne)' },
+        content: { type: 'string', description: 'corps markdown de la SKILL.md' },
+      },
+      required: ['name', 'content'],
+    },
+    run: nativeSkillWrite,
   },
   {
     name: 'vcw_cron_list',

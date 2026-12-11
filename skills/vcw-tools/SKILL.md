@@ -24,6 +24,14 @@ d'équipe. Ils lisent/écrivent directement `data/*.json` et `~/.vibecodeweb/` c
 - `vcw_profiles_list` — liste les profils existants.
 - VibeCodeWeb indexe aussi automatiquement chaque session terminée dans `memory/SESSIONS.md`.
 
+## Self-improvement (façon Hermes) — skills écrites par l'agent lui-même
+
+- `vcw_skill_write {name, description?, content}` — **écris toi-même** une skill dans
+  `~/.vibe/skills/<name>/SKILL.md` quand tu formalises une procédure réutilisable (debug,
+  déploiement, revue…). Création ou mise à jour. Dans le transcript VibeCodeWeb, l'appel
+  apparaît avec un badge « Skill écrite — <name> » (classe `.selfimprove`).
+- `vcw_skills_list` / `vcw_skills_read {name}` — liste / lit les skills existantes.
+
 ## Conversations (sessions)
 
 - `vcw_sessions_search {q}` — recherche plein texte dans l'historique de toutes les sessions.

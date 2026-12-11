@@ -168,3 +168,26 @@ test('v9 §48.7 — gardes transversales : zéro emoji, UN seul innerHTML, aucun
   // CSP : meta présente et stricte
   assert.ok(/Content-Security-Policy/.test(html) && /script-src 'self'/.test(html), 'CSP stricte conservée');
 });
+
+test('v9 fix UX — scroll sticky : bouton retour en bas câblé (html + js + css)', () => {
+  assert.ok(html.includes('id="scroll-bottom-btn"'), 'bouton dans index.html');
+  assert.ok(appJs.includes("byId('scroll-bottom-btn')"), 'bouton câblé dans app.js');
+  assert.ok(appJs.includes('state.chatSticky = isChatAtBottom'), 'listener scroll sticky');
+  assert.ok(css.includes('.scroll-bottom'), 'style du bouton dans style.css');
+  assert.ok(appJs.includes('function scrollChat(force)'), 'scrollChat(force) sticky-aware');
+});
+
+test('v9 fix UX — anti-clignotement : mise à jour en place des deltas (plus de replaceWith)', () => {
+  assert.ok(appJs.includes('function updateMessageInPlace(node, entry)'), 'updateMessageInPlace présent');
+  assert.ok(appJs.includes('updateMessageInPlace(state.msgEls.get(key), entry)'), 'renderEntry met à jour en place');
+  assert.ok(!appJs.includes('old.replaceWith(node)'), 'plus de replaceWith sur les deltas de message');
+});
+
+test('v9 self-improvement — badges .selfimprove pour vcw_memory_write / vcw_soul_write / vcw_skill_write', () => {
+  assert.ok(appJs.includes('SELF_IMPROVE_TOOLS'), 'table SELF_IMPROVE_TOOLS dans app.js');
+  for (const t of ['vcw_memory_write', 'vcw_soul_write', 'vcw_skill_write']) {
+    assert.ok(appJs.includes(`${t}:`), `badge pour ${t}`);
+  }
+  assert.ok(appJs.includes("classList.add('selfimprove')"), 'classe selfimprove appliquée dans renderEntry');
+  assert.ok(css.includes('.thought.selfimprove'), 'style .selfimprove dans style.css');
+});

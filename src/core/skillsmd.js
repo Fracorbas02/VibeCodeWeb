@@ -1,5 +1,9 @@
 // src/core/skillsmd.js — gestion du format SKILL.md (skills façon Hermes / Vibe) :
-// frontmatter `---\nname: ...\ndescription: ...\n---` + corps markdown. Fonctions pures.
+// frontmatter `---\nname: ...\ndescription: ...\n---` + corps markdown. Fonctions pures
+// (sauf writeSkillFile, I/O disque volontairement isolée et testable).
+
+import fs from 'node:fs';
+import path from 'node:path';
 
 export const RE_SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/; // nom de skill (dossier ~/.vibe/skills/<name>)
 export const MAX_SKILL_DESC = 1024;
@@ -46,4 +50,40 @@ export function parseSkillMd(text) {
     body,
     hasFrontmatter: true,
   };
+}
+
+/**
+ * Écrit <skillsDir>/<name>/SKILL.md (création OU mise à jour — self-improvement façon Hermes :
+ * l'agent formalise lui-même ses procédures). Écriture atomique tmp+rename, mode 0600.
+ * Rejette (Error avec .code) : name invalide ('bad_request'), contenu trop long ('too_large'),
+ * répertoire existant qui serait un symlink hors racine ('forbidden').
+ * Retourne { path, bytes }.
+ */
+export function writeSkillFile(skillsDir, { name, description = '', content = '' }) {
+  const err = validateSkillName(name);
+  if (err) { const e = new Error(err); e.code = 'bad_request'; throw e; }
+  const body = String(content ?? '');
+  if (body.length > MAX_SKILL_CONTENT) {
+    const e = new Error(`content trop long (max ${MAX_SKILL_CONTENT} car.)`);
+    e.code = 'too_large';
+    throw e;
+  }
+  const root = fs.realpathSync(skillsDir);
+  let dir = path.join(root, name);
+  if (fs.existsSync(dir)) {
+    dir = fs.realpathSync(dir); // symlink éventuel résolu
+    if (dir !== root && !dir.startsWith(root + path.sep)) {
+      const e = new Error('répertoire de skill hors de la racine (symlink)');
+      e.code = 'forbidden';
+      throw e;
+    }
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'SKILL.md');
+  const data = buildSkillMd({ name, description, content: body });
+  const tmp = file + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, data, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  try { fs.chmodSync(file, 0o600); } catch { /* best-effort */ }
+  return { path: file, bytes: Buffer.byteLength(data) };
 }

@@ -148,6 +148,8 @@ async function copyText(text) {
 /* ---------- état global ---------- */
 const state = {
   meta: null,            // GET /api/meta
+  chatSticky: true,      // v9 — scroll « sticky » : on ne ramène en bas que si l'utilisateur y est déjà
+  teamSticky: true,      // v9 — idem pour le transcript d'équipe
   settings: null,        // GET /api/settings
   agents: [],            // GET /api/agents (locaux)
   profiles: [],          // GET /api/profiles (profils façon Hermes)
@@ -1292,6 +1294,8 @@ async function selectSession(id) {
     log.appendChild(el('p', 'empty', 'Aucun message pour l’instant — envoyez un message ci-dessous.'));
   }
   for (const entry of entries) renderEntry(entry);
+  state.chatSticky = true;
+  scrollChat(true);
   setBusy(!!s.activeRunId);
   renderSessionList();
   state.subs = [];
@@ -1922,6 +1926,16 @@ function buildMessage(entry, kind) {
   return wrap;
 }
 
+/* v9 — mise à jour en place d'un message existant (deltas de streaming) : seul le .msg-body
+ * est re-rendu, le nœud n'est pas recréé → plus de clignotement. */
+function updateMessageInPlace(node, entry) {
+  const body = node.querySelector('.msg-body');
+  if (body) renderMarkdown(body, extractText(entry));
+  const ts = entryTs(entry);
+  const timeEl = node.querySelector('.msg-time');
+  if (ts && timeEl) timeEl.textContent = fmtTime(ts);
+}
+
 /* ---------- flux de pensée sobre (§13.2) ----------
  * Chaque entrée NON-message (effect, reasoning, tool, callback ou type inconnu) = UNE ligne
  * compacte : icône + label court + état (⟳ animé / ✓ / ✗) + chevron + bouton × (dismiss
@@ -1956,9 +1970,37 @@ function thoughtIcon(e, kind) {
   return '⚙';
 }
 
+/* v9 — auto-amélioration façon Hermes : un appel d'outil vcw_memory_write / vcw_soul_write /
+ * vcw_skill_write est signalé dans le transcript par un label dédié + la classe .selfimprove
+ * (bordure accentuée), comme le « Self-improvement review » d'Hermes. */
+const SELF_IMPROVE_TOOLS = {
+  vcw_memory_write: (a) => 'Mémoire mise à jour' + (a && a.profile ? ' — profil ' + a.profile : '') + (a && a.kind && a.kind !== 'memory' ? ' (' + a.kind + ')' : ''),
+  vcw_soul_write: (a) => 'Personnalité (SOUL) mise à jour' + (a && a.profile ? ' — profil ' + a.profile : ''),
+  vcw_skill_write: (a) => 'Skill écrite' + (a && a.name ? ' — ' + a.name : ''),
+};
+function toolNameOf(e) {
+  return String(
+    e.name || e.toolName ||
+    (e.tool && typeof e.tool === 'object' && e.tool.name) ||
+    (e.function && typeof e.function === 'object' && e.function.name) || '',
+  );
+}
+function toolArgsOf(e) {
+  if (e.arguments && typeof e.arguments === 'object') return e.arguments;
+  if (e.args && typeof e.args === 'object') return e.args;
+  if (e.input && typeof e.input === 'object') return e.input;
+  return {};
+}
+function selfImproveLabel(e) {
+  const fn = SELF_IMPROVE_TOOLS[toolNameOf(e)];
+  return fn ? fn(toolArgsOf(e)) : null;
+}
+
 function thoughtLabel(e, kind) {
   if (kind === 'reasoning') return 'Raisonnement';
   if (kind === 'tool') {
+    const si = selfImproveLabel(e);
+    if (si) return si;
     const name = e.name || e.toolName ||
       (e.tool && typeof e.tool === 'object' && e.tool.name) ||
       (e.function && typeof e.function === 'object' && e.function.name) || '';
@@ -2268,9 +2310,28 @@ function onChatLogClick(ev) {
   }
 }
 
-function scrollChat() {
-  const log = byId('chat-log');
-  if (log) log.scrollTop = log.scrollHeight;
+/* v9 — scroll « sticky » : pendant le streaming, remonter dans l'historique ne doit plus être
+ * écrasé à chaque entrée. On ne force le bas que si l'utilisateur y est déjà (ou force=true :
+ * ouverture de session, propre envoi, clic sur le bouton ↓). */
+const SCROLL_STICKY_PX = 48;
+function chatLog() { return byId('chat-log'); }
+function isChatAtBottom(log) {
+  return log.scrollHeight - log.scrollTop - log.clientHeight < SCROLL_STICKY_PX;
+}
+function scrollChat(force) {
+  const log = chatLog();
+  if (log && (force || state.chatSticky)) log.scrollTop = log.scrollHeight;
+  updateScrollBtn();
+}
+function updateScrollBtn() {
+  const btn = byId('scroll-bottom-btn');
+  const log = chatLog();
+  if (!btn || !log) return;
+  btn.hidden = state.chatSticky || log.scrollHeight <= log.clientHeight + SCROLL_STICKY_PX;
+}
+function scrollTeam(force) {
+  const tr = byId('team-transcript');
+  if (tr && (force || state.teamSticky)) tr.scrollTop = tr.scrollHeight;
 }
 
 function renderEntry(entry) {
@@ -2287,10 +2348,9 @@ function renderEntry(entry) {
   }
   // message déjà rendu avec le même id → mise à jour live du contenu (deltas)
   if ((kind === 'user' || kind === 'assistant') && entry.id != null && state.msgEls.has(key)) {
-    const old = state.msgEls.get(key);
-    const node = buildMessage(entry, kind);
-    old.replaceWith(node);
-    state.msgEls.set(key, node);
+    // v9 — mise à jour EN PLACE (plus de replaceWith : re-rendre tout le nœud à chaque delta
+    // faisait clignoter le message pendant le streaming)
+    updateMessageInPlace(state.msgEls.get(key), entry);
     scrollChat();
     return;
   }
@@ -2302,6 +2362,7 @@ function renderEntry(entry) {
   else {
     // effect / reasoning / tool / autre → UNE ligne compacte de flux de pensée (§13.2)
     const parts = buildThoughtLine(entry, kind, key);
+    if (kind === 'tool' && selfImproveLabel(entry)) parts.root.classList.add('selfimprove');
     node = parts.root;
     state.thoughtEls.set(key, parts);
   }
@@ -2442,6 +2503,8 @@ async function onSend(ev) {
       method: 'POST',
       body: { text },
     });
+    state.chatSticky = true; // v9 — notre propre envoi épingle le scroll en bas
+    scrollChat(true);
     input.value = '';
     autoResize();
     clearAttachments(); // chips vidées après envoi réussi (§16.2.3)
@@ -2743,6 +2806,8 @@ async function openTeam(id) {
   teamThoughtEls.clear(); // lignes de pensée live des membres (team-member-entry)
   teamMsgEls.clear();     // messages assistant partiels cumulés par id (team-member-entry)
   for (const te of t.transcript || []) renderTeamEntry(te);
+  state.teamSticky = true;
+  scrollTeam(true);
   updateTeamRunButtons(t.status);
   renderProjectSidebar();
   openTeamStream(id);
@@ -2810,12 +2875,12 @@ function renderTeamEntry(te) {
       }
     }
     if (replaced) {
-      tr.scrollTop = tr.scrollHeight;
+      scrollTeam();
       return;
     }
   }
   tr.appendChild(wrap);
-  tr.scrollTop = tr.scrollHeight;
+  scrollTeam();
 }
 
 /* ---------- réflexion en continu des membres (team-member-entry, addendum v7 §16.3) ----------
@@ -2877,9 +2942,9 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
     // message assistant (éventuellement partiel) : cumulé par id comme renderEntry
     const old = teamMsgEls.get(key);
     if (old) {
-      const node = buildTeamMemberMsg(idx, label, entry);
-      old.replaceWith(node);
-      teamMsgEls.set(key, node);
+      // v9 — mise à jour en place (anti-clignotement), comme renderEntry
+      const body = old.querySelector('.msg-body');
+      if (body) renderMarkdown(body, extractText(entry));
     } else {
       if (state.teamKeys.has(key)) return;
       state.teamKeys.add(key);
@@ -2887,7 +2952,7 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
       teamMsgEls.set(key, node);
       tr.appendChild(node);
     }
-    tr.scrollTop = tr.scrollHeight;
+    scrollTeam();
     return;
   }
   // Entrées non-assistant (reasoning, tool_call, effect…) : par défaut, PAS de ligne dans le
@@ -2915,7 +2980,7 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
   wrap.appendChild(head);
   wrap.appendChild(parts.root);
   tr.appendChild(wrap);
-  tr.scrollTop = tr.scrollHeight;
+  scrollTeam();
 }
 
 /* ---------- box « dernière action » du chat d'équipe (mode sobre) ----------
@@ -6871,6 +6936,15 @@ function wireEvents() {
     if (kbViewModal && !kbViewModal.hidden) closeKanbanTaskView();
   });
   byId('composer').addEventListener('submit', onSend);
+  // v9 — scroll sticky du chat + bouton « retour en bas »
+  byId('chat-log').addEventListener('scroll', () => {
+    state.chatSticky = isChatAtBottom(chatLog());
+    updateScrollBtn();
+  });
+  byId('scroll-bottom-btn').addEventListener('click', () => {
+    state.chatSticky = true;
+    scrollChat(true);
+  });
   byId('composer-stop').addEventListener('click', onStop);
   byId('composer-input').addEventListener('keydown', onComposerKeydown);
   byId('composer-input').addEventListener('input', autoResize);
@@ -6886,6 +6960,9 @@ function wireEvents() {
   byId('chat-log').addEventListener('click', onChatLogClick);
   byId('subagent-modal-body').addEventListener('click', onChatLogClick); // bouton Copier des blocs de code dans la modale
   byId('team-transcript').addEventListener('click', onChatLogClick);
+  byId('team-transcript').addEventListener('scroll', () => {
+    state.teamSticky = isChatAtBottom(byId('team-transcript'));
+  });
   byId('team-back').addEventListener('click', () => { state.currentTeamId = null; closeTeamStream(); showTeamListView(); renderProjectSidebar(); });
   byId('team-detail-toggle').addEventListener('click', () => {
     state.teamDetail = !state.teamDetail;

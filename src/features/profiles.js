@@ -262,6 +262,7 @@ function vibePromptMd(p) {
     `  résume-la et ajoute-la toi-même avec l'outil MCP \`vcw_memory_write\` (params : profile="${p.name}", content="…", kind="memory"|"user"|"soul", kind optionnel = "memory").\n` +
     `- \`vcw_memory_read\` (params : profile="${p.name}", kind?) et \`vcw_soul_read\` (param profile) relisent la mémoire / la persona.\n` +
     `- \`vcw_sessions_search\` (param q) retrouve le plein texte des conversations passées.\n` +
+    `- Self-improvement (façon Hermes) : quand tu établis une procédure réutilisable (debug,\n  déploiement, revue de code…), écris-la TOI-MÊME en skill avec \`vcw_skill_write\`\n  (params : name, description, content) dans ~/.vibe/skills/<name>/SKILL.md.\n` +
     `- VibeCodeWeb indexe aussi automatiquement chaque session terminée dans memory/SESSIONS.md.\n`
   );
 }

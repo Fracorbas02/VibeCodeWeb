@@ -1416,3 +1416,25 @@ table.audit tbody tr:hover { background: var(--hover); }
 
 /* panneau marketplace skills (champ source + catalogue) */
 #skill-install-source, #skill-catalog-q { flex: 1; min-width: 220px; }
+
+/* ---------- v9 — scroll sticky, bouton retour en bas, badges auto-amélioration ---------- */
+#chat-view { position: relative; }
+.scroll-bottom {
+  position: absolute;
+  right: 18px;
+  bottom: 96px;
+  z-index: 6;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+  background: #16181f;
+  color: var(--fg);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.scroll-bottom:hover { border-color: var(--accent-line); color: var(--accent-fg); }
+.thought.selfimprove { border-left: 2px solid var(--accent); padding-left: 6px; }
+.thought.selfimprove .thought-icon { color: var(--accent); }
+.thought.selfimprove .thought-text { color: var(--accent-fg); }
