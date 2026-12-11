@@ -677,7 +677,7 @@
           </div>
           <label>Avancés (optionnel)</label>
           <details class="task-advanced">
-            <summary>session de livraison, agent, profil, modèle, approbation…</summary>
+            <summary>session de livraison, agent, profil, modèle, approbation, livraison du résultat…</summary>
             <div class="form-grid">
               <label for="task-session">Session de livraison</label>
               <input type="text" id="task-session" maxlength="64" placeholder="id d’une session existante (sinon session dédiée « cron: &lt;nom&gt; » auto)">
@@ -689,6 +689,14 @@
               <select id="task-model"></select>
               <label for="task-approval">Approbation</label>
               <select id="task-approval"></select>
+              <label>Livraison du résultat</label>
+              <div class="task-deliver">
+                <label class="check"><input type="checkbox" id="task-deliver-on"> Envoyer le résultat à une room gateway</label>
+                <span class="task-deliver-fields">
+                  <select id="task-deliver-platform" disabled></select>
+                  <input type="text" id="task-deliver-room" maxlength="64" placeholder="chatId / channelId / wa_id" disabled>
+                </span>
+              </div>
             </div>
           </details>
         </div>

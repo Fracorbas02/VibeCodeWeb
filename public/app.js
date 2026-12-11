@@ -4790,6 +4790,40 @@ function onTaskSchedChange() {
   byId('task-expr-wrap').hidden = kind !== 'cron';
 }
 
+/* v8 §24 — livraison du résultat à une room gateway (deliver: { platform, roomId } | null).
+ * roomId : même validation que le backend (src/features/cron.js validateJobFields). */
+const RE_TASK_DELIVER_ROOM = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+// active/désactive les deux champs de livraison selon la case à cocher
+function onTaskDeliverChange() {
+  const on = byId('task-deliver-on').checked;
+  byId('task-deliver-platform').disabled = !on;
+  byId('task-deliver-room').disabled = !on;
+}
+
+// plateformes exposées par GET /api/gateway/status → options de #task-deliver-platform
+// (clés du statut = plateformes, « (aucune) » = pas de livraison) ; selected = platform du job en édition
+async function fillTaskDeliverPlatforms(selected) {
+  let platforms = [];
+  try {
+    const data = await api('/api/gateway/status');
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      state.gateway = data;
+      platforms = Object.keys(data);
+    }
+  } catch (e) {
+    if (e.status === 401) throw e;
+    platforms = []; // route absente (backend sans gateway) : seule « (aucune) » est proposée
+  }
+  if (selected && !platforms.includes(selected)) platforms.unshift(selected); // job édité hors plateformes courantes
+  const opts = [{ value: '', label: '(aucune)' }];
+  for (const p of platforms) {
+    const meta = gwMeta(p);
+    opts.push({ value: p, label: meta.label + ' (' + p + ')' });
+  }
+  fillSelect(byId('task-deliver-platform'), opts, selected || '');
+}
+
 // select approbation façon /api/meta + option « Par défaut » (les autres selects avancés
 // utilisent fillAgentSelect/fillProfileSelects/fillModelSelect qui ont déjà une option vide)
 function fillTaskApprovalSelect(selected) {
@@ -4828,6 +4862,13 @@ function openTaskModal(job) {
     byId('task-model').value = job.model || '';
     byId('task-approval').value = job.approvalPolicy || '';
   }
+  // v8 §24 — pré-remplissage de la livraison : case cochée si job.deliver non null
+  const deliver = job && job.deliver && typeof job.deliver === 'object' ? job.deliver : null;
+  byId('task-deliver-on').checked = !!deliver;
+  byId('task-deliver-room').value = deliver ? String(deliver.roomId || '') : '';
+  fillTaskDeliverPlatforms(deliver ? String(deliver.platform || '') : '')
+    .catch((e) => { if (e.status !== 401) banner(e.message, true); });
+  onTaskDeliverChange();
   onTaskSchedChange();
   modal.hidden = false;
   byId('task-name').focus();
@@ -4869,6 +4910,18 @@ function collectTaskBody(isEdit) {
   body.profile = byId('task-profile').value || null;
   body.model = byId('task-model').value || null;
   body.approvalPolicy = byId('task-approval').value || null;
+  // v8 §24 — livraison du résultat : { platform, roomId } si la case est cochée et les deux
+  // champs remplis, sinon null (retire la livraison en édition)
+  let deliver = null;
+  if (byId('task-deliver-on').checked) {
+    const platform = byId('task-deliver-platform').value;
+    const roomId = byId('task-deliver-room').value.trim();
+    if (roomId && !RE_TASK_DELIVER_ROOM.test(roomId)) {
+      throw new Error('roomId invalide : 1..64 car. [A-Za-z0-9_.:-] attendus (chatId / channelId / wa_id).');
+    }
+    if (platform && roomId) deliver = { platform, roomId };
+  }
+  body.deliver = deliver;
   return body;
 }
 
@@ -5807,7 +5860,9 @@ function wireEvents() {
   if (taskForm) {
     taskForm.addEventListener('submit', onTaskSubmit);
     taskForm.addEventListener('change', (ev) => {
-      if (ev.target && ev.target.name === 'task-sched') onTaskSchedChange();
+      if (!ev.target) return;
+      if (ev.target.name === 'task-sched') onTaskSchedChange();
+      if (ev.target.id === 'task-deliver-on') onTaskDeliverChange();
     });
   }
   byId('task-modal-close').addEventListener('click', closeTaskModal);

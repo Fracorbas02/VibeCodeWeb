@@ -1462,6 +1462,12 @@ table.audit tr:last-child td { border-bottom: none; }
 .task-advanced summary { cursor: pointer; color: var(--fg-faint); font-size: 12px; font-weight: 600; }
 .task-advanced summary:hover { color: var(--fg-dim); }
 .task-advanced .form-grid { margin-top: 10px; }
+.task-deliver .check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--fg); margin: 0 0 8px; white-space: normal; }
+.task-deliver .check input { width: auto; accent-color: var(--accent-strong); }
+.task-deliver-fields { display: flex; flex-wrap: wrap; gap: 8px; }
+.task-deliver-fields select { width: auto; min-width: 150px; }
+.task-deliver-fields input { flex: 1; min-width: 200px; }
+.task-deliver-fields :disabled { opacity: 0.45; }
 #task-form { overflow-y: auto; }
 #task-form > .form-grid { padding: 12px 14px; }
 #task-form .btn-row.task-actions { padding: 0 14px 14px; margin-top: 0; }
