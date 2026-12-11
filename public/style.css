@@ -1380,3 +1380,39 @@ table.audit tbody tr:hover { background: var(--hover); }
 .btn-ghost.danger-ghost { margin-left: auto; color: var(--fg-faint); }
 .btn-ghost.danger-ghost:hover { color: var(--ko); background: var(--ko-soft); }
 .project-card:hover .project-card-title strong { color: var(--accent-fg); }
+
+/* ======================================================================
+   v9 §48.7 — vues Appairage / Mémoire / Analytics + compléments Tâches,
+   Skills et catégorie Réglages « v9 » (surcouche 100 % additive, thème existant)
+   ====================================================================== */
+.pair-code { font-family: var(--mono); letter-spacing: 0.08em; }
+.pair-code::before { content: ""; }
+
+/* onglets de la vue Mémoire (même langage visuel que .project-tabs) */
+.mem-tabs { display: flex; gap: 2px; padding: 3px; margin: 14px 0 12px; width: fit-content; border-radius: var(--r); background: var(--inset); border: 1px solid var(--line); flex-wrap: wrap; }
+.mem-tabs button { background: transparent; border: none; padding: 7px 16px; border-radius: 7px; font-size: 13px; color: var(--fg-faint); cursor: pointer; }
+.mem-tabs button:hover { color: var(--fg); }
+.mem-tabs button.active { color: var(--fg); background: var(--surface); box-shadow: var(--shadow-sm), 0 0 0 1px var(--line); font-weight: 600; }
+#mem-content { width: 100%; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
+.mem-toolbar { margin-top: 0; } /* .btn-row a un margin-top par défaut, inutile dans le form-grid */
+
+/* vue Analytics : cartes de totaux */
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; margin-bottom: 22px; }
+.stat { border: 1px solid var(--line); border-radius: var(--r); background: var(--raised); padding: 10px 12px; }
+.stat-k { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--fg-faint); }
+.stat-v { font-size: 18px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+#ana-days-table { margin-bottom: 22px; }
+#ana-days-table td:nth-child(n+4) { font-variant-numeric: tabular-nums; }
+
+/* historique des exécutions cron (vue Tâches) */
+.task-execs { margin-top: 10px; }
+.task-execs table.audit td { white-space: normal; }
+.task-execs table.audit td:nth-child(4) { font-family: var(--mono); }
+
+/* versions de skills (vue Agents) */
+.skill-versions { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.version-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--inset); }
+.version-row .btn-mini { margin-left: auto; }
+
+/* panneau marketplace skills (champ source + catalogue) */
+#skill-install-source, #skill-catalog-q { flex: 1; min-width: 220px; }
