@@ -1761,3 +1761,189 @@ ul.kanban-history li { font-family: var(--mono); font-size: 11px; color: var(--f
   }
   .settings-nav button { width: auto; }
 }
+
+/* ======================================================================
+ * §44 — peau « aurora v2 » (branche v8/ui-redesign)
+ * Pur surcouche CSS : aucun id/classe renommé (contrat §8), les règles
+ * ci-dessous ont la même spécificité que les règles d'origine et les
+ * surchargent simplement (elles arrivent après). Tokens redéfinis dans un
+ * second :root.
+ * ====================================================================== */
+:root {
+  --bg: #0c1017;
+  --bg-soft: #121826;
+  --bg-panel: #171f2e;
+  --bg-inset: #090d14;
+  --border: #28324a;
+  --border-soft: #1e2739;
+  --fg: #eef2fa;
+  --fg-dim: #a8b3cb;
+  --fg-faint: #6a7590;
+  --accent: #ff9a52;
+  --accent-strong: #ff8a3d;
+  --accent-soft: rgba(255, 138, 61, 0.14);
+  --accent-border: rgba(255, 138, 61, 0.45);
+  --glow: rgba(255, 138, 61, 0.35);
+  --radius: 10px;
+  --radius-lg: 18px;
+  --chat-w: 780px;
+  --shadow-lg: 0 24px 70px rgba(0, 0, 0, 0.55);
+  --shadow-sm: 0 6px 18px rgba(0, 0, 0, 0.35);
+  --ring: 0 0 0 3px rgba(255, 154, 82, 0.22);
+  color-scheme: dark;
+}
+
+/* fond : halo chaud très discret en haut, comme une aurore */
+body {
+  background:
+    radial-gradient(1100px 420px at 70% -180px, rgba(255, 130, 5, 0.10), transparent 60%),
+    radial-gradient(900px 380px at 8% -160px, rgba(90, 120, 255, 0.07), transparent 60%),
+    var(--bg);
+}
+::selection { background: rgba(255, 154, 82, 0.35); }
+
+/* scrollbars fines et discrètes */
+* { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+*::-webkit-scrollbar { width: 9px; height: 9px; }
+*::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+*::-webkit-scrollbar-thumb:hover { background: var(--fg-faint); background-clip: content-box; }
+*::-webkit-scrollbar-track { background: transparent; }
+
+/* focus visible partout (accessibilité) */
+:focus-visible { outline: none; box-shadow: var(--ring); border-radius: 8px; }
+
+/* ---------- topbar : verre dépoli ---------- */
+#topbar {
+  background: rgba(13, 17, 24, 0.72);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border-soft);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+#nav a {
+  border-radius: 999px;
+  padding: 7px 13px;
+  color: var(--fg-dim);
+  font-weight: 600;
+  transition: background 0.15s, color 0.15s;
+}
+#nav a:hover { background: rgba(255, 255, 255, 0.06); color: var(--fg); }
+#nav a.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.brand-word { letter-spacing: 0.04em; }
+
+/* ---------- boutons ---------- */
+button {
+  border-radius: 10px;
+  font-weight: 600;
+  transition: transform 0.12s, box-shadow 0.15s, background 0.15s, border-color 0.15s, filter 0.15s;
+}
+button:not(:disabled):active { transform: translateY(1px) scale(0.99); }
+button.primary {
+  background: var(--grad-btn);
+  border: 0;
+  color: var(--on-accent);
+  box-shadow: 0 6px 22px rgba(225, 80, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+button.primary:hover { filter: brightness(1.08); box-shadow: 0 10px 30px rgba(225, 80, 0, 0.45), inset 0 1px 0 rgba(255,255,255,0.35); }
+button.danger { border-radius: 10px; }
+.btn-mini { border-radius: 8px; }
+.icon-btn { border-radius: 10px; }
+.icon-btn:hover { background: var(--accent-soft); color: var(--accent); }
+
+/* ---------- champs ---------- */
+input, select, textarea {
+  border-radius: 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-soft);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:hover, select:hover, textarea:hover { border-color: var(--border); }
+input:focus, select:focus, textarea:focus { border-color: var(--accent-border); box-shadow: var(--ring); }
+
+/* ---------- panneaux / cartes ---------- */
+.panel, .card {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-soft);
+  background: linear-gradient(180deg, rgba(255,255,255,0.025), transparent 40%), var(--bg-panel);
+  box-shadow: var(--shadow-sm);
+}
+.card { transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s; }
+.card:hover { border-color: var(--border); box-shadow: var(--shadow-sm); }
+
+/* ---------- sidebar ---------- */
+#sidebar { background: rgba(15, 20, 30, 0.6); border-right: 1px solid var(--border-soft); }
+.session-item, .side-list button {
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: background 0.12s, border-color 0.12s;
+}
+.session-item:hover { background: rgba(255, 255, 255, 0.045); }
+.session-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.side-title { letter-spacing: 0.09em; }
+
+/* ---------- badges ---------- */
+.badge { border-radius: 999px; font-weight: 600; }
+
+/* ---------- chat ---------- */
+#chat-log { scroll-behavior: smooth; }
+.msg { margin: 14px 0; }
+.msg.user .msg-body {
+  background: var(--grad);
+  color: var(--on-accent);
+  border-radius: 18px 18px 5px 18px;
+  box-shadow: 0 8px 24px rgba(225, 60, 0, 0.25);
+  font-weight: 500;
+}
+.msg.assistant .msg-body, .msg:not(.user) .msg-body {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-radius: 5px 18px 18px 18px;
+}
+.msg-head .role { font-weight: 700; }
+.thought-line, .thought-block { border-radius: 10px; }
+.code-block, pre, code { border-radius: 8px; }
+
+/* composer flottant */
+.composer-pill {
+  border-radius: 20px;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+  background: var(--bg-panel);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.composer-pill:focus-within { border-color: var(--accent-border); box-shadow: var(--shadow-lg), var(--ring); }
+.send-btn { border-radius: 14px; }
+
+/* ---------- login ---------- */
+#login-view { background: radial-gradient(900px 500px at 50% -10%, rgba(255,130,5,0.12), transparent 60%), var(--bg); }
+.login-box { border-radius: var(--radius-lg); border: 1px solid var(--border-soft); box-shadow: var(--shadow-lg); background: var(--bg-panel); }
+
+/* ---------- réglages flottants (§42) ---------- */
+.settings-float { border-radius: 20px; box-shadow: var(--shadow-lg); }
+.settings-nav button { border-radius: 12px; }
+
+/* ---------- kanban ---------- */
+.kanban-col { border-radius: var(--radius-lg); }
+.kanban-card { border-radius: 12px; transition: transform 0.12s, box-shadow 0.15s, border-color 0.15s; }
+.kanban-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-sm); border-color: var(--border); }
+
+/* ---------- tableaux (audit) ---------- */
+table { border-radius: var(--radius-lg); overflow: hidden; }
+thead th { background: var(--bg-soft); }
+
+/* ---------- modales ---------- */
+#project-modal-card, #agent-modal-card, .kanban-modal-card, #kanban-board-modal-card, #kanban-task-modal-card, #kanban-view-modal-card, #subagent-modal-card {
+  border-radius: 20px;
+  box-shadow: var(--shadow-lg);
+}
+
+/* petites animations d'apparition */
+.view:not([hidden]) { animation: viewin 0.16s ease-out; }
+@keyframes viewin { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }

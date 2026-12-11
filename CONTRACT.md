@@ -1509,3 +1509,20 @@ Rapport d'audit : 0 CRITIQUE, 3 HAUTE, 14 MOYENNE, 19 BASSE. Corrections intégr
   400), B10 (meta sans homeDir), M10 (export CLI 0600), M11 (http non-loopback → exit 2).
 - Les 2 tests préexistants volontairement ajustés : sync `file://` (M2) et webhook WhatsApp
   (B5 : enable avant handshake).
+
+## 44. Addendum v8 §44 — Refonte visuelle « aurora v2 » + zéro emoji (branche v8/ui-redesign)
+
+- **Zéro emoji dans `public/`** : tous les pictographes remplacés par des symboles monochromes
+  (＋ attach, ⇩ import, ▦ dossier, ✚ outil, ◌ reasoning, ○/◉ user/assistant, ❏ doc, ≣ fichiers,
+  ◍ web, ⊙ recherche, ⇄ MCP, ▨ image). Test de garde : regex pictographes sur index.html/app.js/
+  style.css → aucun hit.
+- **Peau « aurora v2 »** : surcouche 100 % CSS ajoutée en fin de `style.css` (aucun id/classe
+  renommé, contrat §8 intact) — tokens redéfinis (fond #0c1017 + halos aurora, rayons 10/18 px,
+  ombres, anneau de focus), topbar en verre dépoli, nav en pilules avec actif ceinturé, boutons
+  primaires en dégradé Mistral avec ombre portée chaude + effet d'enfoncement au clic, champs avec
+  focus ring, panneaux/cartes en cartes élevées, sidebar avec item actif ceinturé, bulles chat
+  asymétriques (user en dégradé, assistant en panneau), composer flottant avec focus-within,
+  scrollbars fines, `color-scheme: dark`, `::selection` accentuée, modales 20 px, petites
+  animations d'apparition des vues.
+- Vérification : suite complète → **79 tests, 0 fail** (test de garde §44 inclus : aucun emoji,
+  peau présente, toujours UN SEUL `innerHTML` dans app.js).
