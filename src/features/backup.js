@@ -1,0 +1,334 @@
+/**
+ * src/features/backup.js — Backup / restore façon Hermes (« hermes backup »), auto-chargée.
+ *
+ * - GET  /api/backup/export   → pièce jointe JSON `vibecodeweb-backup-<date>.json` :
+ *     { format:'vibecodeweb-backup', version:1, exportedAt, appVersion,
+ *       data: { sessions, teams, projects, settings, tools, cron, kanban, gateway },  // data/*.json parsés
+ *       profiles: [{ name, files:{ 'profile.toml': '…', 'SOUL.md': '…', 'memory/MEMORY.md': '…', … } }],
+ *       skills:   [{ name, scope, files:{ 'SKILL.md': '…' } }],       // ~/.vibe/skills + ~/.agents/skills
+ *       vibeAgents: [{ name, content }] }                              // ~/.vibe/agents/*.toml
+ *   AUCUN secret n'est exporté (les tokens restent dans l'env ; gateway.json ne contient que
+ *   enabled/cursors/chats).
+ * - POST /api/backup/restore  body = bundle → valide strictement, réécrit les fichiers data/*.json
+ *   (atomique 0600), les profils (<homeDir>/profiles/<name>/…), les skills et les agents vibe
+ *   (realpath + contrôle de préfixe), upsert le store en mémoire (sessions/teams/projects/settings)
+ *   → 200 { ok, restored:{…}, restartRequired:true } (les stores features cron/gateway/tools
+ *   rechargeant au boot, un redémarrage est conseillé — documenté).
+ *
+ * Sécurité : bundle ≤ 1 MiB (cap httpd), format vérifié, ids RE_ID, segments de chemins validés
+ * (pas de « .. »), realpath + préfixe avant chaque écriture, fichiers écrits en 0600 atomique,
+ * plafonds (50 profils, 100 fichiers/profil, 200 ko/fichier, 1000 sessions, 200 skills, 100 agents),
+ * audit avec compteurs uniquement (jamais de contenu).
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir, vibeHome } from './mcp.js';
+
+const FORMAT = 'vibecodeweb-backup';
+const BUNDLE_VERSION = 1;
+const MAX = {
+  profiles: 50,
+  profileFiles: 100,
+  fileContent: 200_000,
+  sessions: 1000,
+  teams: 500,
+  projects: 500,
+  skills: 200,
+  agents: 100,
+};
+const RE_SEGMENT = /^[A-Za-z0-9_.-]{1,80}$/;
+const DATA_FILES = ['sessions.json', 'teams.json', 'projects.json', 'settings.json', 'tools.json', 'cron.json', 'kanban.json', 'gateway.json'];
+
+/* ================= helpers ================= */
+
+function readJsonSafe(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeAtomic0600(file, content) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${randomUUID()}`;
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, file);
+    fs.chmodSync(file, 0o600);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw new HttpError(500, 'internal', `écriture ${path.basename(file)} impossible: ${String(e.message).slice(0, 120)}`);
+  }
+}
+
+// chemin relatif sûr sous une racine (realpath + préfixe)
+function safeJoin(root, rel) {
+  if (typeof rel !== 'string' || !rel.trim()) throw new HttpError(400, 'bad_request', 'chemin relatif requis');
+  if (rel.includes('\\') || rel.includes('\0') || rel.startsWith('/') || path.isAbsolute(rel)) {
+    throw new HttpError(400, 'bad_request', 'chemin invalide (relatif attendu)');
+  }
+  const segments = rel.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || !RE_SEGMENT.test(seg)) {
+      throw new HttpError(400, 'bad_request', `segment invalide dans « ${rel.slice(0, 80)} »`);
+    }
+  }
+  const abs = path.join(root, ...segments);
+  // les segments sont validés (pas de « .. »/absolu) : on crée le parent puis on vérifie le realpath
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const parentReal = fs.realpathSync(path.dirname(abs));
+  if (parentReal !== root && !parentReal.startsWith(root + path.sep)) {
+    throw new HttpError(403, 'forbidden', 'chemin hors de la racine autorisée');
+  }
+  return abs;
+}
+
+function walkFiles(dir, prefix, depth, out, cap) {
+  if (depth > 3 || Object.keys(out).length >= cap) return;
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    if (e.name.startsWith('.')) continue;
+    const rel = prefix ? `${prefix}/${e.name}` : e.name;
+    if (e.isDirectory()) walkFiles(path.join(dir, e.name), rel, depth + 1, out, cap);
+    else if (e.isFile()) {
+      try {
+        const st = fs.statSync(path.join(dir, e.name));
+        if (st.size > MAX.fileContent) continue;
+        out[rel] = fs.readFileSync(path.join(dir, e.name), 'utf8');
+      } catch { /* ignore */ }
+    }
+  }
+}
+
+function listProfiles(ctx) {
+  const root = path.join(ctx.config.homeDir, 'profiles');
+  const out = [];
+  let subs = [];
+  try { subs = fs.readdirSync(root); } catch { return out; }
+  for (const name of subs.sort()) {
+    if (!RE_ID.test(name)) continue;
+    const dir = path.join(root, name);
+    try { if (!fs.statSync(dir).isDirectory()) continue; } catch { continue; }
+    const files = {};
+    walkFiles(dir, '', 0, files, MAX.profileFiles);
+    if (Object.keys(files).length) out.push({ name, files });
+    if (out.length >= MAX.profiles) break;
+  }
+  return out;
+}
+
+function listSkills(ctx) {
+  const home = vibeHome();
+  const bases = [
+    { base: path.join(home, '.vibe', 'skills'), scope: '~/.vibe/skills' },
+    { base: path.join(home, '.agents', 'skills'), scope: '~/.agents/skills' },
+  ];
+  const out = [];
+  for (const { base, scope } of bases) {
+    let subs = [];
+    try { subs = fs.readdirSync(base); } catch { continue; }
+    for (const name of subs.sort()) {
+      if (!RE_ID.test(name)) continue;
+      const dir = path.join(base, name);
+      try { if (!fs.statSync(dir).isDirectory()) continue; } catch { continue; }
+      const files = {};
+      walkFiles(dir, '', 0, files, 20);
+      if (files['SKILL.md']) out.push({ name, scope, files });
+      if (out.length >= MAX.skills) return out;
+    }
+  }
+  return out;
+}
+
+function listVibeAgents(ctx) {
+  const dir = path.join(vibeHome(), '.vibe', 'agents');
+  const out = [];
+  let entries = [];
+  try { entries = fs.readdirSync(dir); } catch { return out; }
+  for (const name of entries.sort()) {
+    if (!RE_ID.test(name) || !name.endsWith('.toml')) continue;
+    try {
+      const st = fs.statSync(path.join(dir, name));
+      if (st.size > MAX.fileContent) continue;
+      out.push({ name: name.slice(0, -5), content: fs.readFileSync(path.join(dir, name), 'utf8') });
+      if (out.length >= MAX.agents) break;
+    } catch { /* ignore */ }
+  }
+  return out;
+}
+
+function buildBundle(ctx) {
+  const dir = dataDir(ctx);
+  const data = {};
+  for (const f of DATA_FILES) {
+    const parsed = readJsonSafe(path.join(dir, f));
+    if (parsed !== null) data[f.replace(/\.json$/, '')] = parsed;
+  }
+  let appVersion = '';
+  try {
+    appVersion = JSON.parse(fs.readFileSync(path.join(ctx.config.projectRoot, 'package.json'), 'utf8')).version || '';
+  } catch { /* ignore */ }
+  return {
+    format: FORMAT,
+    version: BUNDLE_VERSION,
+    exportedAt: new Date().toISOString(),
+    appVersion,
+    data,
+    profiles: listProfiles(ctx),
+    skills: listSkills(ctx),
+    vibeAgents: listVibeAgents(ctx),
+  };
+}
+
+/* ================= validation / restore ================= */
+
+function validateBundle(b) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'bad_request', 'bundle objet requis');
+  if (b.format !== FORMAT) throw new HttpError(400, 'bad_request', `format invalide (attendu "${FORMAT}")`);
+  if (!Number.isInteger(b.version) || b.version > BUNDLE_VERSION) throw new HttpError(400, 'bad_request', 'version de bundle non supportée');
+  const out = { data: {}, profiles: [], skills: [], vibeAgents: [] };
+  if (b.data !== undefined) {
+    if (typeof b.data !== 'object' || !b.data || Array.isArray(b.data)) throw new HttpError(400, 'bad_request', 'data doit être un objet');
+    for (const key of ['sessions', 'teams', 'projects']) {
+      const v = b.data[key];
+      if (v === undefined) continue;
+      const arr = Array.isArray(v) ? v : v && Array.isArray(v[key]) ? v[key] : null;
+      if (!arr) throw new HttpError(400, 'bad_request', `data.${key} doit être un tableau`);
+      if (arr.length > MAX[key === 'sessions' ? 'sessions' : key]) throw new HttpError(400, 'bad_request', `trop d'éléments dans data.${key}`);
+      for (const item of arr) {
+        if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.id !== 'string' || !RE_ID.test(item.id)) {
+          throw new HttpError(400, 'bad_request', `data.${key}: chaque élément doit avoir un id valide`);
+        }
+      }
+      out.data[key] = arr;
+    }
+    for (const key of ['settings', 'tools', 'cron', 'kanban', 'gateway']) {
+      if (b.data[key] === undefined) continue;
+      if (typeof b.data[key] !== 'object' || !b.data[key] || Array.isArray(b.data[key])) {
+        throw new HttpError(400, 'bad_request', `data.${key} doit être un objet`);
+      }
+      out.data[key] = b.data[key];
+    }
+  }
+  if (b.profiles !== undefined) {
+    if (!Array.isArray(b.profiles) || b.profiles.length > MAX.profiles) throw new HttpError(400, 'bad_request', 'profiles invalide');
+    for (const p of b.profiles) {
+      if (!p || typeof p !== 'object' || typeof p.name !== 'string' || !RE_ID.test(p.name)) throw new HttpError(400, 'bad_request', 'profil sans name valide');
+      if (typeof p.files !== 'object' || !p.files || Array.isArray(p.files)) throw new HttpError(400, 'bad_request', `profil ${p.name}: files objet requis`);
+      if (Object.keys(p.files).length > MAX.profileFiles) throw new HttpError(400, 'bad_request', `profil ${p.name}: trop de fichiers`);
+      for (const [rel, content] of Object.entries(p.files)) {
+        if (typeof content !== 'string' || content.length > MAX.fileContent) throw new HttpError(400, 'bad_request', `profil ${p.name}: fichier « ${rel.slice(0, 60)} » invalide`);
+      }
+      out.profiles.push(p);
+    }
+  }
+  if (b.skills !== undefined) {
+    if (!Array.isArray(b.skills) || b.skills.length > MAX.skills) throw new HttpError(400, 'bad_request', 'skills invalide');
+    for (const s of b.skills) {
+      if (!s || typeof s !== 'object' || typeof s.name !== 'string' || !RE_ID.test(s.name) || typeof s.files !== 'object' || !s.files) {
+        throw new HttpError(400, 'bad_request', 'skill invalide');
+      }
+      out.skills.push(s);
+    }
+  }
+  if (b.vibeAgents !== undefined) {
+    if (!Array.isArray(b.vibeAgents) || b.vibeAgents.length > MAX.agents) throw new HttpError(400, 'bad_request', 'vibeAgents invalide');
+    for (const a of b.vibeAgents) {
+      if (!a || typeof a !== 'object' || typeof a.name !== 'string' || !RE_ID.test(a.name) || typeof a.content !== 'string' || a.content.length > MAX.fileContent) {
+        throw new HttpError(400, 'bad_request', 'agent vibe invalide');
+      }
+      out.vibeAgents.push(a);
+    }
+  }
+  return out;
+}
+
+/* ================= register ================= */
+
+export function register(ctx) {
+  // GET /api/backup/export → pièce jointe JSON
+  ctx.app.get('/api/backup/export', wrap(ctx, 'GET', '/api/backup/export', async (c) => {
+    const bundle = buildBundle(ctx);
+    const sessions = bundle.data.sessions ? (Array.isArray(bundle.data.sessions) ? bundle.data.sessions : bundle.data.sessions.sessions || []).length : 0;
+    auditCall(ctx, c.ip, 'backup.export', '-', `sessions:${sessions},profiles:${bundle.profiles.length},skills:${bundle.skills.length}`);
+    const date = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    c.res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="vibecodeweb-backup-${date}.json"`,
+    });
+    c.res.end(JSON.stringify(bundle, null, 2));
+  }));
+
+  // POST /api/backup/restore — réécrit les fichiers (atomique 0600) + upsert le store en mémoire
+  ctx.app.post('/api/backup/restore', wrap(ctx, 'POST', '/api/backup/restore', async (c) => {
+    const v = validateBundle(c.body);
+    const dir = dataDir(ctx);
+    const restored = { dataFiles: 0, sessions: 0, teams: 0, projects: 0, profiles: 0, skills: 0, vibeAgents: 0 };
+
+    // fichiers data/*.json
+    const fileFor = { sessions: 'sessions.json', teams: 'teams.json', projects: 'projects.json', settings: 'settings.json', tools: 'tools.json', cron: 'cron.json', kanban: 'kanban.json', gateway: 'gateway.json' };
+    for (const [key, file] of Object.entries(fileFor)) {
+      if (v.data[key] === undefined) continue;
+      writeAtomic0600(path.join(dir, file), JSON.stringify(v.data[key], null, 2));
+      restored.dataFiles++;
+    }
+    // upsert en mémoire pour que l'UI voie immédiatement sessions/teams/projects/settings
+    if (v.data.sessions) for (const s of v.data.sessions) { ctx.store.saveSession(s); restored.sessions++; }
+    if (v.data.teams) for (const t of v.data.teams) { ctx.store.saveTeam(t); restored.teams++; }
+    if (v.data.projects) for (const p of v.data.projects) { ctx.store.saveProject(p); restored.projects++; }
+    if (v.data.settings) ctx.store.saveSettings(v.data.settings);
+
+    // profils <homeDir>/profiles/<name>/…
+    if (v.profiles.length) {
+      const profilesDir = path.join(ctx.config.homeDir, 'profiles');
+      fs.mkdirSync(profilesDir, { recursive: true });
+      const root = fs.realpathSync(profilesDir);
+      for (const p of v.profiles) {
+        for (const [rel, content] of Object.entries(p.files)) {
+          // concaténation volontaire (pas path.join) : safeJoin doit voir les « .. » pour les rejeter
+          const abs = safeJoin(root, `${p.name}/${rel}`);
+          writeAtomic0600(abs, content);
+        }
+        restored.profiles++;
+      }
+    }
+    // skills ~/.vibe/skills/<name>/… (scope ~/.agents/skills ignoré en restore : lecture seule)
+    if (v.skills.length) {
+      const skillsDir = path.join(vibeHome(), '.vibe', 'skills');
+      fs.mkdirSync(skillsDir, { recursive: true });
+      const root = fs.realpathSync(skillsDir);
+      for (const s of v.skills) {
+        for (const [rel, content] of Object.entries(s.files)) {
+          const abs = safeJoin(root, `${s.name}/${rel}`);
+          writeAtomic0600(abs, content);
+        }
+        restored.skills++;
+      }
+    }
+    // agents vibe ~/.vibe/agents/<name>.toml
+    if (v.vibeAgents.length) {
+      const agentsDir = path.join(vibeHome(), '.vibe', 'agents');
+      fs.mkdirSync(agentsDir, { recursive: true });
+      const root = fs.realpathSync(agentsDir);
+      for (const a of v.vibeAgents) {
+        writeAtomic0600(path.join(root, `${a.name}.toml`), a.content);
+        restored.vibeAgents++;
+      }
+    }
+
+    auditCall(ctx, c.ip, 'backup.restore', '-', JSON.stringify(restored));
+    sendJson(c.res, 200, {
+      ok: true,
+      restored,
+      // les stores des features cron/gateway/tools ne se rechargent qu'au boot :
+      // un redémarrage du serveur est conseillé pour prendre tout le bundle en compte
+      restartRequired: true,
+    });
+  }));
+}

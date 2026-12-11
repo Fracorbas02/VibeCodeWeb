@@ -186,12 +186,63 @@ async function api(method, p, body, { auth = true, xw = true } = {}) {
   return { status: r.status, json, text, headers: r.headers };
 }
 
+let fakeVibe;
+
+function serverEnv() {
+  return {
+    PATH: process.env.PATH || '/usr/bin:/bin',
+    HOME: base,
+    VIBE_HOME: vibeHomeDir,
+    VIBECODEWEB_TOKEN: TOKEN,
+    VIBECODEWEB_DATA_DIR: path.join(base, 'data'),
+    VIBECODEWEB_HOME_DIR: path.join(base, 'home'),
+    VIBECODEWEB_ALLOWED_DIRS: base,
+    VIBECODEWEB_PORT: String(PORT),
+    VIBECODEWEB_HOST: '127.0.0.1',
+    VIBECODEWEB_VIBE_BIN: fakeVibe,
+    VIBECODEWEB_VIBE_MODE: 'headless',
+    TELEGRAM_BOT_TOKEN: TG_TOKEN,
+    VIBECODEWEB_TELEGRAM_API_BASE: `http://127.0.0.1:${tgPort}`,
+    DISCORD_BOT_TOKEN: DC_TOKEN,
+    VIBECODEWEB_DISCORD_API_BASE: `http://127.0.0.1:${dcPort}`,
+    VIBECODEWEB_DISCORD_CHANNELS: DC_CHANNEL,
+    SLACK_BOT_TOKEN: SLACK_TOKEN,
+    VIBECODEWEB_SLACK_API_BASE: `http://127.0.0.1:${slackPort}`,
+    VIBECODEWEB_SLACK_CHANNELS: SLACK_CHANNEL,
+    WHATSAPP_ACCESS_TOKEN: WA_TOKEN,
+    WHATSAPP_PHONE_NUMBER_ID: WA_PHONE_ID,
+    WHATSAPP_VERIFY_TOKEN: WA_VERIFY,
+    WHATSAPP_WEBHOOK_SECRET: WA_SECRET,
+    VIBECODEWEB_WHATSAPP_API_BASE: `http://127.0.0.1:${waPort}`,
+    VIBECODEWEB_GATEWAY_POLL_SEC: '1',
+  };
+}
+
+// (re)démarre le process fils serveur (avec retry si le port est encore pris après un kill)
+async function spawnServer() {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    server = spawn(process.execPath, ['server.js'], { cwd: ROOT, env: serverEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    // sortie du serveur conservée pour le debug des tests
+    const srvLog = fs.createWriteStream(path.join(base, `server-${attempt}.log`));
+    server.stdout.on('data', (d) => srvLog.write(d));
+    server.stderr.on('data', (d) => srvLog.write(d));
+    try {
+      await waitHealth(8000);
+      return;
+    } catch (e) {
+      try { server.kill('SIGKILL'); } catch { /* ignore */ }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  throw new Error('reboot du serveur de test impossible');
+}
+
 test.before(async () => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'vcw-api-v8-'));
   vibeHomeDir = path.join(base, 'vibehome');
   fs.mkdirSync(vibeHomeDir, { recursive: true });
   // faux binaire vibe headless : émet UNE entry assistant qui fait écho au prompt (-p), exit 0
-  const fakeVibe = path.join(base, 'fake-vibe');
+  fakeVibe = path.join(base, 'fake-vibe');
   fs.writeFileSync(
     fakeVibe,
     '#!/usr/bin/node\n' +
@@ -213,42 +264,7 @@ test.before(async () => {
   // mock de l'API Graph WhatsApp (POST /<phoneId>/messages)
   waServer = await startWaMock();
   waPort = waServer.address().port;
-  server = spawn(process.execPath, ['server.js'], {
-    cwd: ROOT,
-    env: {
-      PATH: process.env.PATH || '/usr/bin:/bin',
-      HOME: base,
-      VIBE_HOME: vibeHomeDir,
-      VIBECODEWEB_TOKEN: TOKEN,
-      VIBECODEWEB_DATA_DIR: path.join(base, 'data'),
-      VIBECODEWEB_HOME_DIR: path.join(base, 'home'),
-      VIBECODEWEB_ALLOWED_DIRS: base,
-      VIBECODEWEB_PORT: String(PORT),
-      VIBECODEWEB_HOST: '127.0.0.1',
-      VIBECODEWEB_VIBE_BIN: fakeVibe,
-      VIBECODEWEB_VIBE_MODE: 'headless',
-      TELEGRAM_BOT_TOKEN: TG_TOKEN,
-      VIBECODEWEB_TELEGRAM_API_BASE: `http://127.0.0.1:${tgPort}`,
-      DISCORD_BOT_TOKEN: DC_TOKEN,
-      VIBECODEWEB_DISCORD_API_BASE: `http://127.0.0.1:${dcPort}`,
-      VIBECODEWEB_DISCORD_CHANNELS: DC_CHANNEL,
-      SLACK_BOT_TOKEN: SLACK_TOKEN,
-      VIBECODEWEB_SLACK_API_BASE: `http://127.0.0.1:${slackPort}`,
-      VIBECODEWEB_SLACK_CHANNELS: SLACK_CHANNEL,
-      WHATSAPP_ACCESS_TOKEN: WA_TOKEN,
-      WHATSAPP_PHONE_NUMBER_ID: WA_PHONE_ID,
-      WHATSAPP_VERIFY_TOKEN: WA_VERIFY,
-      WHATSAPP_WEBHOOK_SECRET: WA_SECRET,
-      VIBECODEWEB_WHATSAPP_API_BASE: `http://127.0.0.1:${waPort}`,
-      VIBECODEWEB_GATEWAY_POLL_SEC: '1',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  // sortie du serveur conservée pour le debug des tests
-  const srvLog = fs.createWriteStream(path.join(base, 'server.log'));
-  server.stdout.on('data', (d) => srvLog.write(d));
-  server.stderr.on('data', (d) => srvLog.write(d));
-  await waitHealth();
+  await spawnServer();
 });
 
 test.after(() => {
@@ -927,4 +943,67 @@ test('gateway WhatsApp : handshake webhook + POST webhook → run vibe → Graph
   assert.equal(on.status, 200);
   assert.equal(on.json.whatsapp.enabled, true);
   assert.equal((await api('DELETE', `/api/gateway/whatsapp/chats/${WA_USER}`)).status, 200);
+});
+
+/* ---------- v8 §23 : backup / restore ---------- */
+
+test('backup : export (bundle sans secrets) → wipe data → restore → reboot → sessions/cron/kanban/skills retrouvés', async () => {
+  // données de départ
+  assert.equal((await api('POST', '/api/sessions', { title: 'backup-test' })).status, 201);
+  await api('POST', '/api/cron', { name: 'backup-job', prompt: 'p', schedule: { kind: 'interval', everySec: 3600 } });
+  await api('POST', '/api/kanban/tasks', { title: 'tâche backup' });
+  await api('POST', '/api/skills', { name: 'backup-skill', content: '# B\n' });
+
+  // export
+  const ex = await api('GET', '/api/backup/export');
+  assert.equal(ex.status, 200);
+  assert.match(ex.headers.get('content-disposition') || '', /vibecodeweb-backup-.*\.json/);
+  const bundle = JSON.parse(ex.text);
+  assert.equal(bundle.format, 'vibecodeweb-backup');
+  const sessArr = Array.isArray(bundle.data.sessions) ? bundle.data.sessions : bundle.data.sessions.sessions;
+  assert.ok(sessArr.some((x) => x.title === 'backup-test'));
+  assert.ok(bundle.data.cron.jobs.some((j) => j.name === 'backup-job'));
+  assert.ok(bundle.data.kanban.tasks.some((t) => t.title === 'tâche backup'));
+  assert.ok(bundle.skills.some((x) => x.name === 'backup-skill'));
+  // AUCUN secret dans le bundle exporté
+  for (const secret of [TOKEN, TG_TOKEN, DC_TOKEN, SLACK_TOKEN, WA_TOKEN, WA_VERIFY, WA_SECRET]) {
+    assert.ok(!ex.text.includes(secret), 'le bundle ne doit contenir aucun secret');
+  }
+
+  // wipe du data dir + skills, puis reboot à vide
+  server.kill('SIGTERM');
+  await new Promise((r) => setTimeout(r, 400));
+  fs.rmSync(path.join(base, 'data'), { recursive: true, force: true });
+  fs.rmSync(path.join(vibeHomeDir, '.vibe', 'skills'), { recursive: true, force: true });
+  await spawnServer();
+  assert.equal((await api('GET', '/api/sessions')).json.sessions.length, 0);
+  assert.equal((await api('GET', '/api/skills')).json.skills.length, 0);
+
+  // restore du bundle
+  const rs = await api('POST', '/api/backup/restore', bundle);
+  assert.equal(rs.status, 200);
+  assert.equal(rs.json.ok, true);
+  assert.equal(rs.json.restartRequired, true);
+  assert.ok(rs.json.restored.sessions >= 1);
+  assert.ok(rs.json.restored.skills >= 1);
+
+  // reboot → tout est rechargé depuis les fichiers restaurés
+  server.kill('SIGTERM');
+  await new Promise((r) => setTimeout(r, 400));
+  await spawnServer();
+  assert.ok((await api('GET', '/api/sessions')).json.sessions.some((x) => x.title === 'backup-test'));
+  assert.ok((await api('GET', '/api/cron')).json.jobs.some((j) => j.name === 'backup-job'));
+  assert.ok((await api('GET', '/api/kanban/tasks')).json.tasks.some((t) => t.title === 'tâche backup'));
+  assert.ok((await api('GET', '/api/skills')).json.skills.some((x) => x.name === 'backup-skill'));
+
+  // restores invalides → 400
+  assert.equal((await api('POST', '/api/backup/restore', { format: 'nope' })).status, 400);
+  assert.equal(
+    (await api('POST', '/api/backup/restore', { format: 'vibecodeweb-backup', version: 1, profiles: [{ name: '../evil', files: { x: 'y' } }] })).status,
+    400
+  );
+  assert.equal(
+    (await api('POST', '/api/backup/restore', { format: 'vibecodeweb-backup', version: 1, profiles: [{ name: 'ok', files: { '../escape': 'y' } }] })).status,
+    400
+  );
 });
