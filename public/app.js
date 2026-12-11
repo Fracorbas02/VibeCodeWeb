@@ -580,7 +580,7 @@ function renderSessionList() {
     const btn = el('button', 'session-item' + (s.id === state.currentSessionId ? ' active' : ''));
     btn.type = 'button';
     btn.dataset.id = s.id;
-    btn.appendChild(el('span', 's-title', (s.pinned ? '★ ' : '') + (s.title || 'Session sans titre'))); // §37 (étoile monochrome)
+    btn.appendChild(el('span', 's-title', (s.pinned ? '◆ ' : '') + (s.title || 'Session sans titre'))); // §37 (étoile monochrome)
     const meta = el('span', 's-meta');
     meta.appendChild(el('span', 's-date', fmtRel(s.updatedAt || s.createdAt)));
     if (s.kind === 'mistral') meta.appendChild(el('span', 'badge mistral', 'mistral · ' + (s.mistralAgentId || '')));
@@ -588,7 +588,7 @@ function renderSessionList() {
     btn.appendChild(meta);
     li.appendChild(btn);
     // §37 — épingler/désépingler
-    const pin = el('button', 'del', s.pinned ? '★' : '☆'); // monochrome
+    const pin = el('button', 'del', s.pinned ? '◆' : '◇'); // monochrome
     pin.type = 'button';
     pin.dataset.id = s.id;
     pin.dataset.pin = s.pinned ? '1' : '0';
@@ -881,7 +881,7 @@ function exitProjectMode() {
   renderChatBadges();
 }
 
-// Demande explicite d'ouvrir les réglages d'un projet (badge ▦ du chat) :
+// Demande explicite d'ouvrir les réglages d'un projet (badge ▪ du chat) :
 // consommée une fois par loadTeamsView (qui sinon affiche la liste des projets).
 let pendingProjectDetailId = null;
 function goToProjectSettings(id) {
@@ -1127,7 +1127,7 @@ function renderProjectBar() {
   const bar = byId('project-bar');
   if (!bar) return;
   bar.hidden = !state.projectMode;
-  if (state.projectMode) byId('project-bar-name').textContent = '▦ ' + projectNameOf(state.projectMode);
+  if (state.projectMode) byId('project-bar-name').textContent = '▪ ' + projectNameOf(state.projectMode);
 }
 
 /* badges de la conversation courante (kind, agent, modèle, approbation, workdir) */
@@ -1318,8 +1318,8 @@ function renderSubagentBar() {
 }
 
 function subEntryLine(e) {
-  if (e.type === 'tool') return '✚ ' + (e.name || 'outil') + (e.status ? ' (' + e.status + ')' : '');
-  if (e.type === 'reasoning') return '◌ ' + String(e.text || '').slice(0, 160);
+  if (e.type === 'tool') return '± ' + (e.name || 'outil') + (e.status ? ' (' + e.status + ')' : '');
+  if (e.type === 'reasoning') return '… ' + String(e.text || '').slice(0, 160);
   if (e.type === 'user') return '○ ' + String(e.text || '').slice(0, 160);
   return String(e.text || '').slice(0, 200);
 }
@@ -1397,14 +1397,14 @@ function renderSubagentModal() {
     const wrap = el('div', 'se-wrap ' + kind);
     if (kind === 'assistant' || kind === 'user') {
       // markdown interprété via renderMarkdown (unique innerHTML, texte échappé avant tout)
-      wrap.appendChild(el('div', 'se-label', kind === 'user' ? '○ user' : '◉ assistant'));
+      wrap.appendChild(el('div', 'se-label', kind === 'user' ? '○ user' : '● assistant'));
       const md = el('div', 'md');
       renderMarkdown(md, String(e.text || ''));
       wrap.appendChild(md);
     } else if (kind === 'tool') {
-      wrap.appendChild(el('div', 'se', '✚ ' + (e.name || 'outil') + (e.status ? ' (' + e.status + ')' : '')));
+      wrap.appendChild(el('div', 'se', '± ' + (e.name || 'outil') + (e.status ? ' (' + e.status + ')' : '')));
     } else {
-      wrap.appendChild(el('div', 'se', '◌ ' + String(e.text || '')));
+      wrap.appendChild(el('div', 'se', '… ' + String(e.text || '')));
     }
     frag.appendChild(wrap);
   }
@@ -1824,17 +1824,17 @@ function addDismissed(key) {
 }
 
 function thoughtIcon(e, kind) {
-  if (kind === 'reasoning') return '◌';
-  if (kind === 'tool') return '✚';
-  if (kind === 'other') return '❏';
+  if (kind === 'reasoning') return '…';
+  if (kind === 'tool') return '±';
+  if (kind === 'other') return '□';
   const k = String(((e.detail && (e.detail.kind || e.detail.toolName)) || e.title || '')).toLowerCase();
   if (/bash|shell|cmd|exec|terminal|run/.test(k)) return '❯';
-  if (/file|read|write|edit|fs|path|glob/.test(k)) return '≣';
-  if (/web|http|fetch|url|browse|scrap/.test(k)) return '◍';
-  if (/search|grep|find|lookup/.test(k)) return '⊙';
-  if (/mcp|connector|plugin|tool/.test(k)) return '⇄';
-  if (/git/.test(k)) return '⑂';
-  if (/image|img|vision/.test(k)) return '▨';
+  if (/file|read|write|edit|fs|path|glob/.test(k)) return '≡';
+  if (/web|http|fetch|url|browse|scrap/.test(k)) return '@';
+  if (/search|grep|find|lookup/.test(k)) return '?';
+  if (/mcp|connector|plugin|tool/.test(k)) return '↔';
+  if (/git/.test(k)) return '*';
+  if (/image|img|vision/.test(k)) return '▫';
   return '⚙';
 }
 
@@ -2440,7 +2440,7 @@ function renderProjectSidebar() {
     head.dataset.action = 'toggle-or-open';
     head.title = (p.id === state.projectMode ? 'Replier « ' : 'Ouvrir « ') + p.name + ' » (espace de chat du projet)';
     head.appendChild(el('span', 'fold-chev', isFolded ? '▸' : '▾'));
-    head.appendChild(el('span', 's-title', '▦ ' + p.name));
+    head.appendChild(el('span', 's-title', '▪ ' + p.name));
     head.appendChild(el('span', 's-date', children.length + ' conv.'));
     const nw = el('button', 'folder-new', '+');
     nw.type = 'button';
@@ -3121,7 +3121,7 @@ async function loadTeamsView() {
       pendingTeamId = null;
       if (state.teams.some((t) => t.id === tid)) { await openTeam(tid); return; }
     }
-    // Demande explicite d'ouvrir les réglages d'un projet (badge ▦ du chat) :
+    // Demande explicite d'ouvrir les réglages d'un projet (badge ▪ du chat) :
     if (pendingProjectDetailId) {
       const pid = pendingProjectDetailId;
       pendingProjectDetailId = null;
@@ -4275,11 +4275,11 @@ function renderAudit(entries, containerId) {
 // icônes = symboles monochromes uniquement (pas d'emoji) — choix de l'utilisateur
 const SETTINGS_CATS = [
   { id: 'general', icon: '⌘', label: 'Général' },
-  { id: 'mcp', icon: '⇄', label: 'Connecteurs MCP' },
-  { id: 'gateway', icon: '➤', label: 'Gateway messagerie' },
-  { id: 'backup', icon: '▣', label: 'Sauvegarde' },
-  { id: 'tools', icon: '✚', label: 'Outils personnalisés' },
-  { id: 'server', icon: '▤', label: 'Serveur & audit' },
+  { id: 'mcp', icon: '↔', label: 'Connecteurs MCP' },
+  { id: 'gateway', icon: '→', label: 'Gateway messagerie' },
+  { id: 'backup', icon: '■', label: 'Sauvegarde' },
+  { id: 'tools', icon: '±', label: 'Outils personnalisés' },
+  { id: 'server', icon: '▲', label: 'Serveur & audit' },
 ];
 const SETTINGS_CAT_KEY = 'vcw.settingsCat';
 
@@ -4366,13 +4366,13 @@ const RE_GW_CHAT_ID = {
 const RE_GW_CHAT_ID_FALLBACK = /^[^\s]{1,64}$/; // plateforme future : non vide, sans espace (le serveur revalide)
 const GW_PLATFORM_META = {
   telegram: {
-    label: 'Telegram', icon: '➤', // monochrome
+    label: 'Telegram', icon: '→', // monochrome
     chatIdLabel: 'Chat ID Telegram', chatIdPlaceholder: '-1001234567890',
     chatIdHint: 'entier Telegram attendu, ex. -1001234567890',
     sessionHint: 'id d’une session existante (sinon session « telegram: … » créée)',
   },
   discord: {
-    label: 'Discord', icon: '◉', // monochrome
+    label: 'Discord', icon: '●', // monochrome
     chatIdLabel: 'ID de salon Discord', chatIdPlaceholder: '123456789012345678',
     chatIdHint: 'snowflake Discord attendu (chiffres uniquement), ex. 123456789012345678',
     sessionHint: 'id d’une session existante (sinon session « discord: … » créée)',
@@ -4382,7 +4382,7 @@ const gwPanels = new Map(); // platform → { root, dl, note, btn, list } (sous-
 
 function gwMeta(p) {
   return GW_PLATFORM_META[p] || {
-    label: p.charAt(0).toUpperCase() + p.slice(1), icon: '◍', // monochrome (fallback plateforme)
+    label: p.charAt(0).toUpperCase() + p.slice(1), icon: '@', // monochrome (fallback plateforme)
     chatIdLabel: 'ID de room', chatIdPlaceholder: '…',
     chatIdHint: 'identifiant de room attendu par ' + p,
     sessionHint: 'id d’une session existante (sinon session « ' + p + ': … » créée)',
@@ -5706,7 +5706,7 @@ function renderKanbanBoardSelect() {
   const opts = state.kanbanBoards.map((b) => {
     const c = b.taskCounts || {};
     const counts = (c.todo || 0) + '/' + (c.in_progress || 0) + '/' + (c.blocked || 0) + '/' + (c.done || 0);
-    const proj = b.projectId ? ' · ▦ ' + projectNameOf(b.projectId) : '';
+    const proj = b.projectId ? ' · ▪ ' + projectNameOf(b.projectId) : '';
     return { value: b.id, label: (b.name || b.id) + '  (' + counts + ')' + proj };
   });
   fillSelect(sel, opts, state.kanbanBoardId || '');

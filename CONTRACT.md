@@ -1526,3 +1526,21 @@ Rapport d'audit : 0 CRITIQUE, 3 HAUTE, 14 MOYENNE, 19 BASSE. Corrections intégr
   animations d'apparition des vues.
 - Vérification : suite complète → **79 tests, 0 fail** (test de garde §44 inclus : aucun emoji,
   peau présente, toujours UN SEUL `innerHTML` dans app.js).
+
+### §44 v3 — peau « from scratch » + palette de glyphes sûre (branche v8/ui-redesign)
+
+- **Glyphes « non pris » corrigés** : la machine cible ne embarque que Noto Sans (Latin),
+  Noto Sans Symbols(2), JetBrainsMono NF et Noto CJK — les pictographes avancés
+  (⟳ U+27F3, etc.) s'affichaient en boîtes. Politique : palette de symboles sûrs vérifiée
+  via `fc-list ":charset=XXXX"` (présent dans ≥ 20 polices : flèches 2190-2197/21D0-D4/21E7-E8,
+  formes géométriques 25A0-25CF, coches 2713/2715/2717, 2699, 2318, 2020/2021, 26A0).
+  Remplacements effectués : ＋→`+`, ⇩→`↓`, ▦→`▪`, ✚→`±`, ◌→`…`, ◉→`●`, ❏→`□`, ≣→`≡`,
+  ◍→`@`, ⊙→`?`, ⇄→`↔`, ▨→`▫`, ★→`◆`, ☆→`◇`, ➤→`→`, ⑂→`*`, ▣→`■`, ▤→`▲`, ⟳→`…`.
+- **Peau v3** (fin de `style.css`, surcharge la v2) inspirée Linear/Vercel/Raycast :
+  base `#0a0a0d` + halos radiaux discrets, bordures `rgba(255,255,255,0.06-0.09)`,
+  topbar 56 px floutée, sidebar 280 px façon command-palette (micro-labels capitales),
+  boutons 8 px avec `scale(0.98)` au clic, focus ring accent, bulles chat (user en dégradé
+  Mistral, assistant en texte plein), composer flottant 18 px, colonnes kanban en panneaux,
+  modales 18-20 px, scrollbars 8 px, `color-scheme: dark`. Aucun id/classe renommé.
+- Vérification : accolades CSS équilibrées, `node --check public/app.js` OK,
+  suite complète → **79 tests, 0 fail**.
