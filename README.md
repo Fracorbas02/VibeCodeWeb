@@ -92,9 +92,11 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
 > `vcw_profiles_list` / `vcw_memory_write` (mémoire persistante des profils), et depuis la **v8** :
 > `vcw_skills_list` / `vcw_skills_read` (catalogue des skills `~/.vibe/skills` et
 > `~/.agents/skills`), `vcw_cron_list` (liste des tâches planifiées — **lecture seule**, la gestion
-> cron passe par l'API web `/api/cron`) et depuis la **v8 §19** `vcw_kanban_list` / `vcw_kanban_next` /
+> cron passe par l'API web `/api/cron`), depuis la **v8 §19** `vcw_kanban_list` / `vcw_kanban_next` /
 > `vcw_kanban_add` / `vcw_kanban_claim` / `vcw_kanban_move` / `vcw_kanban_read` (le kanban est piloté
-> **par l'agent lui-même**, en écriture, via `data/kanban.json`).
+> **par l'agent lui-même**, en écriture, via `data/kanban.json`), depuis la **v8 §24**
+> `vcw_delegate` (sous-agent vibe isolé), et depuis la **v8 §25** `vcw_sessions_read` (lire une
+> session) et `vcw_memory_search` (recherche dans la mémoire des profils).
 
 En développement local (sans reverse proxy) : `http://127.0.0.1:8787`.
 En production : `https://vibe.example.com` (voir [docs/DEPLOY.md](docs/DEPLOY.md)).
@@ -219,6 +221,10 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   le résultat du run est envoyé à la room gateway (telegram/discord/slack/whatsapp) à la fin du run ;
   l'agent dispose de l'outil MCP `vcw_delegate {task, agent?, model?, maxTurns?}` pour déléguer une
   sous-tâche à un sous-agent vibe isolé (workdir temporaire) et récupérer sa réponse finale.
+- **Commandes bot gateway (v8 §25)** : `/help`, `/new` (nouvelle conversation), `/stop` (arrête le
+  run en cours), `/status` — sur toutes les plateformes ; plus côté agent les outils MCP
+  `vcw_sessions_read {sessionId, maxEntries?}` (lire une session) et `vcw_memory_search {q}`
+  (recherche plein texte dans la mémoire des profils).
 
 ## Outils personnalisés (v4)
 
