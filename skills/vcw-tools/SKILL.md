@@ -57,3 +57,19 @@ d'équipe. Ils lisent/écrivent directement `data/*.json` et `~/.vibecodeweb/` c
 
 Quand un échange contient une info qui doit **survivre à la session**, écris-la toi-même avec
 `vcw_memory_write`. Ne compte pas sur l'utilisateur pour te le demander.
+
+## Si les outils vcw_* « manquent » dans ta session (cache MCP périmé)
+
+vibe met en cache les descripteurs MCP 24 h (`~/.vibe/logs/mcp-descriptors/…`), clé = config du
+serveur, **pas le code** : après une mise à jour de `src/mcp-tools-server.js`, une session en cours
+continue de voir les anciens outils. Procédure :
+
+1. Le serveur VibeCodeWeb est à jour et relancé (`node server.js`).
+2. `POST /api/tools/install` (bouton « (ré)installer le pont MCP » dans Réglages → Outils, ou
+   `curl -X POST -H "Authorization: Bearer $VIBECODEWEB_TOKEN" -H "X-Requested-With: vibecodeweb"
+   http://127.0.0.1:8787/api/tools/install`) → purge le cache (`cachePurged: 1`).
+3. **Nouvelle session** (les processus vibe en cours gardent leur liste d'outils).
+4. Vérifier : les outils doivent apparaître préfixés par le serveur, ex. `…_vcw_kanban_list`.
+
+Si un outil reste invisible après ça : vérifier que le TOML de l'agent contient le glob
+`"*vcw_*"` dans `enabled_tools` (allowlist glob — sans lui, les outils MCP sont filtrés).

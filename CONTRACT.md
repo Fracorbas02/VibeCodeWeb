@@ -1422,3 +1422,11 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   `vibecodeweb-tools` + 1 leurre `graphify`) → `POST /api/tools/install` → 200 avec
   `cachePurged >= 1`, entrée purgée, leurre conservé. Vérifié aussi à la main : `tools/list` sur
   `src/mcp-tools-server.js` courant → 17 outils `vcw_*`.
+
+## 41. Addendum v8 §41 — Procédure « outils vcw_* manquants » documentée dans le skill vcw-tools
+
+- Le skill `skills/vcw-tools/SKILL.md` (aussi installé dans `~/.vibe/skills/vcw-tools/`) documente
+  désormais la procédure complète : cache descripteurs MCP vibe (TTL 24 h, clé = config) → purge via
+  `POST /api/tools/install` (§40) → **nouvelle session** → vérification ; + rappel du glob
+  `"*vcw_*"` requis dans `enabled_tools` des TOML d'agents (§39).
+- **Modifiés** : `skills/vcw-tools/SKILL.md` (doc seule, aucun code). Suite : 69 tests, 0 fail.

@@ -492,3 +492,8 @@ Voir [**docs/DEPLOY.md**](docs/DEPLOY.md) — guide pas à pas et défensif :
   (§5), contrat du pont `vibe` (§6), variables d'environnement (§7), contrat frontend (§8),
   addendum v3 — agents managés Mistral, équipes multi-agents, UI (§12), addendum v4 — outils
   personnalisés MCP (`vcw_*`), contexte par agent, flux de pensée sobre (§13).
+
+> **Note agents** — si les outils MCP `vcw_*` semblent manquer dans une session : le cache descripteurs
+> MCP de vibe (24 h, clé = config) est purgé par `POST /api/tools/install` (§40) ; ouvrir ensuite une
+> **nouvelle session** et vérifier le glob `"*vcw_*"` dans `enabled_tools`. Procédure détaillée dans le
+> skill `vcw-tools`.
