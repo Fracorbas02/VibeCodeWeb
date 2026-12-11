@@ -698,8 +698,32 @@ export function register(ctx) {
       case '/start':
       case '/help':
         ensureRoom(pf, roomId, label);
-        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer la conversation), /profile [nom|none] (profil/agent de cette room). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
+        await reply('VibeCodeWeb — commandes : /help, /new (nouvelle conversation), /stop (arrêter le run en cours), /status, /title [texte] (renommer), /model [nom] (modèle de la room), /profile [nom|none] (profil/agent de cette room). Tout autre message est transmis à l’agent vibe ; la conversation apparaît aussi dans l’UI web.');
         break;
+      case '/model': {
+        // §34 — /model (voir), /model <nom> : vibe n'accepte --model que sur une NOUVELLE session
+        // vibe, donc on recrée la conversation de la room avec ce modèle (comme /profile)
+        const arg = text.trim().split(/\s+/).slice(1).join(' ').trim();
+        if (!arg) {
+          const cur = (session && session.model) || effectiveDefaults(ctx).defaultModel || 'défaut';
+          await reply(`Modèle actuel : ${cur}. Usage : /model <nom> (appliqué à une nouvelle conversation, « --model » ne vaut que pour une nouvelle session vibe).`);
+          break;
+        }
+        if (!/^[A-Za-z0-9._:/-]{1,64}$/.test(arg)) {
+          await reply('Nom de modèle invalide.');
+          break;
+        }
+        if (chats[roomId]) delete chats[roomId];
+        ensureRoom(pf, roomId, label);
+        const mapping2 = chats[roomId];
+        const s2 = ctx.store.getSession(mapping2.sessionId);
+        s2.model = arg;
+        s2.updatedAt = new Date().toISOString();
+        ctx.store.saveSession(s2);
+        store.persist();
+        await reply(`Modèle « ${arg} » actif pour cette room (nouvelle conversation).`);
+        break;
+      }
       case '/title': {
         // §33 — /title (voir), /title <texte> (renommer la session de la room, fige titleAuto)
         const arg = text.trim().split(/\s+/).slice(1).join(' ').trim();

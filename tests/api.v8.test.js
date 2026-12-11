@@ -1599,3 +1599,39 @@ test('gateway : /title — voir, renommer la session de la room (titleAuto figé
 
   await api('DELETE', `/api/gateway/telegram/chats/${chatId}`);
 });
+
+/* ---------- v8 §34 : commande bot /model (modèle de la room, appliqué à une nouvelle conversation) ---------- */
+
+test('gateway : /model — voir, invalide, activer (nouvelle session avec model=<nom>)', async () => {
+  const chatId = '888002';
+  let n = tgSent.length;
+  const send = async (text) => {
+    await api('POST', '/api/gateway/telegram/test', { chatId, text });
+    await waitTgSent(n + 1);
+    const t = String(tgSent[n].text);
+    n = tgSent.length;
+    return t;
+  };
+
+  let t = await send('/model');
+  assert.match(t, /Modèle actuel :/);
+  t = await send('/model bad model!!');
+  assert.match(t, /invalide/);
+
+  const before = await api('GET', '/api/gateway/telegram/chats');
+  const old = before.json.chats.find((c) => c.chatId === chatId);
+  t = await send('/model test-model-x');
+  assert.match(t, /Modèle « test-model-x » actif/);
+  const after = await api('GET', '/api/gateway/telegram/chats');
+  const chat = after.json.chats.find((c) => c.chatId === chatId);
+  assert.ok(chat, 'room remappée');
+  if (old) assert.notEqual(chat.sessionId, old.sessionId, 'nouvelle session créée');
+  const sess = await api('GET', `/api/sessions/${chat.sessionId}`);
+  assert.equal(sess.json.session.model, 'test-model-x');
+
+  // la conversation repart bien sur la nouvelle session
+  t = await send('avec le nouveau modèle');
+  assert.match(t, /pong\(avec le nouveau modèle\)/);
+
+  await api('DELETE', `/api/gateway/telegram/chats/${chatId}`);
+});

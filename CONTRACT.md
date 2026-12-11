@@ -1247,3 +1247,26 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   `/title` sans room → « Aucune conversation active » ; message → `pong(…)` ; `/title Mon super titre`
   → réponse « Titre mis à jour », mapping `chats` + session `title='Mon super titre'`,
   `titleAuto:false` ; `/title` seul → « Titre actuel : … ».
+
+## 34. Addendum v8 §34 — Commande bot `/model` (modèle de la room)
+
+### 34.1 Concept
+
+- vibe n'accepte `--model` que pour une **nouvelle** session (`--resume` l'interdit), donc
+  `/model <nom>` recrée la conversation de la room avec ce modèle (même mécanique que `/profile` §30) :
+  mapping supprimée, `ensureRoom` recrée la session, `session.model = <nom>` persisté.
+
+### 34.2 Implémentation — `src/features/gateway.js`
+
+- `/model` → modèle actuel + usage ; `/model <nom>` → validation `^[A-Za-z0-9._:/-]{1,64}$`, recréation
+  de la room, `session.model` persisté, réponse de confirmation. `/help` mentionne la commande.
+
+### 34.3 Périmètre v8 §34
+
+- **Modifiés** : `src/features/gateway.js`, `tests/api.v8.test.js`.
+
+### 34.4 Vérification exigée v8 §34
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 62 tests, 0 fail, dont :
+  `/model` (voir), `/model bad model!!` (« invalide »), `/model test-model-x` → nouvelle session avec
+  `model:'test-model-x'`, message suivant → `pong(…)` sur cette session.

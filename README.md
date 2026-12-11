@@ -242,6 +242,9 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   profil affichent un badge « profil · <nom> » dans le panneau gateway des Réglages.
 - **Commande bot `/title` (v8 §33)** : `/title <texte>` renomme la conversation de la room (session
   + mapping gateway persistées, `titleAuto` figé) ; `/title` seul affiche le titre actuel.
+- **Commande bot `/model` (v8 §34)** : `/model <nom>` applique un modèle à la room — comme vibe
+  n'accepte `--model` que sur une nouvelle session, la conversation est recréée avec ce modèle ;
+  `/model` seul affiche le modèle actuel.
 - **CLI terminal (v8 §26)** — façon « hermes » CLI : `bin/vcw.js` (binaire `vcw` via `package.json`)
   pilote l'API du serveur en ligne de commande : `vcw sessions [search|read|export]`,
   **`vcw run <texte>`** (nouvelle session + streaming SSE jusqu'à la fin du run), `vcw cron …`,
