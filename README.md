@@ -225,6 +225,11 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   run en cours), `/status` — sur toutes les plateformes ; plus côté agent les outils MCP
   `vcw_sessions_read {sessionId, maxEntries?}` (lire une session) et `vcw_memory_search {q}`
   (recherche plein texte dans la mémoire des profils).
+- **CLI terminal (v8 §26)** — façon « hermes » CLI : `bin/vcw.js` (binaire `vcw` via `package.json`)
+  pilote l'API du serveur en ligne de commande : `vcw sessions [search|read|export]`,
+  **`vcw run <texte>`** (nouvelle session + streaming SSE jusqu'à la fin du run), `vcw cron …`,
+  `vcw kanban …`, `vcw skills …`, `vcw gateway status`, `vcw backup export <fichier>` — avec
+  `VIBECODEWEB_URL` + `VIBECODEWEB_TOKEN` en variables d'environnement et `--json` partout.
 
 ## Outils personnalisés (v4)
 
