@@ -23,15 +23,16 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
 - **Recherche & export (v8)** — recherche plein texte dans toutes les discussions
   (`GET /api/sessions/search`) et export/import d'une session en pièce jointe (JSON complet ou
   transcript markdown, `POST /api/sessions/import`) ;
-- **Gateway messagerie (v8 §18–§21)** — façon Hermes : le serveur **poll les API en sortant** (aucun
-  webhook entrant) et mappe chaque chat/salon à une session de chat VibeCodeWeb (créée auto
-  « telegram: … » / « discord: … » / « slack: … ») ; la réponse de l'agent est renvoyée à la room à la
-  fin de chaque run. **Telegram** (`getUpdates`/`sendMessage`), **Discord** (REST :
-  `messages?after=<snowflake>`, réponses `POST /channels/<id>/messages`) et **Slack** (`conversations.history`
-  `oldest=<ts>`, réponses `chat.postMessage`, mentions `<@U…>` retirées) — bots ignorés partout, salons
-  via `VIBECODEWEB_*_CHANNELS` ou découverte auto. Config : `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`,
-  `SLACK_BOT_TOKEN` (+ bases API surchargeables, `VIBECODEWEB_GATEWAY_POLL_SEC`), panneau par plateforme
-  (boucle automatique) dans Réglages ;
+- **Gateway messagerie (v8 §18–§22)** — façon Hermes : chaque contact/salon est mappé à une session de
+  chat VibeCodeWeb (créée auto « telegram: … » / « discord: … » / « slack: … » / « whatsapp: … ») et la
+  réponse de l'agent lui est renvoyée à la fin de chaque run. **Telegram**, **Discord**, **Slack** :
+  polling REST sortant (aucun webhook entrant) ; **WhatsApp Business Cloud API** : webhook entrant
+  protégé par secret de path + verify token (comparaison temps constant), réponses via l'API Graph.
+  Bots ignorés partout, salons/contacts via `VIBECODEWEB_*_CHANNELS` ou découverte auto. Config :
+  `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, `SLACK_BOT_TOKEN`, `WHATSAPP_ACCESS_TOKEN` +
+  `WHATSAPP_PHONE_NUMBER_ID` + `WHATSAPP_VERIFY_TOKEN` + `WHATSAPP_WEBHOOK_SECRET` (+ bases API
+  surchargeables, `VIBECODEWEB_GATEWAY_POLL_SEC`), panneau par plateforme (boucle automatique) dans
+  Réglages ;
 - **Sync de skills (v8 §18)** — `POST /api/skills/sync {url}` clone un dépôt de skills
   (`https:`/`file:`, `git clone --depth 1`) et copie les `SKILL.md` trouvées dans
   `~/.vibe/skills/` (façon « hermes skills sync » ; les noms existants ne sont jamais écrasés) ;
@@ -190,8 +191,9 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   markdown user/assistant ; `POST /api/sessions/import` (body = export JSON) → `201 {session}`
   (nouvel id, `workdir` revalidé contre `allowedDirs`, `vibeSessionId` remis à zéro, entries
   plafonnées à 5000 / 2 Mo).
-- **Gateway messagerie (v8 §18–§21, plateformes `telegram` | `discord` | `slack`)** : routes génériques
-  `GET /api/gateway/status` → `{ telegram:{…}, discord:{…}, slack:{…} }` ; `POST /api/gateway/:platform/toggle
+- **Gateway messagerie (v8 §18–§22, plateformes `telegram` | `discord` | `slack` | `whatsapp`)** :
+  routes génériques `GET /api/gateway/status` → `{ telegram:{…}, discord:{…}, slack:{…}, whatsapp:{…} }` ;
+  `POST /api/gateway/:platform/toggle
   {enabled}` (503 si token absent, 404 si plateforme inconnue) ; `GET/POST /api/gateway/:platform/chats`
   (`{chatId, sessionId?, label?}` → 201), `DELETE /api/gateway/:platform/chats/:chatId` (unlink),
   `POST /api/gateway/:platform/test {chatId, text, label?}` → 202 (simule un message entrant).

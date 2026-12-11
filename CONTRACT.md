@@ -869,3 +869,44 @@ assignee}` (→ in_progress + assignee), `vcw_kanban_move {taskId, status, note?
   gateway **Slack** de bout en bout (mock : `conversations.history` → run factice → `chat.postMessage`
   reçu avec « pong(salut slack) » — mention `<@B1>` retirée —, mapping persisté, message de bot ignoré,
   audit sans token, unlink OK) ; Telegram et Discord toujours OK.
+
+## 22. Addendum v8 §22 — Gateway WhatsApp Business Cloud API (4ᵉ plateforme, webhook entrant)
+
+### 22.1 Plateforme `whatsapp` dans `src/features/gateway.js`
+
+WhatsApp ne propose **pas de polling** : les entrants arrivent par webhook Meta. L'endpoint est public
+(Meta n'envoie ni cookie ni `X-Requested-With`) mais protégé par **deux secrets comparés en temps
+constant** (HMAC-SHA256 + `crypto.timingSafeEqual`) :
+
+- `GET /api/gateway/whatsapp/webhook/:secret?hub.mode=subscribe&hub.verify_token=<env>&hub.challenge=…`
+  → 200 + `challenge` si `hub.verify_token` == `WHATSAPP_VERIFY_TOKEN` (handshake Meta) ; sinon 403.
+- `POST /api/gateway/whatsapp/webhook/:secret` → 200 `{ ok:true, processed:N }` si `:secret` ==
+  `WHATSAPP_WEBHOOK_SECRET`. Payload `entry[].changes[].value.messages[]` : seuls les `type:'text'`
+  sont pris, `from` (wa_id `^\d{5,20}$`) devient le roomId, le label vient de
+  `contacts[].profile.name`. Audit = `messages:N`, **jamais de contenu**.
+- Sortants : `POST <base>/<WHATSAPP_PHONE_NUMBER_ID>/messages` (Bearer `WHATSAPP_ACCESS_TOKEN`,
+  `text.body` tronqué à 4096 car.). `pollOnce` = no-op (webhook-driven).
+- Env : `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`,
+  `WHATSAPP_WEBHOOK_SECRET`, `VIBECODEWEB_WHATSAPP_API_BASE` (défaut `https://graph.facebook.com/v21.0`,
+  mockable). Les 3 secrets sont **retirés de l'env des process fils** (`sanitizedChildEnv`).
+- `data/gateway.json` gagne `whatsapp:{enabled,chats}`. Routes génériques `:platform` inchangées ;
+  `status()` expose `{ configured, enabled, polling:false, webhook:true, chats }`. Le panneau UI boucle
+  sur les clés de `/api/gateway/status` → WhatsApp apparaît sans changement UI.
+- URL à renseigner chez Meta : `https://<domaine>/api/gateway/whatsapp/webhook/<WHATSAPP_WEBHOOK_SECRET>`
+  (derrière le reverse proxy TLS ; le secret de path tient lieu de signature tant que le body brut
+  n'est pas disponible pour vérifier `X-Hub-Signature-256`).
+
+### 22.2 Périmètre v8 §22
+
+- **Modifiés** : `src/features/gateway.js` (plateforme whatsapp + 2 routes webhook brutes),
+  `src/core/config.js` (3 secrets WhatsApp dans `sanitizedChildEnv`), `.env.example`,
+  `tests/api.v8.test.js` (mock Graph API + test webhook complet), `tests/v8.test.js`.
+
+### 22.3 Vérification exigée v8 §22
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 47 tests, 0 fail, dont :
+  handshake webhook (mauvais secret → 403, mauvais verify_token → 403, handshake OK → 200 challenge),
+  POST webhook (mauvais secret → 403 ; payload valide → `processed:1` → run factice → mock Graph API
+  reçoit `POST /1234567890/messages` `to=33612345678` avec « pong(salut whatsapp) », session titrée
+  « whatsapp: Toto » via `contacts[].profile.name`), audit sans aucun des 3 secrets, toggle/unlink OK ;
+  Telegram/Discord/Slack toujours OK.

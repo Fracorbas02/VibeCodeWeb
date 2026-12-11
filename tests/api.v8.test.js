@@ -37,6 +37,35 @@ const slackQueue = []; // messages en attente côté mock conversations.history
 const slackSent = []; // chat.postMessage reçus côté mock
 const SLACK_TOKEN = 'xoxb-test-token-789';
 const SLACK_CHANNEL = 'C0123456789AB';
+let waServer; // mock de l'API Graph (WhatsApp)
+let waPort;
+const waSent = []; // POST /<phoneId>/messages reçus côté mock
+const WA_TOKEN = 'wa-access-token-000';
+const WA_PHONE_ID = '1234567890';
+const WA_VERIFY = 'wa-verify-111';
+const WA_SECRET = 'wa-secret-222';
+const WA_USER = '33612345678';
+
+function startWaMock() {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://localhost');
+      if (req.method === 'POST' && u.pathname === `/${WA_PHONE_ID}/messages`) {
+        let b = '';
+        req.on('data', (c) => { b += c; });
+        req.on('end', () => {
+          try { waSent.push(JSON.parse(b)); } catch { /* ignore */ }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ messaging_product: 'whatsapp', messages: [{ id: 'wamid.1' }] }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+}
 
 function startSlackMock() {
   return new Promise((resolve) => {
@@ -181,6 +210,9 @@ test.before(async () => {
   // mock de l'API Slack (auth.test, conversations.history, chat.postMessage)
   slackServer = await startSlackMock();
   slackPort = slackServer.address().port;
+  // mock de l'API Graph WhatsApp (POST /<phoneId>/messages)
+  waServer = await startWaMock();
+  waPort = waServer.address().port;
   server = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
     env: {
@@ -203,6 +235,11 @@ test.before(async () => {
       SLACK_BOT_TOKEN: SLACK_TOKEN,
       VIBECODEWEB_SLACK_API_BASE: `http://127.0.0.1:${slackPort}`,
       VIBECODEWEB_SLACK_CHANNELS: SLACK_CHANNEL,
+      WHATSAPP_ACCESS_TOKEN: WA_TOKEN,
+      WHATSAPP_PHONE_NUMBER_ID: WA_PHONE_ID,
+      WHATSAPP_VERIFY_TOKEN: WA_VERIFY,
+      WHATSAPP_WEBHOOK_SECRET: WA_SECRET,
+      VIBECODEWEB_WHATSAPP_API_BASE: `http://127.0.0.1:${waPort}`,
       VIBECODEWEB_GATEWAY_POLL_SEC: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -219,6 +256,7 @@ test.after(() => {
   try { tgServer.close(); } catch { /* ignore */ }
   try { dcServer.close(); } catch { /* ignore */ }
   try { slackServer.close(); } catch { /* ignore */ }
+  try { waServer.close(); } catch { /* ignore */ }
   if (!process.env.VCW_KEEP_TMP) {
     try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
   } else {
@@ -774,7 +812,7 @@ test('gateway Discord : polling REST → run vibe → POST /messages, mapping pe
   assert.ok(!raw.includes(DC_TOKEN), 'le token Discord ne doit jamais être loggué');
 
   // route générique : plateforme inconnue → 404 ; test manuel ; unlink
-  assert.equal((await api('POST', '/api/gateway/whatsapp/toggle', { enabled: true })).status, 404);
+  assert.equal((await api('POST', '/api/gateway/signal/toggle', { enabled: true })).status, 404);
   const t = await api('POST', '/api/gateway/discord/test', { chatId: '777888999000111222', text: 'ping dc' });
   assert.equal(t.status, 202);
   assert.equal((await api('DELETE', `/api/gateway/discord/chats/${DC_CHANNEL}`)).status, 200);
@@ -820,4 +858,73 @@ test('gateway Slack : conversations.history → run vibe → chat.postMessage, m
   assert.ok(!raw.includes(SLACK_TOKEN), 'le token Slack ne doit jamais être loggué');
 
   assert.equal((await api('DELETE', `/api/gateway/slack/chats/${SLACK_CHANNEL}`)).status, 200);
+});
+
+/* ---------- v8 §22 : gateway WhatsApp (webhook Meta + Graph API) ---------- */
+
+test('gateway WhatsApp : handshake webhook + POST webhook → run vibe → Graph API messages, secrets protégés', async () => {
+  const st = await api('GET', '/api/gateway/status');
+  assert.equal(st.json.whatsapp.configured, true);
+  assert.equal(st.json.whatsapp.webhook, true);
+
+  // handshake GET : mauvais secret → 403 ; bon secret + mauvais verify_token → 403 ; tout bon → 200 challenge
+  const wh = (secret, q) => fetch(`${BASE}/api/gateway/whatsapp/webhook/${secret}${q}`).then((r) => r.text().then((t) => ({ status: r.status, text: t })));
+  assert.equal((await wh('mauvais', '?hub.mode=subscribe&hub.verify_token=' + WA_VERIFY + '&hub.challenge=abc')).status, 403);
+  assert.equal((await wh(WA_SECRET, '?hub.mode=subscribe&hub.verify_token=mauvais&hub.challenge=abc')).status, 403);
+  const okHs = await wh(WA_SECRET, `?hub.mode=subscribe&hub.verify_token=${WA_VERIFY}&hub.challenge=challenge-xyz`);
+  assert.equal(okHs.status, 200);
+  assert.equal(okHs.text, 'challenge-xyz');
+
+  // POST webhook : mauvais secret → 403
+  const badPost = await api('POST', '/api/gateway/whatsapp/webhook/mauvais', { entry: [] }, { auth: false, xw: false });
+  assert.equal(badPost.status, 403);
+
+  // POST webhook avec un vrai message entrant (route publique : pas d'auth)
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: 'WID1',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              contacts: [{ wa_id: WA_USER, profile: { name: 'Toto' } }],
+              messages: [{ from: WA_USER, id: 'wamid.abc', type: 'text', text: { body: 'salut whatsapp' } }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const post = await api('POST', `/api/gateway/whatsapp/webhook/${WA_SECRET}`, payload, { auth: false, xw: false });
+  assert.equal(post.status, 200);
+  assert.equal(post.json.processed, 1);
+
+  // la réponse de l'agent part via l'API Graph (mock)
+  const deadline = Date.now() + 20_000;
+  while (waSent.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(waSent.length >= 1, 'le mock Graph API a reçu un POST /messages');
+  assert.equal(String(waSent[0].to), WA_USER);
+  assert.equal(waSent[0].type, 'text');
+  assert.match(String(waSent[0].text.body), /pong\(salut whatsapp\)/);
+
+  // mapping + session titrée avec le nom du contact
+  const chats = await api('GET', '/api/gateway/whatsapp/chats');
+  const chat = chats.json.chats.find((c) => c.chatId === WA_USER);
+  assert.ok(chat, 'contact mappé');
+  const sess = await api('GET', `/api/sessions/${chat.sessionId}`);
+  assert.equal(sess.json.session.title, 'whatsapp: Toto');
+  assert.ok(sess.json.session.entries.length >= 1);
+
+  // audit sans aucun secret WhatsApp
+  const raw = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  for (const secret of [WA_TOKEN, WA_VERIFY, WA_SECRET]) assert.ok(!raw.includes(secret), `le secret ${secret.slice(0, 8)}… ne doit jamais être loggué`);
+
+  // routes génériques : toggle whatsapp fonctionne (même si le polling est un no-op)
+  const on = await api('POST', '/api/gateway/whatsapp/toggle', { enabled: true });
+  assert.equal(on.status, 200);
+  assert.equal(on.json.whatsapp.enabled, true);
+  assert.equal((await api('DELETE', `/api/gateway/whatsapp/chats/${WA_USER}`)).status, 200);
 });

@@ -31,6 +31,19 @@ test('sanitizedChildEnv retire aussi SLACK_BOT_TOKEN des process fils (CWE-526)'
   delete process.env.SLACK_BOT_TOKEN;
 });
 
+test('sanitizedChildEnv retire aussi les secrets WhatsApp des process fils (CWE-526)', () => {
+  process.env.WHATSAPP_ACCESS_TOKEN = 'wa-secret';
+  process.env.WHATSAPP_VERIFY_TOKEN = 'wa-verify-secret';
+  process.env.WHATSAPP_WEBHOOK_SECRET = 'wa-path-secret';
+  const e = sanitizedChildEnv();
+  assert.equal(e.WHATSAPP_ACCESS_TOKEN, undefined);
+  assert.equal(e.WHATSAPP_VERIFY_TOKEN, undefined);
+  assert.equal(e.WHATSAPP_WEBHOOK_SECRET, undefined);
+  delete process.env.WHATSAPP_ACCESS_TOKEN;
+  delete process.env.WHATSAPP_VERIFY_TOKEN;
+  delete process.env.WHATSAPP_WEBHOOK_SECRET;
+});
+
 /* ---------- cron : parseCronField / parseCronExpr ---------- */
 
 test('parseCronField : "*", pas, plages, listes, noms', () => {

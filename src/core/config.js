@@ -20,6 +20,9 @@ export function sanitizedChildEnv() {
   delete e.TELEGRAM_BOT_TOKEN; // addendum v8 §18 — gateway Telegram : le token bot ne fuite jamais dans un process fils
   delete e.DISCORD_BOT_TOKEN; // addendum v8 §20 — gateway Discord : idem
   delete e.SLACK_BOT_TOKEN; // addendum v8 §21 — gateway Slack : idem
+  delete e.WHATSAPP_ACCESS_TOKEN; // addendum v8 §22 — gateway WhatsApp (Graph API) : idem
+  delete e.WHATSAPP_VERIFY_TOKEN; // secret du handshake webhook Meta
+  delete e.WHATSAPP_WEBHOOK_SECRET; // secret dans le path du webhook
   return e;
 }
 

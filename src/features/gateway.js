@@ -42,7 +42,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
-import { randomUUID } from 'node:crypto';
+import crypto, { randomUUID } from 'node:crypto';
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
 import { entryText, entryRole } from '../core/search.js';
 
@@ -61,7 +61,7 @@ function defaultState() {
   return { enabled: false, lastUpdateId: null, lastMessageId: null, lastTs: null, chats: {} };
 }
 
-const PLATFORM_KEYS = ['telegram', 'discord', 'slack'];
+const PLATFORM_KEYS = ['telegram', 'discord', 'slack', 'whatsapp'];
 
 function createGatewayStore(ctx) {
   const file = path.join(dataDir(ctx), 'gateway.json');
@@ -419,9 +419,70 @@ export function register(ctx) {
     };
   })();
 
+  // --- WhatsApp Business Cloud API (webhook entrant + réponses Graph API) ---
+  // Les messages entrants arrivent UNIQUEMENT par webhook (Meta ne propose pas de polling) :
+  //   GET  /api/gateway/whatsapp/webhook/<secret>?hub.mode=subscribe&hub.verify_token=<env>&hub.challenge=…
+  //   POST /api/gateway/whatsapp/webhook/<secret>  (body signé par Meta ; le secret du path + le
+  //        verify_token protègent l'endpoint — comparaison en temps constant)
+  //Réponses : POST <base>/<phone_number_id>/messages (Bearer WHATSAPP_ACCESS_TOKEN).
+  platforms.whatsapp = (() => {
+    const key = 'whatsapp';
+    const token = String(process.env.WHATSAPP_ACCESS_TOKEN || '');
+    const phoneNumberId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || '');
+    const base = parseApiBase(process.env.VIBECODEWEB_WHATSAPP_API_BASE, 'https://graph.facebook.com/v21.0');
+    const configured = Boolean(token) && Boolean(phoneNumberId) && base !== null;
+    const state = () => store.data.whatsapp;
+    const auth = { Authorization: `Bearer ${token}` };
+    return {
+      key,
+      configured,
+      textMax: 4096,
+      validateRoomId: (id) => /^\d{5,20}$/.test(id), // wa_id = numéro E.164 sans « + »
+      cursor: () => null,
+      status: () => ({ configured, enabled: state().enabled, polling: false, webhook: configured, chats: Object.keys(state().chats).length }),
+      async pollOnce() { /* WhatsApp ne se poll pas : messages entrants = webhook */ },
+      async sendReply(roomId, text) {
+        const r = await httpJson(`${base}/${encodeURIComponent(phoneNumberId)}/messages`, {
+          method: 'POST',
+          headers: auth,
+          body: { messaging_product: 'whatsapp', recipient_type: 'individual', to: roomId, type: 'text', text: { body: String(text).slice(0, 4096) } },
+        });
+        if (r.status < 200 || r.status >= 300) logger.warn('gateway whatsapp: envoi message a échoué (status HTTP', r.status + ')');
+      },
+      // Traite un payload webhook Meta (body déjà parsé) → onIncoming pour chaque message texte
+      async handleWebhookPayload(payload, onIncoming) {
+        const entries = payload && Array.isArray(payload.entry) ? payload.entry : [];
+        let n = 0;
+        for (const entry of entries) {
+          const changes = entry && Array.isArray(entry.changes) ? entry.changes : [];
+          for (const ch of changes) {
+            const value = ch && ch.value;
+            if (!value) continue;
+            const contacts = Array.isArray(value.contacts) ? value.contacts : [];
+            const nameOf = (waId) => {
+              const c = contacts.find((x) => x && x.wa_id === waId);
+              return c && c.profile && c.profile.name ? String(c.profile.name) : waId;
+            };
+            const messages = Array.isArray(value.messages) ? value.messages : [];
+            for (const m of messages) {
+              if (!m || m.type !== 'text' || !m.text || typeof m.text.body !== 'string') continue;
+              const roomId = String(m.from || '');
+              if (!/^\d{5,20}$/.test(roomId)) continue;
+              const text = m.text.body.trim();
+              if (!text) continue;
+              n++;
+              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), command: null });
+            }
+          }
+        }
+        return n;
+      },
+    };
+  })();
+
   const platformOrThrow = (raw) => {
     const pf = platforms[String(raw || '')];
-    if (!pf) throw new HttpError(404, 'not_found', 'plateforme inconnue (telegram|discord|slack)');
+    if (!pf) throw new HttpError(404, 'not_found', 'plateforme inconnue (telegram|discord|slack|whatsapp)');
     return pf;
   };
 
@@ -642,4 +703,55 @@ export function register(ctx) {
     auditCall(ctx, c.ip, 'gateway.test', `${pf.key}:${chatId}`, `len:${text.length}`);
     sendJson(c.res, 202, { enqueued: true, queueDepth: depth });
   }));
+
+  /* ---------- Webhook WhatsApp (routes PUBLIQUES mais protégées : secret de path + verify token,
+   * comparés en temps constant via HMAC-SHA256 ; Meta n'envoie ni cookie ni X-Requested-With) ---------- */
+
+  const waVerifyToken = String(process.env.WHATSAPP_VERIFY_TOKEN || '');
+  const waWebhookSecret = String(process.env.WHATSAPP_WEBHOOK_SECRET || '');
+  const secretEq = (a, b) => {
+    if (!a || !b || typeof a !== 'string' || typeof b !== 'string') return false;
+    const ha = crypto.createHash('sha256').update(a).digest();
+    const hb = crypto.createHash('sha256').update(b).digest();
+    return crypto.timingSafeEqual(ha, hb);
+  };
+
+  ctx.app.get('/api/gateway/whatsapp/webhook/:secret', async (c) => {
+    const { res, params, query, ip } = c;
+    if (!secretEq(params.secret, waWebhookSecret)) {
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'forbidden');
+      sendJson(res, 403, { error: 'forbidden', message: 'secret invalide' });
+      return;
+    }
+    if (query['hub.mode'] === 'subscribe' && secretEq(query['hub.verify_token'], waVerifyToken)) {
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'verify-ok');
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(String(query['hub.challenge'] || ''));
+      return;
+    }
+    auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:get', 'verify-failed');
+    sendJson(res, 403, { error: 'forbidden', message: 'vérification échouée' });
+  });
+
+  ctx.app.post('/api/gateway/whatsapp/webhook/:secret', async (c) => {
+    const { res, params, body, ip } = c;
+    if (!secretEq(params.secret, waWebhookSecret)) {
+      auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', 'forbidden');
+      sendJson(res, 403, { error: 'forbidden', message: 'secret invalide' });
+      return;
+    }
+    const pf = platforms.whatsapp;
+    if (!pf.configured) {
+      sendJson(res, 503, { error: 'not_configured', message: 'WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID non configurés' });
+      return;
+    }
+    let n = 0;
+    try {
+      n = await pf.handleWebhookPayload(body, (inc) => handleIncoming(pf, inc));
+    } catch (e) {
+      logger.warn('gateway whatsapp: payload illisible:', String((e && e.message) || e).slice(0, 120));
+    }
+    auditCall(ctx, ip, 'gateway.webhook', 'whatsapp:post', `messages:${n}`); // jamais de contenu
+    sendJson(res, 200, { ok: true, processed: n });
+  });
 }
