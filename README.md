@@ -13,7 +13,16 @@ Depuis un navigateur (navigation **Chat / Équipes / Agents / Réglages**), vous
   isolé par agent : `~/.vibecodeweb/agents/<nom>`, v4) et les **agents managés Mistral**
   (création/suppression via l'API Studio, clé API côté serveur) ;
 - **Réglages** — réglages globaux (modèle/agent/approbation), **outils & connecteurs MCP**,
-  **outils personnalisés** `vcw_*` (v4), méta (homeDir, versions) et audit.
+  **outils personnalisés** `vcw_*` (v4), méta (homeDir, versions) et audit ;
+- **Tâches planifiées (v8)** — des **jobs cron façon Hermes** (intervalle 30 s..1 an, ou expression
+  cron 5 champs) dont le prompt tourne en boucle et dont le résultat est livré dans une session de
+  chat (liée au job, ou dédiée « cron: <nom> ») ;
+- **Skills (v8)** — gérez les **skills** (`~/.vibe/skills`, inscriptible ; `~/.agents/skills`,
+  lecture seule) : création/édition/suppression de `SKILL.md` (frontmatter `name`/`description` +
+  markdown) ;
+- **Recherche & export (v8)** — recherche plein texte dans toutes les discussions
+  (`GET /api/sessions/search`) et export d'une session en pièce jointe (JSON complet ou transcript
+  markdown).
 
 > ⚠️ **VibeCodeWeb n'est pas une application web comme les autres** : son interface pilote un agent
 > qui **exécute du code sur le serveur**. Le token d'accès est donc un secret critique — traitez-le
@@ -138,6 +147,22 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   `POST /api/tools/import {tools:[...]}` (merge par nom), `POST /api/tools/install`
   (enregistre le pont MCP stdio « vibecodeweb-tools » dans la config vibe — **idempotent**).
   Les outils sont exposés à vibe sous les noms `vcw_<name>` via `node src/mcp-tools-server.js`.
+- **Tâches planifiées cron (v8)** : `GET/POST /api/cron`, `GET/PUT/DELETE /api/cron/:id`,
+  `POST /api/cron/:id/toggle`, `POST /api/cron/:id/run` → `202 {runId, sessionId, job}`
+  (`409` si un run est déjà actif sur la session cible). Un job =
+  `{name, prompt, schedule:{kind:'interval', everySec: 30..31536000} | {kind:'cron', expr 5 champs}, sessionId?, workdir?, agent?, profile?, model?, approvalPolicy?, enabled?}` ;
+  livraison dans la session liée sinon session dédiée « cron: <nom> » ; `{{now}}` dans le prompt =
+  horodatage du run ; persistance `data/cron.json` (0600, écriture atomique), scheduler tick 10 s,
+  `nextRunAt` recalculé au boot.
+- **Skills (v8)** : `GET /api/skills`, `POST /api/skills` (`201`, `409` si le nom existe déjà),
+  `GET /api/skills/:name`, `PUT /api/skills/:name`, `DELETE /api/skills/:name`
+  (`403` sur `~/.agents/skills`, lecture seule). `SKILL.md` = frontmatter `--- name/description ---`
+  + corps markdown ; nom `^[a-z0-9][a-z0-9-]{0,63}$`.
+- **Recherche / export de sessions (v8)** : `GET /api/sessions/search?q=` (`q` ≥ 2 caractères,
+  max 20 résultats, audit = longueur de `q` uniquement) → `{q, totalSessions, hits:[{sessionId,
+  title, kind, profile, projectId, ts, snippet}]}` ; `GET /api/sessions/:id/export?format=json|md` →
+  pièce jointe (`Content-Disposition: attachment`) : JSON complet de la session, ou transcript
+  markdown user/assistant.
 
 ## Outils personnalisés (v4)
 

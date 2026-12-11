@@ -573,3 +573,113 @@ id/classe existant. Un seul `innerHTML` (renderMarkdown). Listeners : seul le bl
   upload PJ via curl + UI ; modale agent → POST /api/profiles 201.
 - F : POST /api/projects → réponse contient `team` auto ; PUT membres → team auto sync ; SSE run équipe
   → `team-member-entry` présents ; prompt membre contient le skill vcw-team-collab.
+
+## 17. Addendum v8 — parité Hermes : tâches planifiées (cron), gestionnaire de skills, recherche/export de sessions
+
+Mêmes règles §1/§5. Le chargeur de features (`src/core/features.js`) est **inchangé** : auto-load de
+tous les `src/features/*.js` (ordre alphabétique) — `cron.js` et `skills.js` s'enregistrent seuls via
+`register(ctx)`.
+
+### 17.1 Tâches planifiées (cron) — `src/features/cron.js` + `src/core/cron.js`
+
+**Modèle `Job`** :
+```
+Job = { id (uuid), name, prompt,
+        schedule: { kind:'interval', everySec } | { kind:'cron', expr },
+        sessionId: string|null, workdir?, agent?, profile?, model?, approvalPolicy?,
+        enabled: bool,
+        createdAt, updatedAt,                    // ISO
+        nextRunAt: ms|null,                      // champ brut pour le scheduler
+        nextRunAtIso,                            // dérivé, ajouté aux réponses API
+        lastRunAt: ISO|null, lastRunId, lastStatus: 'running'|'error'|null, lastError, runCount }
+```
+
+- **Persistance** : `data/cron.json` (`{ jobs:[…] }`), mode **0600**, écriture **atomique tmp+rename**
+  (`cron.json.tmp-<uuid>` puis `renameSync`).
+- **Scheduler** : tick toutes les **10 s** (`setInterval` **unref** + garde de réentrance), exécute
+  séquentiellement les jobs `enabled` dont `nextRunAt <= now`. **Au boot**, le `nextRunAt` des jobs
+  actifs sans échéance valide est recalculé (`nextRunFor`) et persisté une fois.
+- **Livraison** : dans la session liée (`job.sessionId`) si elle existe, sinon dans une **session dédiée**
+  « `cron: <name>` » (recherchée/créée par `session.cronJobId === job.id`, même shape que
+  `POST /api/sessions`). Workdir de la session auto : profil → `<homeDir>/profiles/<profile>/context`,
+  agent → `<homeDir>/agents/<agent>`, sinon `job.workdir` validé, défaut homeDir.
+- **`{{now}}`** dans le prompt = horodatage ISO du run (jamais loggué).
+- **409** si un run est déjà actif sur la session cible (déclenchement manuel) ; en automatique, le
+  run est **reporté de +60 s** (`nextRunAt = now + 60 000`) sans erreur.
+- **Routes** (kit `wrap` de mcp.js : auth + CSRF + audit) :
+  - `GET /api/cron` → `200 { jobs:[…] }`
+  - `POST /api/cron` body `{name, prompt, schedule, sessionId?, workdir?, agent?, profile?, model?, approvalPolicy?, enabled?}` → `201 { job }`
+  - `GET /api/cron/:id` → `200 { job }`
+  - `PUT /api/cron/:id` (champs **partiels** ; si `schedule`/`enabled` change → `nextRunAt` recalculé) → `200 { job }`
+  - `DELETE /api/cron/:id` → `200 { ok:true }`
+  - `POST /api/cron/:id/toggle` → `200 { job }`
+  - `POST /api/cron/:id/run` → `202 { runId, sessionId, job }` (manuel, même si `disabled`)
+  - Erreurs : `400 bad_request` (champ invalide, id invalide, `sessionId` inconnu, workdir hors
+    racines, prompt > 20 000 car., max 200 jobs), `404 not_found` (job inconnu), `409 conflict`
+    (run actif sur la session cible).
+- **Parseur cron** (`src/core/cron.js`, fonctions pures, aucune I/O) : **5 champs** (min heure jour-mois
+  mois jour-semaine), `*`, `*/n`, plages `a-b`, listes `a,b,c`, noms `jan..dec` / `sun..sat`,
+  **7 = dimanche = 0**, règle **vixie** (dom ET dow restreints → OU ; sinon ET), prochain run
+  strictement après `fromMs`, **cap 5 ans → `null`** (ex. 31 février). `interval.everySec` =
+  entier **30..31 536 000** (1 an).
+
+### 17.2 Gestionnaire de skills — `src/features/skills.js` + `src/core/skillsmd.js`
+
+- **Format** `SKILL.md` = frontmatter `---\nname: …\ndescription: …\n---` + corps markdown
+  (`buildSkillMd` / `parseSkillMd`, fonctions pures ; frontmatter optionnel à la lecture).
+- **Bases** : `~/.vibe/skills/<name>/SKILL.md` (**inscriptible**) et `~/.agents/skills/<name>/SKILL.md`
+  (**lecture seule → 403** en écriture/suppression).
+- **Routes** : `GET /api/skills` → `{ skills:[…] }` (déjà assuré par `profiles.js`, sélecteur UI) ;
+  CRUD dans `skills.js` :
+  - `POST /api/skills` body `{name, description?, content}` → `201 { skill }`, **`409` si le nom existe déjà** ;
+  - `GET /api/skills/:name` → `{ skill:{ name, description, path, scope, writable, content, mtime } }` (`404` sinon) ;
+  - `PUT /api/skills/:name` body `{description?, content?}` → `200 { skill }` (`403` si scope lecture seule) ;
+  - `DELETE /api/skills/:name` → `200 { ok:true }` (`403` si scope lecture seule ; supprime le dossier).
+- **Sécurité** : `name` validé `^[a-z0-9][a-z0-9-]{0,63}$` (`RE_SKILL_NAME`), realpath + **contrôle de
+  préfixe** sous la racine skills (dossier hors racine ignoré), écriture **atomique tmp+rename**,
+  tailles plafonnées (description ≤ 1 024 car., content ≤ 100 000 car., lecture fichier ≤ 200 000 car.).
+
+### 17.3 Recherche / export de sessions — `src/core/search.js` + `server.js` (2 routes)
+
+- `GET /api/sessions/search?q=` — **enregistrée AVANT** `GET /api/sessions/:id` (le routeur prend la
+  1ʳᵉ route qui match ; « search » validerait sinon RE_ID comme id de session). `q` ≥ **2 caractères**
+  sinon `400 bad_request`. Réponse `{ q, totalSessions, hits:[{ sessionId, title, kind, profile,
+  projectId, ts, snippet }] }`, **max 20 hits** (`SEARCH_MAX_HITS`), recherche insensible à la casse
+  sur le JSON de chaque entry, snippet = 120 car. avant / 240 après le match. **Audit = longueur de
+  `q` uniquement** (`len:N`), jamais la requête elle-même.
+- `GET /api/sessions/:id/export?format=json|md` — **pièce jointe** (`Content-Disposition: attachment;
+  filename="session-<titre>.json|.md"`, `Cache-Control: no-store`) : `json` = `{ exportedAt, session }`
+  (session complète avec `entries`) ; `md` = transcript **user/assistant uniquement** via
+  `sessionToMarkdown` (`src/core/search.js`).
+
+### 17.4 Outils MCP natifs ajoutés — `src/mcp-tools-server.js` (`NATIVE_TOOLS`)
+
+À côté des outils custom `vcw_<name>`, le pont expose des outils natifs résolus côté serveur (aucun
+secret loggué) : `vcw_sessions_search` `{q}`, `vcw_profile_memory` `{name}`, `vcw_profiles_list`,
+`vcw_memory_write` `{profile, content}` — plus les **3 nouveaux (v8)** :
+- `vcw_skills_list` — catalogue des skills (`~/.vibe/skills`, `~/.agents/skills`) avec description ;
+- `vcw_skills_read` `{name}` — contenu complet du SKILL.md d'une skill ;
+- `vcw_cron_list` — liste des tâches planifiées (`data/cron.json`) : planning, prochaine exécution,
+  dernier run, prompt tronqué — **lecture seule** ; la gestion cron se fait via l'API web `/api/cron`.
+
+### 17.5 Sécurité v8
+
+- Audit cron = **`id:name` du job uniquement, jamais le prompt** (`cron.run` loggue
+  `manual:<runId>` / `auto:<runId>`) ; `lastError` tronqué à 300 car.
+- Ids de path validés `RE_ID` (`^[A-Za-z0-9_-]{1,64}$`, exporté par `src/features/mcp.js`).
+- `workdir` d'un job validé contre `allowedDirs` (existe, répertoire, **realpath + préfixe**).
+- Tailles plafonnées : prompt ≤ 20 000 car., model ≤ 100 car., max 200 jobs.
+
+### 17.6 Périmètre v8
+
+- **Nouveaux** : `src/core/cron.js`, `src/core/skillsmd.js`, `src/core/search.js`,
+  `src/features/cron.js`, `src/features/skills.js`, `tests/v8.test.js`.
+- **Modifiés** : `server.js` (2 routes : `/api/sessions/search`, `/api/sessions/:id/export`),
+  `src/mcp-tools-server.js` (3 outils natifs : `vcw_skills_list`, `vcw_skills_read`, `vcw_cron_list`).
+- Chargeur de features inchangé (auto-load alphabétique).
+
+### 17.7 Vérification exigée v8
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → `tests/v8.test.js` :
+  27 tests (parseur cron 5 champs + noms + vixie + cap 5 ans, `parseSchedule` 30..31 536 000,
+  skillsmd aller-retour, search q ≥ 2 / max 20 + `sessionToMarkdown` user/assistant uniquement).
