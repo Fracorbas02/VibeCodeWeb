@@ -43,13 +43,31 @@ async function bootServer(base, port, extraEnv) {
   });
   const t0 = Date.now();
   for (;;) {
+    if (srv.exitCode !== null) throw new Error('serveur de test mort au démarrage (exit ' + srv.exitCode + ')');
     try {
       const r = await fetch(`http://127.0.0.1:${port}/api/health`);
-      if (r.ok) return srv;
-    } catch { /* pas encore prêt */ }
-    if (Date.now() - t0 > 10000) throw new Error('serveur de test non démarré');
+      if (r.ok) return { srv, port };
+    } catch { /* pas encore prêt ou port pris par un autre process */ }
+    if (Date.now() - t0 > 8000) {
+      try { srv.kill('SIGKILL'); } catch { /* ignore */ }
+      throw new Error('serveur de test non démarré sur le port ' + port);
+    }
     await new Promise((r) => setTimeout(r, 150));
   }
+}
+
+// boot avec retry sur un NOUVEAU port aléatoire (évite les collisions avec un process tiers)
+async function bootServerRetry(base, extraEnv) {
+  let lastErr = null;
+  for (let i = 0; i < 4; i++) {
+    const port = 17000 + Math.floor(Math.random() * 500); // plage 17000-17499, hors ports fixes des autres suites
+    try {
+      return await bootServer(base, port, extraEnv);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr;
 }
 
 function apiFn(port) {
@@ -99,8 +117,7 @@ test('intégration headless — POST messages avec image : 202, fichier 0600 dan
       'process.stdout.write(JSON.stringify({ id: "e1", sessionId: "fs-1", type: "message", role: "assistant", text: "vu(" + p.length + ")" }) + "\\n");\n',
     { mode: 0o755 }
   );
-  const PORT = 17000 + Math.floor(Math.random() * 500); // plage 17000-17499 : hors des ports fixes des autres suites (18200, 189xx)
-  const srv = await bootServer(base, PORT, { VIBECODEWEB_VIBE_BIN: fakeVibe, VIBECODEWEB_VIBE_MODE: 'headless' });
+  const { srv, port: PORT } = await bootServerRetry(base, { VIBECODEWEB_VIBE_BIN: fakeVibe, VIBECODEWEB_VIBE_MODE: 'headless' });
   t.after(() => { try { srv.kill('SIGKILL'); } catch { /* ignore */ } });
   const api = apiFn(PORT);
 
@@ -173,8 +190,7 @@ test('intégration ACP — session/prompt contient {type:image} + entrée user a
   const vibeStub = path.join(base, 'fake-vibe');
   fs.writeFileSync(vibeStub, '#!/usr/bin/node\nif (process.argv[2] === "--version") { process.stdout.write("v 9.9.9\\n"); process.exit(0); }\nprocess.exit(0);\n', { mode: 0o755 });
 
-  const PORT = 17000 + Math.floor(Math.random() * 500); // même plage isolée
-  const srv = await bootServer(base, PORT, {
+  const { srv, port: PORT } = await bootServerRetry(base, {
     VIBECODEWEB_VIBE_BIN: vibeStub,
     VIBECODEWEB_VIBE_MODE: 'acp',
     VIBECODEWEB_VIBE_ACP_BIN: acpStub,

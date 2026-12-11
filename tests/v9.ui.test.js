@@ -214,8 +214,9 @@ test('v9 vision — noms d\'images collées assainis (espaces/accents/apostrophe
   assert.ok(appJs.includes('cd.files'), 'fallback clipboardData.files (Firefox)');
 });
 
-test('v9.2 — paste image : dédup items/files (Chrome expose la même image dans les deux)', () => {
-  assert.ok(appJs.includes('const seen = new Set();'), 'dédup par name:size:lastModified dans onComposerPaste');
+test('v9.2 — paste image : items prioritaires sur files (jamais les deux), PAS de dédup par contenu (plusieurs images collées)', () => {
+  assert.ok(appJs.includes('fromItems.length'), 'items pris en priorité, files en fallback uniquement');
+  assert.ok(!appJs.includes('f.lastModified'), 'plus de dédup par contenu dans onComposerPaste (collision sur images multiples)');
 });
 
 test('v9 self-improvement review — bandeau récap fin de run + lignes ✦ accentuées', () => {

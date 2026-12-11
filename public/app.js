@@ -2556,21 +2556,19 @@ function addPendingImage(file) {
 function onComposerPaste(ev) {
   const cd = ev.clipboardData;
   if (!cd) return;
-  // v9.2 — Chrome expose la même image collée à la FOIS dans items (kind=file) et dans files :
-  // on déduplique (name:size:lastModified) pour ne pas afficher l'image en double
+  // v9.2 — Chrome expose la même image collée à la fois dans items (kind=file) ET dans files :
+  // on ne lit JAMAIS les deux (sinon chaque image apparaîtrait en double). Si items contient
+  // des images, on s'y tient (toutes les images collées y sont, une entrée par image) ;
+  // sinon on se rabat sur files (Firefox). Pas de dédup par contenu : plusieurs images
+  // distinctes peuvent partager name/size/lastModified (presse-papiers) et seraient
+  // télescopées à tort.
   const fromItems = Array.from(cd.items || [])
     .filter((it) => it.kind === 'file' && /^image\//.test(it.type))
-    .map((it) => it.getAsFile());
-  const fromFiles = Array.from(cd.files || []).filter((f) => /^image\//.test(f.type));
-  const seen = new Set();
-  const imgs = [];
-  for (const f of [...fromItems, ...fromFiles]) {
-    if (!f) continue;
-    const k = f.name + ':' + f.size + ':' + f.lastModified;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    imgs.push(f);
-  }
+    .map((it) => it.getAsFile())
+    .filter(Boolean);
+  const imgs = fromItems.length
+    ? fromItems
+    : Array.from(cd.files || []).filter((f) => /^image\//.test(f.type));
   if (!imgs.length) return; // collage de texte : comportement natif
   ev.preventDefault();
   for (const f of imgs) addPendingImage(f);
