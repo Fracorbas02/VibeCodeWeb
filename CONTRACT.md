@@ -792,3 +792,48 @@ assignee}` (→ in_progress + assignee), `vcw_kanban_move {taskId, status, note?
   CRUD boards/tâches, move + historique (création/status/note), filtres, `kanban.json` en 0600, dernier
   board protégé (400) ; et côté MCP : `vcw_kanban_add` → `next` → `claim` → `move(done)` → `read`
   (historique « livré par l'agent »), la tâche étant **visible ensuite via l'API web** (fichier partagé).
+
+## 20. Addendum v8 §20 — Gateway multi-plateformes : Discord rejoint Telegram
+
+### 20.1 `src/features/gateway.js` généralisé en plateformes
+
+- Abstraction plateforme : chaque plateforme expose `{ key, configured, textMax, validateRoomId, status(),
+  pollOnce(onIncoming), sendReply(roomId, text) }`. Machinery partagée : mapping room→session
+  (`session.gateway = <platform>`), files d'attente par room, `drain` (run vibe si aucun run actif),
+  hook `vibe.onRunFinished` → dernière réponse assistant renvoyée à la room puis drain.
+- `data/gateway.json` (0600) gagne une clé `discord: { enabled, lastMessageId, chats }` (rétrocompatible :
+  la clé `telegram` est inchangée).
+- **Routes génériques** `:platform ∈ telegram|discord` (les chemins Telegram existants sont inchangés) :
+  `GET /api/gateway/status` → `{ telegram:{…}, discord:{…} }` ;
+  `POST /api/gateway/:platform/toggle {enabled}` (503 `not_configured` si token absent, 404 plateforme
+  inconnue) ; `GET/POST /api/gateway/:platform/chats` ; `DELETE /api/gateway/:platform/chats/:chatId` ;
+  `POST /api/gateway/:platform/test {chatId, text, label?}` → 202.
+
+### 20.2 Plateforme Discord (REST polling, aucun webhook entrant)
+
+- Env : `DISCORD_BOT_TOKEN` (secret : jamais loggué/audité, **retiré de l'env des fils** par
+  `sanitizedChildEnv`), `VIBECODEWEB_DISCORD_API_BASE` (défaut `https://discord.com/api/v10`, mockable),
+  `VIBECODEWEB_DISCORD_CHANNELS` (CSV d'ids de salons — sinon découverte auto des salons texte des
+  guilds via `GET /users/@me/guilds` + `GET /guilds/<id>/channels`, cachée 60 s), poll
+  `VIBECODEWEB_GATEWAY_POLL_SEC` partagée.
+- Lecture : `GET /channels/<id>/messages?limit=100&after=<snowflake>` — snowflakes comparés en **BigInt**
+  (précision 64 bits), `lastMessageId` persisté comme chaîne ; messages traités du plus ancien au plus
+  récent ; **messages de bots ignorés** (y compris le bot lui-même via `GET /users/@me`).
+- Écriture : `POST /channels/<id>/messages { content }` (tronqué à 2000 car.), header
+  `Authorization: Bot <token>` — jamais loggué.
+- `chatId` Discord = snowflake `^\d{1,20}$` ; Telegram = `^-?\d{1,19}$` (validation par plateforme).
+- Fix notable : l'appel Telegram `sendMessage` passait `payload` au lieu de `body` (POST sans corps) —
+  corrigé, couvert par le test Telegram.
+
+### 20.3 Périmètre v8 §20
+
+- **Modifiés** : `src/features/gateway.js` (réécrit en plateformes), `src/core/config.js`
+  (`sanitizedChildEnv` retire `DISCORD_BOT_TOKEN`), `.env.example` (3 nouvelles variables),
+  `tests/api.v8.test.js` (mock Discord + test gateway Discord), `tests/v8.test.js` (test env Discord).
+
+### 20.4 Vérification exigée v8 §20
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 43 tests, 0 fail, dont :
+  gateway **Discord** de bout en bout (mock API Discord : poll → run vibe factice → `POST /messages`
+  reçu avec « pong(salut discord) », mapping persisté, **message de bot ignoré**, audit sans token,
+  `POST /api/gateway/slack/toggle` → 404) et gateway **Telegram** toujours OK (régression couverte).
