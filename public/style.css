@@ -318,6 +318,10 @@ button.danger:hover { background: rgba(255, 107, 94, 0.16); }
 }
 #new-session-btn:hover { filter: brightness(1.1); }
 #session-search { font-size: 12.5px; padding: 7px 11px; border-radius: 999px; background: var(--bg-inset); }
+/* champ de recherche + bouton « Importer une session » (⇪) côte à côte */
+#session-search-row { display: flex; gap: 6px; align-items: center; }
+#session-search-row #session-search { flex: 1; min-width: 0; }
+#session-import-btn { cursor: pointer; flex: 0 0 auto; text-decoration: none; }
 
 .side-list {
   list-style: none;
@@ -1394,6 +1398,14 @@ textarea[id^="project-ctx-"] { font-family: var(--mono); font-size: 12px; }
 #tool-http-block .form-grid, #tool-command-block .form-grid { margin-top: 4px; }
 #tool-cmd-warning { margin: 12px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; border-bottom: none; }
 
+/* ---------- réglages : panneau gateway Telegram (addendum v8 §18) ---------- */
+#gateway-status { margin: 0 0 4px; }
+#gateway-note { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; border-bottom: none; }
+#gateway-panel form { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+#gateway-panel form h3 { margin-top: 0; }
+.gateway-chat-card .card-head .btn-row { margin-top: 0; }
+.gateway-chat-card p.dim { margin: 0; }
+
 /* ---------- réglages : meta + audit ---------- */
 .kv-list { display: grid; grid-template-columns: max-content 1fr; gap: 5px 16px; margin: 0; }
 .kv-list dt { color: var(--fg-faint); font-size: 13px; font-family: var(--mono); text-transform: uppercase; letter-spacing: 0.03em; }
@@ -1462,12 +1474,16 @@ table.audit tr:last-child td { border-bottom: none; }
 #skill-form > .form-grid { padding: 12px 14px; }
 #skill-form .btn-row.skill-actions { padding: 0 14px 14px; margin-top: 0; }
 #skill-content { font-family: var(--mono); font-size: 12px; }
+#skill-sync-form { overflow-y: auto; }
+#skill-sync-form > .form-grid { padding: 12px 14px 0; }
+#skill-sync-form > .dim { margin: 0; padding: 10px 14px 0; }
+#skill-sync-form .btn-row.skill-sync-actions { padding: 0 14px 14px; margin-top: 12px; }
 
-/* ---------- modales « Tâche cron » et « Skill » (même pattern que #project-modal) ---------- */
-#task-modal, #skill-modal { position: fixed; inset: 0; z-index: 63; display: flex; align-items: center; justify-content: center; }
-#task-modal[hidden], #skill-modal[hidden] { display: none; }
-#task-modal-backdrop, #skill-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
-#task-modal-card, #skill-modal-card {
+/* ---------- modales « Tâche cron », « Skill » et « Sync dépôt de skills » (même pattern que #project-modal) ---------- */
+#task-modal, #skill-modal, #skill-sync-modal { position: fixed; inset: 0; z-index: 63; display: flex; align-items: center; justify-content: center; }
+#task-modal[hidden], #skill-modal[hidden], #skill-sync-modal[hidden] { display: none; }
+#task-modal-backdrop, #skill-modal-backdrop, #skill-sync-modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 11, 0.65); }
+#task-modal-card, #skill-modal-card, #skill-sync-modal-card {
   position: relative;
   width: min(640px, 94vw);
   max-height: 84vh;
@@ -1480,15 +1496,15 @@ table.audit tr:last-child td { border-bottom: none; }
   overflow: hidden;
   clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
 }
-#task-modal-head, #skill-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
-#task-modal-title, #skill-modal-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
-#task-modal-close, #skill-modal-close {
+#task-modal-head, #skill-modal-head, #skill-sync-modal-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+#task-modal-title, #skill-modal-title, #skill-sync-modal-title { flex: 1; min-width: 0; font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 15px; overflow-wrap: anywhere; }
+#task-modal-close, #skill-modal-close, #skill-sync-modal-close {
   flex: 0 0 auto;
   width: 28px; height: 28px;
   background: none; border: 1px solid var(--border); border-radius: 50%;
   color: var(--fg-dim); cursor: pointer; font-size: 14px; line-height: 1;
 }
-#task-modal-close:hover, #skill-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
+#task-modal-close:hover, #skill-modal-close:hover, #skill-sync-modal-close:hover { color: var(--fg); border-color: var(--fg-dim); }
 
 /* ---------- responsive ---------- */
 @media (max-width: 900px) {
@@ -1509,6 +1525,6 @@ table.audit tr:last-child td { border-bottom: none; }
   button, .side-list .session-item, .mode-opt { min-height: 40px; }
   .send-btn, .stop-btn { width: 42px; height: 42px; }
   #subagent-modal-card, #conv-modal-card, #room-modal-card { width: min(94vw, 480px); }
-  #task-modal-card, #skill-modal-card { width: min(94vw, 480px); }
+  #task-modal-card, #skill-modal-card, #skill-sync-modal-card { width: min(94vw, 480px); }
   #nav a { padding: 6px 8px; font-size: 12px; }
 }

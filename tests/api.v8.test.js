@@ -284,6 +284,9 @@ test('statique : index.html servi contient la vue Tâches (UI v8)', async () => 
   assert.match(html, /data-route="#\/tasks"/);
   assert.match(html, /id="skill-list"/);
   assert.match(html, /id="export-json-btn"/);
+  assert.match(html, /id="gateway-panel"/);
+  assert.match(html, /id="session-import-btn"/);
+  assert.match(html, /id="skill-sync-btn"/);
   assert.match(r.headers.get('content-security-policy') || '', /script-src 'self'/);
 });
 

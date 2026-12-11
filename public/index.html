@@ -53,7 +53,11 @@
         <button type="button" class="mode-opt" id="mode-bots-btn" data-mode="bots" role="tab" aria-selected="false">Bots</button>
       </div>
       <button type="button" id="new-session-btn" class="primary">+ Nouveau chat</button>
-      <input type="search" id="session-search" placeholder="Rechercher une conversation…" aria-label="Rechercher une conversation">
+      <div id="session-search-row">
+        <input type="search" id="session-search" placeholder="Rechercher une conversation…" aria-label="Rechercher une conversation">
+        <label class="side-add" id="session-import-btn" for="session-import-file" title="Importer une session exportée (JSON)" aria-label="Importer une session (JSON)">⇪</label>
+        <input type="file" id="session-import-file" accept=".json,application/json" hidden>
+      </div>
 
       <div class="sidebar-chat">
         <section class="side-section">
@@ -354,6 +358,7 @@
           <p class="dim small">Chaque skill = un dossier <code>&lt;nom&gt;/SKILL.md</code> (frontmatter <code>name</code>/<code>description</code> + corps markdown). La base <code>~/.vibe/skills</code> est inscriptible depuis cette UI ; <code>~/.agents/skills</code> est en lecture seule. Cochez les skills dans le formulaire d’agent ci-dessus pour les activer (<code>enabled_skills</code>).</p>
           <div class="btn-row" id="skill-actions">
             <button type="button" id="skill-new" class="primary">+ Nouvelle skill</button>
+            <button type="button" id="skill-sync-btn">+ Synchroniser un dépôt</button>
           </div>
           <div id="skill-list" class="card-list"></div>
         </div>
@@ -450,6 +455,45 @@
             <button type="submit" id="mcp-submit" class="primary">Ajouter le serveur</button>
           </div>
         </form>
+
+        <!-- Panneau gateway Telegram (addendum v8 §18) : état de la passerelle, toggle,
+             chats mappés (ouvrir / dissocier / lier), message de test -->
+        <h2>Gateway Telegram</h2>
+        <div class="panel" id="gateway-panel">
+          <h3>Passerelle Telegram (bot)</h3>
+          <p class="dim small">Le serveur interroge l’API Telegram en polling (getUpdates, aucun webhook entrant) : chaque chat est mappé vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée au chat. Configuré via <code>TELEGRAM_BOT_TOKEN</code> côté serveur (jamais affiché ici).</p>
+          <dl id="gateway-status" class="kv-list"></dl>
+          <p id="gateway-note" class="banner error" hidden>TELEGRAM_BOT_TOKEN non défini côté serveur — la passerelle est inactive.</p>
+          <div class="btn-row">
+            <button type="button" id="gateway-toggle-btn" class="primary">Activer</button>
+          </div>
+          <h3>Chats mappés</h3>
+          <div id="gateway-chat-list" class="card-list"></div>
+          <form id="gateway-link-form">
+            <h3>Lier un chat</h3>
+            <div class="form-grid">
+              <label for="gateway-link-chatid">Chat ID Telegram</label>
+              <input type="text" id="gateway-link-chatid" required maxlength="20" placeholder="-1001234567890">
+              <label for="gateway-link-session">Session liée (optionnel)</label>
+              <input type="text" id="gateway-link-session" maxlength="64" placeholder="id d’une session existante (sinon session « telegram: … » créée)">
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="primary">Lier le chat</button>
+            </div>
+          </form>
+          <form id="gateway-test-form">
+            <h3>Tester un message</h3>
+            <div class="form-grid">
+              <label for="gateway-test-chatid">Chat ID</label>
+              <input type="text" id="gateway-test-chatid" required maxlength="20" placeholder="-1001234567890">
+              <label for="gateway-test-text">Texte</label>
+              <textarea id="gateway-test-text" rows="3" maxlength="20000" required placeholder="Message simulé, comme s’il venait de Telegram…"></textarea>
+            </div>
+            <div class="btn-row">
+              <button type="submit">Envoyer le test</button>
+            </div>
+          </form>
+        </div>
 
         <!-- Outils personnalisés exposés à vibe via le pont MCP stdio « vibecodeweb-tools » (addendum v4 §13.4) -->
         <h2>Outils personnalisés</h2>
@@ -662,6 +706,28 @@
         <div class="btn-row skill-actions">
           <button type="submit" id="skill-submit" class="primary">Créer la skill</button>
           <button type="button" id="skill-cancel">Annuler</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- modale « Synchroniser un dépôt de skills » (POST /api/skills/sync, addendum v8 §18) : même pattern que #skill-modal -->
+  <div id="skill-sync-modal" hidden>
+    <div id="skill-sync-modal-backdrop"></div>
+    <div id="skill-sync-modal-card" role="dialog" aria-modal="true" aria-label="Synchroniser un dépôt de skills">
+      <div id="skill-sync-modal-head">
+        <div id="skill-sync-modal-title">Synchroniser un dépôt</div>
+        <button type="button" id="skill-sync-modal-close" title="Fermer (Échap)">×</button>
+      </div>
+      <form id="skill-sync-form">
+        <div class="form-grid">
+          <label for="skill-sync-url">URL du dépôt git</label>
+          <input type="text" id="skill-sync-url" required maxlength="500" placeholder="https://github.com/org/repo.git">
+        </div>
+        <p class="dim small">Clone <code>git clone --depth 1</code> (https: ou file:, sans identifiants dans l’URL) puis copie dans <code>~/.vibe/skills/</code> des dossiers contenant un <code>SKILL.md</code> (<code>&lt;repo&gt;/SKILL.md</code>, <code>&lt;repo&gt;/&lt;nom&gt;/SKILL.md</code>, <code>&lt;repo&gt;/skills/&lt;nom&gt;/SKILL.md</code>) — les noms existants sont ignorés, jamais écrasés.</p>
+        <div class="btn-row skill-sync-actions">
+          <button type="submit" id="skill-sync-submit" class="primary">Synchroniser</button>
+          <button type="button" id="skill-sync-cancel">Annuler</button>
         </div>
       </form>
     </div>

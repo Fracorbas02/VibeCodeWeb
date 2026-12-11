@@ -12,6 +12,11 @@
  *   - §13.4/§13.5 section « Outils personnalisés » dans Réglages : CRUD vcw_*, toggle, exporter
  *     JSON, importer JSON, « (Ré)installer dans vibe » (POST /api/tools/install).
  *   - §13.3 note « contexte auto : <homeDir>/agents/<nom> » sous les agents locaux.
+ *   - Addendum v8 §18 (frontend) : panneau « Gateway Telegram » dans Réglages
+ *     (GET /api/gateway/status, POST …/telegram/toggle, GET/POST/DELETE …/telegram/chats,
+ *     POST …/telegram/test) ; « + Synchroniser un dépôt » dans la section Skills de #/agents
+ *     (POST /api/skills/sync) ; « Importer une session » à côté de la recherche des
+ *     conversations (POST /api/sessions/import, contenu du fichier envoyé UNIQUEMENT là).
  * Conservé de v3 : équipes multi-agents, agents managés Mistral, MCP dans Réglages, hash routing.
  *
  * Règles de sécurité appliquées ici :
@@ -98,6 +103,8 @@ const state = {
   skills: [],            // GET /api/skills (skills ~/.vibe/skills)
   mcp: [],
   tools: [],             // GET /api/tools (outils personnalisés, addendum v4 §13.4)
+  gateway: null,         // GET /api/gateway/status → { telegram:{configured,enabled,polling,chats,lastUpdateId} } (addendum v8 §18)
+  gatewayChats: [],      // GET /api/gateway/telegram/chats → { chats:[{chatId,sessionId,title,createdAt}] }
   cronJobs: [],          // GET /api/cron (tâches planifiées façon Hermes, addendum v8)
   taskRunSessions: {},   // jobId -> sessionId du dernier run manuel (POST /api/cron/:id/run → 202)
   teams: [],             // GET /api/teams
@@ -565,6 +572,31 @@ function renderSessionList() {
 function onSessionSearch() {
   state.sessionFilter = byId('session-search').value;
   renderSessionList();
+}
+
+/* ---------- import d'une session exportée (JSON, addendum v8 §18.2) ----------
+ * Le contenu du fichier n'est envoyé QUE vers POST /api/sessions/import (via api(), donc avec
+ * le header X-Requested-With), jamais ailleurs. Réponse 201 { session } → on recharge la liste
+ * et on sélectionne la session importée (même pattern que la création de chat : loadSessions(id)
+ * puis navigation #/chat). */
+async function onSessionImportFile(ev) {
+  const input = ev.target;
+  const file = input.files && input.files[0];
+  input.value = ''; // permet de re-sélectionner le même fichier
+  if (!file) return;
+  let parsed;
+  try { parsed = JSON.parse(await readFileAsText(file)); }
+  catch { banner('« ' + file.name + ' » : JSON invalide, import annulé.', true); return; }
+  try {
+    const data = await api('/api/sessions/import', { method: 'POST', body: parsed });
+    const s = (data && data.session) || {};
+    banner('Session importée' + (s.title ? ' : « ' + s.title + ' »' : '') + '.', false);
+    await loadSessions(s.id || undefined);
+    if (location.hash !== '#/chat') location.hash = '#/chat';
+    else route();
+  } catch (e) {
+    if (e.status !== 401) banner('Import : ' + e.message, true);
+  }
 }
 
 /* ---------- rail Agents (sidebar) : clic = ouvrir un chat avec cet agent ---------- */
@@ -3934,6 +3966,7 @@ async function loadSettingsView() {
     if (e.status !== 401) banner(e.message, true);
   }
   await loadMcpList();
+  try { await loadGateway(); } catch { /* 401 → écran de login via api() */ }
   try { await loadTools(); } catch { /* 401 → écran de login via api() */ }
   // aperçu seulement : page dédiée #/audit pour la liste complète (sinon « le bordel »)
   try {
@@ -3948,6 +3981,212 @@ async function loadAuditView() {
   try {
     const data = await api('/api/audit?limit=1000');
     renderAudit((data && data.entries) || [], 'audit-list-full');
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- panneau « Gateway Telegram » (vue Réglages, addendum v8 §18) ----------
+ * Contrat API (src/features/gateway.js) :
+ *   GET    /api/gateway/status                    → { telegram:{ configured, enabled, polling, chats, lastUpdateId } }
+ *   POST   /api/gateway/telegram/toggle {enabled} → { telegram:{…} } (503 not_configured si TELEGRAM_BOT_TOKEN absent)
+ *   GET    /api/gateway/telegram/chats            → { chats:[{ chatId, sessionId, title, createdAt }] }
+ *   POST   /api/gateway/telegram/chats {chatId, sessionId?} → 201 { chat }
+ *   DELETE /api/gateway/telegram/chats/:chatId    → { ok:true } (unlink ; la session est conservée)
+ *   POST   /api/gateway/telegram/test {chatId, text} → 202 { enqueued:true, queueDepth }
+ * Toutes les mutations passent par api() (header X-Requested-With). */
+const RE_GW_CHAT_ID = /^-?\d{1,19}$/; // même validation que RE_CHAT_ID côté serveur
+
+async function loadGateway() {
+  try {
+    const data = await api('/api/gateway/status');
+    state.gateway = (data && data.telegram) || null;
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.gateway = null; // route absente (backend sans gateway) : panneau inactif, note affichée
+  }
+  renderGatewayStatus();
+  try { await loadGatewayChats(); } catch (e) { if (e.status !== 401) banner(e.message, true); }
+}
+
+function renderGatewayStatus() {
+  const dl = byId('gateway-status');
+  const note = byId('gateway-note');
+  const btn = byId('gateway-toggle-btn');
+  if (!dl) return;
+  dl.replaceChildren();
+  const t = state.gateway;
+  const addRow = (k) => {
+    dl.appendChild(el('dt', null, k));
+    const dd = el('dd');
+    dl.appendChild(dd);
+    return dd;
+  };
+  if (!t) {
+    addRow('État').textContent = 'indisponible (route /api/gateway/status absente côté serveur)';
+    if (note) {
+      note.hidden = false;
+      note.textContent = 'Route /api/gateway indisponible pour l’instant (backend sans passerelle) — panneau inactif.';
+    }
+    if (btn) { btn.disabled = true; btn.textContent = 'Activer'; btn.classList.remove('danger'); }
+    return;
+  }
+  addRow('Configuration').textContent = t.configured ? 'configurée' : 'non configurée';
+  const ddEtat = addRow('État');
+  ddEtat.appendChild(el('span', 'badge ' + (t.enabled ? 'ok' : 'off'), t.enabled ? 'activée' : 'désactivée'));
+  if (t.polling) ddEtat.appendChild(el('span', 'badge run', 'polling actif'));
+  addRow('Chats mappés').textContent = String(t.chats);
+  addRow('lastUpdateId').textContent = t.lastUpdateId == null ? '—' : String(t.lastUpdateId);
+  if (note) {
+    note.hidden = t.configured;
+    if (!t.configured) note.textContent = 'TELEGRAM_BOT_TOKEN non défini côté serveur — la passerelle est inactive.';
+  }
+  if (btn) {
+    btn.disabled = !t.configured;
+    btn.textContent = t.enabled ? 'Désactiver' : 'Activer';
+    btn.classList.toggle('danger', !!t.enabled);
+    btn.classList.toggle('primary', !t.enabled);
+  }
+}
+
+async function loadGatewayChats() {
+  const box = byId('gateway-chat-list');
+  try {
+    const data = await api('/api/gateway/telegram/chats');
+    state.gatewayChats = (data && data.chats) || [];
+  } catch (e) {
+    if (e.status === 401) throw e;
+    state.gatewayChats = [];
+    if (box) {
+      box.replaceChildren();
+      box.appendChild(el('p', 'empty', 'Chats indisponibles — ' + e.message + '.'));
+    }
+    return;
+  }
+  renderGatewayChats();
+}
+
+function renderGatewayChats() {
+  const box = byId('gateway-chat-list');
+  if (!box) return;
+  box.replaceChildren();
+  if (!state.gatewayChats.length) {
+    box.appendChild(el('p', 'empty', 'Aucun chat Telegram mappé — liez-en un ci-dessous.'));
+    return;
+  }
+  for (const c of state.gatewayChats) {
+    const card = el('div', 'card gateway-chat-card');
+    card.dataset.chatid = c.chatId;
+    const head = el('div', 'card-head');
+    head.appendChild(el('strong', null, c.title || ('chat ' + c.chatId)));
+    head.appendChild(el('span', 'badge dir', String(c.chatId)));
+    const btns = el('div', 'btn-row');
+    const open = el('button', 'btn-mini', 'Ouvrir');
+    open.type = 'button';
+    open.dataset.action = 'open';
+    open.dataset.chatid = c.chatId;
+    open.dataset.sessionid = c.sessionId || '';
+    open.title = 'Ouvrir la session liée dans le chat (' + (c.sessionId || '—') + ')';
+    const unlink = el('button', 'btn-mini danger', 'Dissocier');
+    unlink.type = 'button';
+    unlink.dataset.action = 'unlink';
+    unlink.dataset.chatid = c.chatId;
+    unlink.title = 'Dissocier ce chat (la session liée est conservée)';
+    btns.appendChild(open);
+    btns.appendChild(unlink);
+    head.appendChild(btns);
+    card.appendChild(head);
+    card.appendChild(el('p', 'dim small',
+      'session : ' + (c.sessionId || '—') + (c.createdAt ? ' · créé ' + fmtRel(c.createdAt) : '')));
+    box.appendChild(card);
+  }
+}
+
+async function onGatewayChatListClick(ev) {
+  const b = ev.target.closest('button[data-action]');
+  if (!b) return;
+  const chatId = b.dataset.chatid;
+  if (b.dataset.action === 'open') {
+    const sid = b.dataset.sessionid;
+    if (!sid) { banner('Ce chat n’est lié à aucune session.', true); return; }
+    try {
+      // même pattern qu’un clic sur la sidebar / qu’une création de chat
+      await loadSessions(sid);
+      if (location.hash !== '#/chat') location.hash = '#/chat';
+      else route();
+    } catch (e) {
+      if (e.status !== 401) banner(e.message, true);
+    }
+    return;
+  }
+  if (b.dataset.action === 'unlink') {
+    if (!confirm('Dissocier le chat ' + chatId + ' ? La session liée est conservée.')) return;
+    try {
+      await api('/api/gateway/telegram/chats/' + encodeURIComponent(chatId), { method: 'DELETE' });
+      banner('Chat ' + chatId + ' dissocié (session conservée).', false);
+      await loadGateway(); // rafraîchit la liste + le panneau d’état (compteur de chats)
+    } catch (e) {
+      if (e.status !== 401) banner(e.message, true);
+    }
+  }
+}
+
+async function onGatewayToggle() {
+  const t = state.gateway;
+  if (!t || !t.configured) {
+    banner('Passerelle non configurée : TELEGRAM_BOT_TOKEN non défini côté serveur.', true);
+    return;
+  }
+  try {
+    const data = await api('/api/gateway/telegram/toggle', { method: 'POST', body: { enabled: !t.enabled } });
+    state.gateway = (data && data.telegram) || null;
+    banner('Passerelle Telegram ' + (state.gateway && state.gateway.enabled ? 'activée.' : 'désactivée.'), false);
+  } catch (e) {
+    if (e.status === 503 || e.code === 'not_configured') banner('Passerelle non configurée : TELEGRAM_BOT_TOKEN non défini côté serveur.', true);
+    else if (e.status !== 401) banner(e.message, true);
+  }
+  renderGatewayStatus(); // rafraîchit le panneau (bouton Activer/Désactiver, badges)
+}
+
+async function onGatewayLinkSubmit(ev) {
+  ev.preventDefault();
+  const chatId = byId('gateway-link-chatid').value.trim();
+  const sessionId = byId('gateway-link-session').value.trim();
+  if (!RE_GW_CHAT_ID.test(chatId)) {
+    banner('chatId invalide (entier Telegram attendu, ex. -1001234567890).', true);
+    return;
+  }
+  const body = { chatId };
+  if (sessionId) body.sessionId = sessionId; // vide → le serveur crée la session « telegram: … »
+  try {
+    const data = await api('/api/gateway/telegram/chats', { method: 'POST', body });
+    ev.target.reset();
+    banner('Chat ' + chatId + ' lié' +
+      (data && data.chat && data.chat.sessionId ? ' à la session ' + data.chat.sessionId : '') + '.', false);
+    await loadGateway();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+async function onGatewayTestSubmit(ev) {
+  ev.preventDefault();
+  const chatId = byId('gateway-test-chatid').value.trim();
+  const text = byId('gateway-test-text').value;
+  if (!RE_GW_CHAT_ID.test(chatId)) {
+    banner('chatId invalide (entier Telegram attendu, ex. -1001234567890).', true);
+    return;
+  }
+  if (!text.trim() || text.length > 20000) {
+    banner('Texte requis (1…20 000 caractères).', true);
+    return;
+  }
+  try {
+    const data = await api('/api/gateway/telegram/test', { method: 'POST', body: { chatId, text } });
+    ev.target.reset();
+    const depth = data && data.queueDepth != null ? ' (file : ' + data.queueDepth + ' message(s))' : '';
+    banner('Message de test mis en file sur le chat ' + chatId + depth + '.', false);
+    await loadGateway();
   } catch (e) {
     if (e.status !== 401) banner(e.message, true);
   }
@@ -4667,6 +4906,45 @@ async function onSkillSubmit(ev) {
   }
 }
 
+/* ---------- sync d'un dépôt de skills (POST /api/skills/sync, addendum v8 §18) ----------
+ * Contrat : POST /api/skills/sync { url } → 201 { synced, skipped, names } ;
+ * 400 url invalide (https: ou file:, sans credentials), 502 si git clone échoue. */
+function openSkillSyncModal() {
+  const modal = byId('skill-sync-modal');
+  if (!modal) return;
+  byId('skill-sync-form').reset();
+  modal.hidden = false;
+  byId('skill-sync-url').focus();
+}
+
+function closeSkillSyncModal() {
+  const m = byId('skill-sync-modal');
+  if (m) m.hidden = true;
+}
+
+async function onSkillSyncSubmit(ev) {
+  ev.preventDefault();
+  const url = byId('skill-sync-url').value.trim();
+  if (!url) { banner('URL du dépôt requise.', true); return; }
+  const btn = byId('skill-sync-submit');
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/skills/sync', { method: 'POST', body: { url } });
+    const synced = (data && data.synced) || 0;
+    const skipped = (data && data.skipped) || 0;
+    const names = (data && Array.isArray(data.names)) ? data.names : [];
+    closeSkillSyncModal();
+    banner(synced + ' skill(s) synchronisée(s)' +
+      (names.length ? ' : ' + names.join(', ') : '') +
+      (skipped ? ' — ' + skipped + ' ignorée(s) (nom déjà existant)' : '') + '.', false);
+    await refreshSkills();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true); // 400 / 502 : message de l'API
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ---------- export de la session courante (JSON / MD, addendum v8) ----------
  * GET /api/sessions/:id/export?format=json|md → pièce jointe (Content-Disposition).
  * GET : pas de header X-Requested-With requis ; fetch en connect-src 'self', téléchargement
@@ -4707,6 +4985,7 @@ function wireEvents() {
   byId('logout-btn').addEventListener('click', onLogout);
   byId('new-session-btn').addEventListener('click', onNewSession);
   byId('session-search').addEventListener('input', onSessionSearch);
+  byId('session-import-file').addEventListener('change', onSessionImportFile);
   byId('session-list').addEventListener('click', onSessionListClick);
   const projectSidebarList = byId('project-list');
   if (projectSidebarList) projectSidebarList.addEventListener('click', onProjectSidebarClick);
@@ -4763,6 +5042,8 @@ function wireEvents() {
     if (taskModal && !taskModal.hidden) closeTaskModal();
     const skillModal = byId('skill-modal');
     if (skillModal && !skillModal.hidden) closeSkillModal();
+    const skillSyncModal = byId('skill-sync-modal');
+    if (skillSyncModal && !skillSyncModal.hidden) closeSkillSyncModal();
   });
   byId('composer').addEventListener('submit', onSend);
   byId('composer-stop').addEventListener('click', onStop);
@@ -4863,6 +5144,11 @@ function wireEvents() {
   byId('mistral-form').addEventListener('submit', onMistralSubmit);
   byId('settings-form').addEventListener('submit', onSettingsSubmit);
   byId('mcp-form').addEventListener('submit', onMcpSubmit);
+  // panneau « Gateway Telegram » (vue Réglages, addendum v8 §18)
+  byId('gateway-toggle-btn').addEventListener('click', onGatewayToggle);
+  byId('gateway-chat-list').addEventListener('click', onGatewayChatListClick);
+  byId('gateway-link-form').addEventListener('submit', onGatewayLinkSubmit);
+  byId('gateway-test-form').addEventListener('submit', onGatewayTestSubmit);
   // §13.4/§13.5 — outils personnalisés
   byId('tool-new').addEventListener('click', onToolNew);
   byId('tool-export').addEventListener('click', onToolExport);
@@ -4902,6 +5188,12 @@ function wireEvents() {
   byId('skill-modal-close').addEventListener('click', closeSkillModal);
   byId('skill-modal-backdrop').addEventListener('click', closeSkillModal);
   byId('skill-cancel').addEventListener('click', closeSkillModal);
+  // modale « Synchroniser un dépôt de skills » (POST /api/skills/sync)
+  byId('skill-sync-btn').addEventListener('click', openSkillSyncModal);
+  byId('skill-sync-form').addEventListener('submit', onSkillSyncSubmit);
+  byId('skill-sync-modal-close').addEventListener('click', closeSkillSyncModal);
+  byId('skill-sync-modal-backdrop').addEventListener('click', closeSkillSyncModal);
+  byId('skill-sync-cancel').addEventListener('click', closeSkillSyncModal);
 }
 
 /* ---------- démarrage ---------- */
