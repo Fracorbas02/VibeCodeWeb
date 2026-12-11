@@ -59,6 +59,9 @@ export function parseCronExpr(expr) {
     dom: parseCronField(parts[2], 1, 31),
     mon: parseCronField(parts[3], 1, 12, MONTH_NAMES),
     dow: parseCronField(parts[4], 0, 7, DOW_NAMES),
+    // « restreint » = champ explicitement borné (pas exactement « * ») — utilisé pour la règle OU dom/dow
+    domRestricted: parts[2] !== '*',
+    dowRestricted: parts[4] !== '*',
   };
 }
 
@@ -69,11 +72,10 @@ export function parseCronExpr(expr) {
 export function parseSchedule(s) {
   if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('schedule requis (objet)');
   if (s.kind === 'interval') {
-    const n = Number(s.everySec);
-    if (!Number.isInteger(n) || n < 30 || n > 31536000) {
+    if (typeof s.everySec !== 'number' || !Number.isInteger(s.everySec) || s.everySec < 30 || s.everySec > 31536000) {
       throw new Error('schedule.interval.everySec invalide (entier 30..31536000 attendu)');
     }
-    return { kind: 'interval', everySec: n };
+    return { kind: 'interval', everySec: s.everySec };
   }
   if (s.kind === 'cron') {
     if (typeof s.expr !== 'string' || !s.expr.trim()) throw new Error('schedule.cron.expr requis (chaîne 5 champs)');
@@ -84,13 +86,11 @@ export function parseSchedule(s) {
 }
 
 function dayMatches(parsed, d) {
-  const domRestricted = parsed.dom.size < 31;
-  const dowRestricted = parsed.dow.size < 8; // 0..7 mais 7 ramené à 0 → max 7 valeurs distinctes
   const domOk = parsed.dom.has(d.getDate());
   const dowOk = parsed.dow.has(d.getDay());
-  if (domRestricted && dowRestricted) return domOk || dowOk; // sémantique vixie : OU si les deux sont restreints
-  if (domRestricted) return domOk;
-  if (dowRestricted) return dowOk;
+  if (parsed.domRestricted && parsed.dowRestricted) return domOk || dowOk; // sémantique vixie : OU si les deux sont restreints
+  if (parsed.domRestricted) return domOk;
+  if (parsed.dowRestricted) return dowOk;
   return true;
 }
 

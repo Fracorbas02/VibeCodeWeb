@@ -14,6 +14,7 @@ import { createSseHub } from './src/core/sse.js';
 import { createVibeBridge } from './src/core/vibe.js';
 import { scanSubagents } from './src/core/vibe-acp.js';
 import { loadFeatures } from './src/core/features.js';
+import { searchSessions, sessionToMarkdown } from './src/core/search.js'; // addendum v8 — recherche/export de sessions
 import { createMistralBridge } from './src/features/mistral.js'; // addendum v3 §12.4
 
 const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
@@ -226,6 +227,45 @@ api('PUT', '/api/settings', ({ res, body, ip }) => {
 
 api('GET', '/api/sessions', ({ res }) => {
   sendJson(res, 200, { sessions: store.listSessions().map(stripEntries) });
+});
+
+// addendum v8 — recherche plein texte dans les discussions (façon Hermes « sessions search »).
+// ENREGISTRÉE AVANT /api/sessions/:id : le routeur prend la 1re route qui match, et « search »
+// validerait sinon RE_ID comme id de session.
+api('GET', '/api/sessions/search', ({ res, query, ip }) => {
+  const q = typeof query.q === 'string' ? query.q : '';
+  if (q.trim().length < 2) {
+    return httpError(res, 400, 'bad_request', 'paramètre q requis (>= 2 caractères)');
+  }
+  const result = searchSessions(store.listSessions(), q);
+  audit(ip, 'sessions.search', `len:${q.trim().length}`, `hits:${result.hits.length}`); // jamais la requête elle-même
+  sendJson(res, 200, result);
+});
+
+// addendum v8 — export d'une session (JSON complet ou transcript markdown), en pièce jointe
+api('GET', '/api/sessions/:id/export', ({ res, params, query, ip }) => {
+  const s = getSessionOrError(params, res);
+  if (!s) return;
+  const format = query.format === 'md' ? 'md' : 'json';
+  const safeTitle = (s.title || s.id).replace(/[^\p{L}\p{N}_.-]+/gu, '_').slice(0, 80);
+  if (format === 'md') {
+    const body = sessionToMarkdown(s);
+    audit(ip, 'session.export', s.id, 'md');
+    res.writeHead(200, {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="session-${safeTitle}.md"`,
+    });
+    res.end(body);
+    return;
+  }
+  audit(ip, 'session.export', s.id, 'json');
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Disposition': `attachment; filename="session-${safeTitle}.json"`,
+  });
+  res.end(JSON.stringify({ exportedAt: new Date().toISOString(), session: s }, null, 2));
 });
 
 api('POST', '/api/sessions', ({ res, body, ip }) => {

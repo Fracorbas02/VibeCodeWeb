@@ -198,6 +198,87 @@ function nativeProfilesList() {
   return { text: `Profils disponibles (${names.length}) :\n${out.join('\n')}` };
 }
 
+/* vcw_skills_list / vcw_skills_read : catalogue des skills (~/.vibe/skills, ~/.agents/skills).
+ * vcw_cron_list : liste des tâches planifiées (data/cron.json) — lecture seule ici,
+ * la création/modification se fait via l'API web /api/cron. */
+const RE_SKILL_SEG = /^[A-Za-z0-9_.-]{1,80}$/;
+const VIBE_HOME_DIR = process.env.VIBE_HOME || process.env.HOME || os.homedir();
+
+function skillBases() {
+  return [
+    { base: path.join(VIBE_HOME_DIR, '.vibe', 'skills'), scope: '~/.vibe/skills' },
+    { base: path.join(VIBE_HOME_DIR, '.agents', 'skills'), scope: '~/.agents/skills' },
+  ];
+}
+
+function skillFrontmatter(text) {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  if (!m) return { name: '', description: '' };
+  const get = (k) => {
+    const r = new RegExp(`^${k}:\\s*(.+)$`, 'm').exec(m[1]);
+    return r ? r[1].trim() : '';
+  };
+  return { name: get('name'), description: get('description') };
+}
+
+function nativeSkillsList() {
+  const out = [];
+  for (const { base, scope } of skillBases()) {
+    let subs = [];
+    try {
+      subs = fs.readdirSync(base).filter((n) => RE_SKILL_SEG.test(n) && fs.statSync(path.join(base, n)).isDirectory());
+    } catch { continue; }
+    for (const sub of subs.sort()) {
+      const file = path.join(base, sub, 'SKILL.md');
+      if (!fs.existsSync(file)) continue;
+      const fm = skillFrontmatter(readTextSafe(file, 4000));
+      out.push(`- ${fm.name || sub}${fm.description ? ` — ${fm.description}` : ''} (${scope})`);
+    }
+  }
+  return { text: out.length ? `Skills disponibles (${out.length}) :\n${out.join('\n')}` : 'Aucune skill trouvée (~/.vibe/skills et ~/.agents/skills vides).' };
+}
+
+function nativeSkillRead(args) {
+  const name = String((args && args.name) || '').trim();
+  if (!RE_SKILL_SEG.test(name)) return { isError: true, text: 'name invalide (segment ^[A-Za-z0-9_.-]{1,80}$)' };
+  for (const { base, scope } of skillBases()) {
+    const root = path.resolve(base);
+    const file = path.join(root, name, 'SKILL.md');
+    let real;
+    try { real = fs.realpathSync(file); } catch { continue; }
+    if (real !== path.join(root, name) && !real.startsWith(root + path.sep)) continue; // hors racine
+    if (!fs.existsSync(real)) continue;
+    return { text: `# Skill ${name} (${scope})\n\n${readTextSafe(real)}` };
+  }
+  return { isError: true, text: `skill « ${name} » introuvable` };
+}
+
+function nativeCronList() {
+  let jobs = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'cron.json'), 'utf8'));
+    jobs = Array.isArray(raw) ? raw : raw && Array.isArray(raw.jobs) ? raw.jobs : [];
+  } catch {
+    return { text: 'Aucune tâche planifiée (data/cron.json absent ou vide).' };
+  }
+  if (!jobs.length) return { text: 'Aucune tâche planifiée.' };
+  const fmtSched = (s) =>
+    !s ? '(schedule invalide)'
+    : s.kind === 'interval' ? `toutes les ${s.everySec} s`
+    : `cron « ${s.expr} »`;
+  const lines = jobs.map((j) => {
+    const next = Number.isFinite(j.nextRunAt) ? new Date(j.nextRunAt).toISOString() : '—';
+    const last = j.lastRunAt || '—';
+    return (
+      `- ${j.name} [${j.enabled ? 'ON' : 'OFF'}] id=${j.id}\n` +
+      `  schedule: ${fmtSched(j.schedule)} | prochaine exécution: ${next} | dernière: ${last} (${j.lastStatus || 'jamais'}) | runs: ${j.runCount || 0}` +
+      (j.sessionId ? ` | session: ${j.sessionId}` : '') +
+      `\n  prompt: ${String(j.prompt || '').slice(0, 500)}`
+    );
+  });
+  return { text: `Tâches planifiées (${jobs.length}) :\n\n${lines.join('\n\n')}` };
+}
+
 const NATIVE_TOOLS = [
   {
     name: 'vcw_sessions_search',
@@ -229,6 +310,24 @@ const NATIVE_TOOLS = [
       required: ['profile', 'content'],
     },
     run: nativeMemoryWrite,
+  },
+  {
+    name: 'vcw_skills_list',
+    description: 'Liste les skills disponibles (~/.vibe/skills, ~/.agents/skills) avec leur description.',
+    inputSchema: { type: 'object', properties: {} },
+    run: nativeSkillsList,
+  },
+  {
+    name: 'vcw_skills_read',
+    description: 'Lit le contenu complet (SKILL.md) d\'une skill par son nom.',
+    inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'nom de la skill (dossier)' } }, required: ['name'] },
+    run: nativeSkillRead,
+  },
+  {
+    name: 'vcw_cron_list',
+    description: 'Liste les tâches planifiées (cron) de ce serveur VibeCodeWeb : planning, prochaine exécution, dernier run, prompt.',
+    inputSchema: { type: 'object', properties: {} },
+    run: nativeCronList,
   },
 ];
 
