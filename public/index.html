@@ -446,144 +446,170 @@
 
       <!-- Vue réglages : réglages globaux + MCP + méta + audit -->
       <section id="view-settings" class="view" hidden>
-        <h2>Réglages</h2>
-        <button type="button" id="settings-goto-agents" class="btn-like settings-shortcut">🤖 Gérer les agents →</button>
-        <form id="settings-form" class="panel">
-          <h3>Choix appliqués automatiquement aux nouvelles sessions</h3>
-          <div class="form-grid">
-            <label for="set-model">Modèle par défaut</label>
-            <select id="set-model"></select>
-            <label for="set-agent">Agent par défaut</label>
-            <select id="set-agent"></select>
-            <label for="set-profile">Profil par défaut (si aucun agent choisi)</label>
-            <select id="set-profile"></select>
-            <label for="set-approval">Politique d’approbation</label>
-            <select id="set-approval"></select>
+        <div class="settings-float-backdrop" id="settings-float-backdrop"></div>
+        <div class="settings-float" id="settings-float" role="dialog" aria-modal="true" aria-label="Réglages">
+          <div class="settings-float-head">
+            <h2>Réglages</h2>
+            <button type="button" id="settings-close" class="btn-mini" title="Fermer les réglages (Échap)">✕ Fermer</button>
           </div>
-          <div class="btn-row">
-            <button type="submit" id="settings-save" class="primary">Enregistrer</button>
-          </div>
-        </form>
-
-        <h2>Outils &amp; connecteurs MCP</h2>
-        <div id="mcp-list" class="card-list"></div>
-        <form id="mcp-form" class="panel">
-          <h3>Ajouter un serveur MCP</h3>
-          <div class="form-grid">
-            <label for="mcp-name">Nom</label>
-            <input type="text" id="mcp-name" required maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="filesystem">
-            <label for="mcp-transport">Transport</label>
-            <select id="mcp-transport">
-              <option value="stdio">stdio</option>
-              <option value="http">http</option>
-              <option value="streamable-http">streamable-http</option>
-            </select>
-            <label for="mcp-url">URL (http / streamable-http)</label>
-            <input type="text" id="mcp-url" placeholder="https://…">
-            <label for="mcp-command">Commande (stdio)</label>
-            <input type="text" id="mcp-command" placeholder="npx">
-            <label for="mcp-args">Arguments, séparés par des espaces (stdio)</label>
-            <input type="text" id="mcp-args" placeholder="-y @modelcontextprotocol/server-filesystem">
-            <label for="mcp-env">Variables d’environnement (une K=V par ligne)</label>
-            <textarea id="mcp-env" rows="3" placeholder="API_KEY=…"></textarea>
-            <label for="mcp-headers">En-têtes HTTP (un N=V par ligne)</label>
-            <textarea id="mcp-headers" rows="2" placeholder="Authorization=Bearer …"></textarea>
-            <label for="mcp-apikeyenv">Variable d’environnement contenant la clé API</label>
-            <input type="text" id="mcp-apikeyenv" placeholder="MCP_API_KEY">
-          </div>
-          <div class="btn-row">
-            <button type="submit" id="mcp-submit" class="primary">Ajouter le serveur</button>
-          </div>
-        </form>
-
-        <!-- Panneau gateway multi-plateformes (addendum v8 §18/§20) : app.js rend UN sous-panneau
-             par plateforme exposée par GET /api/gateway/status (telegram, discord…) dans ce
-             conteneur — id="gateway-panel" conservé tel quel (test d’intégration) -->
-        <h2>Gateway</h2>
-        <p class="dim">Passerelles de chat <em>sortantes</em> (polling, aucun webhook entrant) : chaque room est mappée vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Tokens définis côté serveur uniquement (<code>TELEGRAM_BOT_TOKEN</code>, <code>DISCORD_BOT_TOKEN</code> — jamais affichés ici).</p>
-        <div id="gateway-panel"></div>
-
-        <!-- Panneau « Sauvegarde » façon « hermes backup » (backend v8 §23, src/features/backup.js) :
-             GET /api/backup/export → pièce jointe JSON ; POST /api/backup/restore (bundle ≤ 1 MiB) → écrase l'état serveur. -->
-        <h2>Sauvegarde</h2>
-        <div id="backup-panel" class="panel">
-          <h3>Exporter / restaurer l’état du serveur</h3>
-          <p class="dim small">L’export produit un bundle JSON (<code>vibecodeweb-backup-….json</code>) : sessions, équipes, projets, réglages, outils, cron, kanban, gateway, profils, skills et agents vibe — aucun secret. La restauration réécrit ces éléments côté serveur et <strong>écrase l’état actuel</strong> ; un redémarrage du serveur est conseillé ensuite.</p>
-          <div class="btn-row">
-            <button type="button" id="backup-export-btn" class="primary">Exporter la sauvegarde (JSON)</button>
-            <button type="button" id="backup-restore-btn">Restaurer une sauvegarde…</button>
-            <input type="file" id="backup-restore-file" accept=".json,application/json" hidden>
-          </div>
-        </div>
-
-        <!-- Outils personnalisés exposés à vibe via le pont MCP stdio « vibecodeweb-tools » (addendum v4 §13.4) -->
-        <h2>Outils personnalisés</h2>
-        <p class="dim">Outils <code>vcw_*</code> appelables par vibe via le pont MCP <code>vibecodeweb-tools</code> (persistés dans <code>data/tools.json</code>). Les en-têtes peuvent contenir des clés : ils sont masqués dans la liste.</p>
-        <div class="btn-row" id="tool-actions">
-          <button type="button" id="tool-new" class="primary">+ Nouvel outil</button>
-          <button type="button" id="tool-export">Exporter JSON</button>
-          <label class="btn-like" for="tool-import-file">Importer JSON</label>
-          <input type="file" id="tool-import-file" accept="application/json,.json" hidden>
-          <button type="button" id="tool-install">« (Ré)installer dans vibe »</button>
-          <span id="tool-install-status" class="dim small"></span>
-        </div>
-        <div id="tool-list" class="card-list"></div>
-        <form id="tool-form" class="panel" hidden>
-          <h3 id="tool-form-title">Nouvel outil personnalisé</h3>
-          <input type="hidden" id="tool-id">
-          <div class="form-grid">
-            <label for="tool-name">Nom (exposé sous vcw_&lt;nom&gt;)</label>
-            <input type="text" id="tool-name" required maxlength="64" pattern="[a-z][a-z0-9_]{0,63}" placeholder="ma_tache">
-            <label for="tool-description">Description (requise)</label>
-            <input type="text" id="tool-description" required maxlength="2000" placeholder="À quoi sert cet outil…">
-            <label for="tool-type">Type</label>
-            <select id="tool-type">
-              <option value="http">http</option>
-              <option value="command">command</option>
-            </select>
-            <label for="tool-params">Params (JSON schema, objet)</label>
-            <textarea id="tool-params" rows="5" spellcheck="false" placeholder='{"type":"object","properties":{...},"required":[...]}'></textarea>
-          </div>
-          <div id="tool-http-block">
+          <div class="settings-float-body">
+            <!-- §42 : sidebar des catégories — ajouter une catégorie = ajouter un bloc
+                 <section class="settings-cat" data-cat="…"> ici + une entrée dans SETTINGS_CATS (app.js) -->
+            <nav id="settings-nav" class="settings-nav" aria-label="Catégories de réglages"></nav>
+            <div id="settings-content" class="settings-content">
+              <section class="settings-cat" id="cat-general" data-cat="general">
+          <h2>Réglages</h2>
+          <button type="button" id="settings-goto-agents" class="btn-like settings-shortcut">🤖 Gérer les agents →</button>
+          <form id="settings-form" class="panel">
+            <h3>Choix appliqués automatiquement aux nouvelles sessions</h3>
             <div class="form-grid">
-              <label for="tool-method">Méthode HTTP</label>
-              <select id="tool-method">
-                <option>GET</option>
-                <option>POST</option>
-                <option>PUT</option>
-                <option>PATCH</option>
-                <option>DELETE</option>
+              <label for="set-model">Modèle par défaut</label>
+              <select id="set-model"></select>
+              <label for="set-agent">Agent par défaut</label>
+              <select id="set-agent"></select>
+              <label for="set-profile">Profil par défaut (si aucun agent choisi)</label>
+              <select id="set-profile"></select>
+              <label for="set-approval">Politique d’approbation</label>
+              <select id="set-approval"></select>
+            </div>
+            <div class="btn-row">
+              <button type="submit" id="settings-save" class="primary">Enregistrer</button>
+            </div>
+          </form>
+
+              </section>
+              <section class="settings-cat" id="cat-mcp" data-cat="mcp">
+          <h2>Outils &amp; connecteurs MCP</h2>
+          <div id="mcp-list" class="card-list"></div>
+          <form id="mcp-form" class="panel">
+            <h3>Ajouter un serveur MCP</h3>
+            <div class="form-grid">
+              <label for="mcp-name">Nom</label>
+              <input type="text" id="mcp-name" required maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="filesystem">
+              <label for="mcp-transport">Transport</label>
+              <select id="mcp-transport">
+                <option value="stdio">stdio</option>
+                <option value="http">http</option>
+                <option value="streamable-http">streamable-http</option>
               </select>
-              <label for="tool-url">URL (http(s) uniquement)</label>
-              <input type="text" id="tool-url" placeholder="https://api.exemple.com/…">
-              <label for="tool-headers">En-têtes (un N=V par ligne)</label>
-              <textarea id="tool-headers" rows="2" placeholder="Authorization=Bearer …"></textarea>
-              <label for="tool-body">Corps (template, ex. JSON avec {{param}})</label>
-              <textarea id="tool-body" rows="3" spellcheck="false" placeholder='{"q": "{{query}}"}'></textarea>
+              <label for="mcp-url">URL (http / streamable-http)</label>
+              <input type="text" id="mcp-url" placeholder="https://…">
+              <label for="mcp-command">Commande (stdio)</label>
+              <input type="text" id="mcp-command" placeholder="npx">
+              <label for="mcp-args">Arguments, séparés par des espaces (stdio)</label>
+              <input type="text" id="mcp-args" placeholder="-y @modelcontextprotocol/server-filesystem">
+              <label for="mcp-env">Variables d’environnement (une K=V par ligne)</label>
+              <textarea id="mcp-env" rows="3" placeholder="API_KEY=…"></textarea>
+              <label for="mcp-headers">En-têtes HTTP (un N=V par ligne)</label>
+              <textarea id="mcp-headers" rows="2" placeholder="Authorization=Bearer …"></textarea>
+              <label for="mcp-apikeyenv">Variable d’environnement contenant la clé API</label>
+              <input type="text" id="mcp-apikeyenv" placeholder="MCP_API_KEY">
+            </div>
+            <div class="btn-row">
+              <button type="submit" id="mcp-submit" class="primary">Ajouter le serveur</button>
+            </div>
+          </form>
+
+              </section>
+              <section class="settings-cat" id="cat-gateway" data-cat="gateway">
+          <!-- Panneau gateway multi-plateformes (addendum v8 §18/§20) : app.js rend UN sous-panneau
+               par plateforme exposée par GET /api/gateway/status (telegram, discord…) dans ce
+               conteneur — id="gateway-panel" conservé tel quel (test d’intégration) -->
+          <h2>Gateway</h2>
+          <p class="dim">Passerelles de chat <em>sortantes</em> (polling, aucun webhook entrant) : chaque room est mappée vers une session VibeCodeWeb, un message entrant lance un run vibe et la dernière réponse assistant est renvoyée à la room. Tokens définis côté serveur uniquement (<code>TELEGRAM_BOT_TOKEN</code>, <code>DISCORD_BOT_TOKEN</code> — jamais affichés ici).</p>
+          <div id="gateway-panel"></div>
+
+              </section>
+              <section class="settings-cat" id="cat-backup" data-cat="backup">
+          <!-- Panneau « Sauvegarde » façon « hermes backup » (backend v8 §23, src/features/backup.js) :
+               GET /api/backup/export → pièce jointe JSON ; POST /api/backup/restore (bundle ≤ 1 MiB) → écrase l'état serveur. -->
+          <h2>Sauvegarde</h2>
+          <div id="backup-panel" class="panel">
+            <h3>Exporter / restaurer l’état du serveur</h3>
+            <p class="dim small">L’export produit un bundle JSON (<code>vibecodeweb-backup-….json</code>) : sessions, équipes, projets, réglages, outils, cron, kanban, gateway, profils, skills et agents vibe — aucun secret. La restauration réécrit ces éléments côté serveur et <strong>écrase l’état actuel</strong> ; un redémarrage du serveur est conseillé ensuite.</p>
+            <div class="btn-row">
+              <button type="button" id="backup-export-btn" class="primary">Exporter la sauvegarde (JSON)</button>
+              <button type="button" id="backup-restore-btn">Restaurer une sauvegarde…</button>
+              <input type="file" id="backup-restore-file" accept=".json,application/json" hidden>
             </div>
           </div>
-          <div id="tool-command-block" hidden>
+
+              </section>
+              <section class="settings-cat" id="cat-tools" data-cat="tools">
+          <!-- Outils personnalisés exposés à vibe via le pont MCP stdio « vibecodeweb-tools » (addendum v4 §13.4) -->
+          <h2>Outils personnalisés</h2>
+          <p class="dim">Outils <code>vcw_*</code> appelables par vibe via le pont MCP <code>vibecodeweb-tools</code> (persistés dans <code>data/tools.json</code>). Les en-têtes peuvent contenir des clés : ils sont masqués dans la liste.</p>
+          <div class="btn-row" id="tool-actions">
+            <button type="button" id="tool-new" class="primary">+ Nouvel outil</button>
+            <button type="button" id="tool-export">Exporter JSON</button>
+            <label class="btn-like" for="tool-import-file">Importer JSON</label>
+            <input type="file" id="tool-import-file" accept="application/json,.json" hidden>
+            <button type="button" id="tool-install">« (Ré)installer dans vibe »</button>
+            <span id="tool-install-status" class="dim small"></span>
+          </div>
+          <div id="tool-list" class="card-list"></div>
+          <form id="tool-form" class="panel" hidden>
+            <h3 id="tool-form-title">Nouvel outil personnalisé</h3>
+            <input type="hidden" id="tool-id">
             <div class="form-grid">
-              <label for="tool-command">Commande (template {{param}})</label>
-              <textarea id="tool-command" rows="3" spellcheck="false" placeholder="echo {{x}}"></textarea>
+              <label for="tool-name">Nom (exposé sous vcw_&lt;nom&gt;)</label>
+              <input type="text" id="tool-name" required maxlength="64" pattern="[a-z][a-z0-9_]{0,63}" placeholder="ma_tache">
+              <label for="tool-description">Description (requise)</label>
+              <input type="text" id="tool-description" required maxlength="2000" placeholder="À quoi sert cet outil…">
+              <label for="tool-type">Type</label>
+              <select id="tool-type">
+                <option value="http">http</option>
+                <option value="command">command</option>
+              </select>
+              <label for="tool-params">Params (JSON schema, objet)</label>
+              <textarea id="tool-params" rows="5" spellcheck="false" placeholder='{"type":"object","properties":{...},"required":[...]}'></textarea>
+            </div>
+            <div id="tool-http-block">
+              <div class="form-grid">
+                <label for="tool-method">Méthode HTTP</label>
+                <select id="tool-method">
+                  <option>GET</option>
+                  <option>POST</option>
+                  <option>PUT</option>
+                  <option>PATCH</option>
+                  <option>DELETE</option>
+                </select>
+                <label for="tool-url">URL (http(s) uniquement)</label>
+                <input type="text" id="tool-url" placeholder="https://api.exemple.com/…">
+                <label for="tool-headers">En-têtes (un N=V par ligne)</label>
+                <textarea id="tool-headers" rows="2" placeholder="Authorization=Bearer …"></textarea>
+                <label for="tool-body">Corps (template, ex. JSON avec {{param}})</label>
+                <textarea id="tool-body" rows="3" spellcheck="false" placeholder='{"q": "{{query}}"}'></textarea>
+              </div>
+            </div>
+            <div id="tool-command-block" hidden>
+              <div class="form-grid">
+                <label for="tool-command">Commande (template {{param}})</label>
+                <textarea id="tool-command" rows="3" spellcheck="false" placeholder="echo {{x}}"></textarea>
+              </div>
+            </div>
+            <p id="tool-cmd-warning" class="banner error" hidden>⚠ Type <code>command</code> : la commande s’exécute <strong>sur le serveur</strong> (comme le bash de vibe). N’y mettez jamais de secret ; les valeurs des paramètres sont injectées échappées (single quotes).</p>
+            <div class="btn-row">
+              <button type="submit" id="tool-submit" class="primary">Enregistrer</button>
+              <button type="button" id="tool-cancel">Annuler</button>
+            </div>
+          </form>
+              </section>
+              <section class="settings-cat" id="cat-server" data-cat="server">
+
+          <h2>Serveur</h2>
+          <div id="meta-view" class="panel"></div>
+
+          <div class="audit-head-row">
+            <h2>Journal d’audit</h2>
+            <button type="button" id="settings-goto-audit" class="btn-like">Voir tous les logs →</button>
+          </div>
+          <p class="dim small">Dernières entrées seulement — page complète via le lien ci-dessus.</p>
+          <div id="audit-list"></div>
+              </section>
             </div>
           </div>
-          <p id="tool-cmd-warning" class="banner error" hidden>⚠ Type <code>command</code> : la commande s’exécute <strong>sur le serveur</strong> (comme le bash de vibe). N’y mettez jamais de secret ; les valeurs des paramètres sont injectées échappées (single quotes).</p>
-          <div class="btn-row">
-            <button type="submit" id="tool-submit" class="primary">Enregistrer</button>
-            <button type="button" id="tool-cancel">Annuler</button>
-          </div>
-        </form>
-
-        <h2>Serveur</h2>
-        <div id="meta-view" class="panel"></div>
-
-        <div class="audit-head-row">
-          <h2>Journal d’audit</h2>
-          <button type="button" id="settings-goto-audit" class="btn-like">Voir tous les logs →</button>
         </div>
-        <p class="dim small">Dernières entrées seulement — page complète via le lien ci-dessus.</p>
-        <div id="audit-list"></div>
       </section>
 
       <!-- Journal d'audit complet (jusqu'à 1000 entrées), séparé de Réglages -->

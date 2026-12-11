@@ -497,3 +497,8 @@ Voir [**docs/DEPLOY.md**](docs/DEPLOY.md) — guide pas à pas et défensif :
 > MCP de vibe (24 h, clé = config) est purgé par `POST /api/tools/install` (§40) ; ouvrir ensuite une
 > **nouvelle session** et vérifier le glob `"*vcw_*"` dans `enabled_tools`. Procédure détaillée dans le
 > skill `vcw-tools`.
+
+- **Réglages en page flottante (v8 §42)** : `#/settings` ouvre un overlay plein écran avec sidebar de
+  catégories (Général, Connecteurs MCP, Gateway, Sauvegarde, Outils personnalisés, Serveur & audit) ;
+  catégorie active mémorisée, fermeture par ✕/Échap/backdrop. Ajouter une catégorie = 1 bloc
+  `.settings-cat` dans `index.html` + 1 entrée dans `SETTINGS_CATS` (`app.js`).

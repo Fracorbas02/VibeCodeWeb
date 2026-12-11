@@ -4262,7 +4262,57 @@ function renderAudit(entries, containerId) {
   box.appendChild(table);
 }
 
+/* ---------- §42 : Réglages en page flottante avec sidebar de catégories ----------
+ * Ajouter une catégorie plus tard = 1 bloc <section class="settings-cat" data-cat="…"> dans
+ * #settings-content (index.html) + 1 entrée ici. Les ids existants du contrat §8 sont
+ * inchangés. La dernière catégorie ouverte est persistée (localStorage). */
+const SETTINGS_CATS = [
+  { id: 'general', icon: '⚙️', label: 'Général' },
+  { id: 'mcp', icon: '🔌', label: 'Connecteurs MCP' },
+  { id: 'gateway', icon: '✈️', label: 'Gateway messagerie' },
+  { id: 'backup', icon: '💾', label: 'Sauvegarde' },
+  { id: 'tools', icon: '🛠️', label: 'Outils personnalisés' },
+  { id: 'server', icon: '🖥️', label: 'Serveur & audit' },
+];
+const SETTINGS_CAT_KEY = 'vcw.settingsCat';
+
+function settingsActivate(catId) {
+  const cat = SETTINGS_CATS.find((c) => c.id === catId) ? catId : SETTINGS_CATS[0].id;
+  for (const b of $$('#settings-nav button[data-cat]')) {
+    b.classList.toggle('active', b.dataset.cat === cat);
+  }
+  for (const s of $$('#settings-content .settings-cat')) {
+    s.classList.toggle('active', s.dataset.cat === cat);
+  }
+  try { localStorage.setItem(SETTINGS_CAT_KEY, cat); } catch { /* ignore */ }
+}
+
+function renderSettingsNav() {
+  const nav = byId('settings-nav');
+  if (!nav || nav.dataset.built === '1') return;
+  nav.dataset.built = '1';
+  nav.replaceChildren();
+  for (const c of SETTINGS_CATS) {
+    const b = el('button', null);
+    b.type = 'button';
+    b.dataset.cat = c.id;
+    b.setAttribute('role', 'tab');
+    b.appendChild(el('span', 'nav-icon', c.icon));
+    b.appendChild(el('span', null, c.label));
+    b.addEventListener('click', () => settingsActivate(c.id));
+    nav.appendChild(b);
+  }
+  let saved = null;
+  try { saved = localStorage.getItem(SETTINGS_CAT_KEY); } catch { /* ignore */ }
+  settingsActivate(saved || SETTINGS_CATS[0].id);
+}
+
+function closeSettings() {
+  location.hash = '#/chat'; // retour à la vue chat (comportement attendu après fermeture)
+}
+
 async function loadSettingsView() {
+  renderSettingsNav();
   try {
     state.meta = await api('/api/meta');
     await refreshSettings();
@@ -6071,6 +6121,12 @@ function wireEvents() {
   byId('team-attach-btn').addEventListener('click', onTeamAttachClick);
   byId('team-attach-file').addEventListener('change', onTeamAttachFiles);
   byId('team-composer-attachments').addEventListener('click', onTeamAttachRemove);
+  // §42 — réglages en page flottante : fermeture (bouton, backdrop, Échap)
+  byId('settings-close').addEventListener('click', closeSettings);
+  byId('settings-float-backdrop').addEventListener('click', closeSettings);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !byId('view-settings').hidden) closeSettings();
+  });
   // projets (liste + réglages + conversations)
   const projectForm = byId('project-form');
   if (projectForm) projectForm.addEventListener('submit', onProjectSubmit);

@@ -1430,3 +1430,31 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
   `POST /api/tools/install` (§40) → **nouvelle session** → vérification ; + rappel du glob
   `"*vcw_*"` requis dans `enabled_tools` des TOML d'agents (§39).
 - **Modifiés** : `skills/vcw-tools/SKILL.md` (doc seule, aucun code). Suite : 69 tests, 0 fail.
+
+## 42. Addendum v8 §42 — Réglages en page flottante + sidebar de catégories (UI)
+
+### 42.1 Concept
+
+- `#/settings` ouvre désormais une **page flottante plein écran** (overlay `position:fixed` + backdrop
+  flouté, carte `min(1180px, 96vw)`) avec en tête un bouton **✕ Fermer** (ou Échap ou clic sur le backdrop →
+  retour `#/chat`). À l'intérieur : **sidebar gauche `#settings-nav`** listant les catégories + contenu
+  droit `#settings-content`. Catégorie active persistée (`localStorage vcw.settingsCat`).
+- **Ajouter une catégorie** = 1 bloc `<section class="settings-cat" id="cat-<id>" data-cat="<id>">` dans
+  `#settings-content` (index.html) + 1 entrée dans `SETTINGS_CATS` (app.js). Aucune autre modification.
+
+### 42.2 Catégories actuelles
+
+`general` (⚙️ Général : settings-form + raccourci agents), `mcp` (🔌 Connecteurs MCP),
+`gateway` (✈️ Gateway messagerie), `backup` (💾 Sauvegarde), `tools` (🛠️ Outils personnalisés),
+`server` (🖥️ Serveur & audit : meta-view + aperçu journal).
+
+### 42.3 Contrat DOM
+
+- **Aucun id existant renommé/supprimé** (§8) : test de garde dans `tests/v8.test.js` (tous les ids
+  `settings-form`, `mcp-*`, `gateway-panel`, `backup-panel`, `tool-*`, `meta-view`, `audit-list`… +
+  nouveaux ids + 1 seul `innerHTML` dans app.js). Responsive : sous 860 px la nav passe en ligne horizontale.
+
+### 42.4 Périmètre v8 §42
+
+- **Modifiés** : `public/index.html`, `public/style.css`, `public/app.js`, `tests/v8.test.js`.
+- Vérification : suite complète → **70 tests, 0 fail** (test de garde §42 inclus).

@@ -4,6 +4,7 @@
 // Lancer : npm test (node --test tests/)
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { parseCronExpr, parseCronField, parseSchedule, nextRunAfter, nextRunFor } from '../src/core/cron.js';
 import { validateSkillName, buildSkillMd, parseSkillMd, RE_SKILL_NAME } from '../src/core/skillsmd.js';
@@ -223,4 +224,30 @@ test('teams §39 queueMentions : un membre déjà parlé (spoken) n’est pas re
   assert.deepEqual(run.mentionQueue, [0], 'dedup : pas de doublon dans la file');
   teamTest.queueMentions(run, team, '@inconnu rien');
   assert.deepEqual(run.mentionQueue, [0], 'handle inconnu ignoré');
+});
+
+/* ---------- v8 §42 : Réglages en page flottante + sidebar de catégories (garde du contrat DOM) ---------- */
+
+test('UI §42 : index.html — overlay flottant + nav + catégories, ids du contrat §8 préservés', () => {
+  const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  // nouveaux ids §42
+  for (const id of ['settings-float', 'settings-float-backdrop', 'settings-nav', 'settings-content', 'settings-close']) {
+    assert.ok(html.includes(`id="${id}"`), `id ${id} présent`);
+  }
+  // une section de catégorie par entrée de SETTINGS_CATS (app.js)
+  const cats = ['general', 'mcp', 'gateway', 'backup', 'tools', 'server'];
+  for (const c of cats) {
+    assert.ok(html.includes(`class="settings-cat" id="cat-${c}" data-cat="${c}"`), `catégorie ${c} câblée`);
+  }
+  const appJs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  for (const c of cats) {
+    assert.ok(appJs.includes(`id: '${c}'`), `SETTINGS_CATS contient ${c}`);
+  }
+  // ids du contrat §8 encore présents (pas renommés par le rewrap)
+  for (const id of ['view-settings', 'settings-form', 'mcp-list', 'mcp-form', 'gateway-panel', 'backup-panel', 'tool-actions', 'tool-list', 'tool-form', 'meta-view', 'audit-list', 'settings-goto-agents', 'settings-goto-audit']) {
+    assert.ok(html.includes(`id="${id}"`), `id contrat ${id} préservé`);
+  }
+  // un seul innerHTML autorisé dans app.js (renderMarkdown) — inchangé par §42
+  const occurrences = appJs.match(/\.innerHTML\s*=/g) || [];
+  assert.equal(occurrences.length, 1, 'toujours UN SEUL innerHTML dans app.js');
 });
