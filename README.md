@@ -230,6 +230,10 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   **`vcw run <texte>`** (nouvelle session + streaming SSE jusqu'à la fin du run), `vcw cron …`,
   `vcw kanban …`, `vcw skills …`, `vcw gateway status`, `vcw backup export <fichier>` — avec
   `VIBECODEWEB_URL` + `VIBECODEWEB_TOKEN` en variables d'environnement et `--json` partout.
+- **Titres de sessions par LLM (v8 §27)** — façon Hermes : une session créée sans titre reçoit un
+  titre provisoire (60 premiers caractères), puis un mini-run vibe résume la conversation en 3–8 mots
+  à la fin du premier échange (`src/features/autotitle.js`, désactivable via `VIBECODEWEB_AUTOTITLE=0`) ;
+  un titre saisi manuellement fige la session.
 
 ## Outils personnalisés (v4)
 
