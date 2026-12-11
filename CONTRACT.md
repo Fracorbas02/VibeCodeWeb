@@ -1101,3 +1101,40 @@ Client HTTP de l'API du serveur (qui pilote le backend vibe CLI) : `VIBECODEWEB_
 - `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 55 tests, 0 fail, dont :
   run manuel d'un job cron → `history[0] = { status:'done', runId }` (runId = celui du 202) et
   `lastStatus:'done'`.
+
+## 29. Addendum v8 §29 — Pièces jointes gateway (façon Hermes)
+
+### 29.1 Concept
+
+- Un message entrant peut contenir des **pièces jointes** (photo/document Telegram, attachment
+  Discord, fichier Slack, média WhatsApp). Elles sont téléchargées (plafond **20 Mo**,
+  timeout HTTP dédié), écrites dans le **workdir de la session** de la room (nom de fichier assaini,
+  anti-collision `-1`, `-2`…, écriture atomique **0600**), et le run reçoit le texte de la légende
+  suivi du tag `[pièce jointe: <nom>]` (max 4 PJ par message). Audit `gateway.attachment` = nom de
+  fichier uniquement (jamais de contenu, jamais de token).
+
+### 29.2 Implémentation — `src/features/gateway.js`
+
+- `httpBuffer(url, {headers, timeoutMs, maxBytes=20_000_000})` → `{status, buf}` (destroy au-delà du
+  plafond) ; `writeAttachmentToSession(session, name, buf)` → nom relatif (base `RE_ATTACH_NAME`,
+  `path.basename`, extension conservée, suffixe `-N` en cas de collision).
+- `handleIncoming` : commandes d'abord (`/…`), sinon `ensureRoom` puis téléchargement des PJ et
+  concaténation des tags au texte ; texte vide + aucune PJ → ignoré.
+- Extraction par plateforme dans chaque `pollOnce` / webhook :
+  Telegram `message.photo` (plus grande taille, `photo.jpg`) ou `message.document` → `getFile` →
+  `file_path` → `GET /file/bot<token>/<file_path>` ; légende = `caption`.
+  Discord `m.attachments[].url` (header `Authorization: Bot …`). Slack `m.files[].url_private_download`
+  (Bearer). WhatsApp types `image|document|audio|video` → `GET /<media_id>` → `download_url` →
+  téléchargement (Bearer).
+
+### 29.3 Périmètre v8 §29
+
+- **Modifiés** : `src/features/gateway.js`, `tests/api.v8.test.js` (mocks Telegram `getFile` +
+  `/file/bot…`, Discord `/files/…`).
+
+### 29.4 Vérification exigée v8 §29
+
+- `env -i PATH=/usr/bin:/bin HOME=/home/fracorbas /usr/bin/node --test tests/` → 57 tests, 0 fail, dont :
+  document Telegram `rapport.txt` → fichier écrit dans le workdir (contenu exact, mode 0600), réponse
+  `pong(…\n[pièce jointe: rapport.txt])`, collision → `rapport-1.txt` ; attachment Discord `pic.png` →
+  tag `[pièce jointe: pic.png]` + fichier 0600 ; audit contient `gateway.attachment` et jamais le token.

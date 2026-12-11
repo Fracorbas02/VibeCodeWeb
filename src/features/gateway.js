@@ -144,6 +144,58 @@ function httpJson(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs
   });
 }
 
+/* Téléchargement brut (pièces jointes gateway) avec plafond 20 Mo */
+function httpBuffer(urlStr, { headers = {}, timeoutMs = HTTP_TIMEOUT_MS, maxBytes = 20_000_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlStr); } catch { reject(new Error('url invalide')); return; }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') { reject(new Error('protocole non supporté')); return; }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      { method: 'GET', hostname: u.hostname, port: u.port || undefined, path: u.pathname + u.search, headers, timeout: timeoutMs },
+      (res) => {
+        const chunks = [];
+        let size = 0;
+        res.on('data', (c) => {
+          size += c.length;
+          if (size > maxBytes) { req.destroy(new Error('pièce jointe trop grande (> 20 Mo)')); return; }
+          chunks.push(c);
+        });
+        res.on('end', () => resolve({ status: res.statusCode || 0, buf: Buffer.concat(chunks) }));
+        res.on('error', reject);
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('timeout téléchargement PJ')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+/* Écrit une pièce jointe dans le workdir de la session (nom de fichier sûr, anti-collision,
+ * écriture atomique 0600) → retourne le nom relatif utilisé */
+const RE_ATTACH_NAME = /^[A-Za-z0-9_.-]{1,80}$/;
+function writeAttachmentToSession(session, name, buf) {
+  const root = fs.realpathSync(session.workdir);
+  const raw = path.basename(String(name || 'attachment')).replace(/[^\w.-]/g, '_');
+  const ext = path.extname(raw).slice(0, 16);
+  let base = raw.slice(0, raw.length - ext.length).slice(0, 80 - ext.length) || 'attachment';
+  if (!RE_ATTACH_NAME.test(base) || (ext && !RE_ATTACH_NAME.test(ext.slice(1)))) { base = 'attachment'; }
+  let rel = base + ext;
+  let i = 1;
+  while (fs.existsSync(path.join(root, rel))) {
+    rel = `${base}-${i}${ext}`;
+    i++;
+    if (i > 100) rel = `att-${randomUUID().slice(0, 8)}${ext}`;
+  }
+  const target = path.join(root, rel);
+  const tmp = path.join(root, `.${rel}.tmp-${randomUUID()}`);
+  fs.writeFileSync(tmp, buf, { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, target);
+  fs.chmodSync(target, 0o600);
+  return rel;
+}
+
 function parseApiBase(raw, fallback) {
   const base = String(raw || fallback).trim().replace(/\/+$/, '');
   let u;
@@ -210,6 +262,12 @@ export function register(ctx) {
       if (query) for (const [k, v] of Object.entries(query)) u.searchParams.set(k, v);
       return httpJson(u.toString(), { method: payload != null ? 'POST' : 'GET', body: payload });
     };
+    async function tgDownloadFile(fileId) {
+      const r = await call('getFile', { query: { file_id: fileId } });
+      const filePath = r.json && r.json.result && r.json.result.file_path;
+      if (!filePath) throw new Error('getFile sans file_path');
+      return httpBuffer(`${base}/file/bot${token}/${filePath}`);
+    }
     return {
       key,
       configured,
@@ -233,11 +291,21 @@ export function register(ctx) {
             changed = true;
           }
           const message = u && u.message;
-          if (!message || typeof message.text !== 'string' || !message.text.trim()) continue;
+          if (!message || !message.chat) continue;
           const roomId = String((message.chat && message.chat.id) ?? '');
           if (!RE_TG_CHAT_ID.test(roomId)) continue;
+          // §29 — pièce jointe : photo (plus grande taille) ou document ; légende = caption
+          const attachments = [];
+          if (Array.isArray(message.photo) && message.photo.length) {
+            const p = message.photo[message.photo.length - 1];
+            if (p && p.file_id) attachments.push({ name: 'photo.jpg', download: () => tgDownloadFile(p.file_id) });
+          } else if (message.document && message.document.file_id) {
+            attachments.push({ name: message.document.file_name || 'document', download: () => tgDownloadFile(message.document.file_id) });
+          }
+          const text = typeof message.text === 'string' ? message.text : (typeof message.caption === 'string' ? message.caption : '');
+          if (!text.trim() && attachments.length === 0) continue;
           const label = message.chat.title || [message.from && message.from.first_name, message.from && message.from.last_name].filter(Boolean).join(' ') || roomId;
-          await onIncoming({ roomId, text: message.text.slice(0, MAX_IN_TEXT), label });
+          await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label, attachments });
         }
         if (changed) store.persist();
       },
@@ -319,9 +387,14 @@ export function register(ctx) {
             }
             const author = m.author || {};
             if (author.bot || (botId && author.id === botId)) continue; // ignore tous les bots
-            if (typeof m.content !== 'string' || !m.content.trim()) continue;
+            // §29 — pièces jointes Discord (m.attachments[].url, limite CDN)
+            const attachments = (Array.isArray(m.attachments) ? m.attachments : []).slice(0, 4)
+              .filter((a) => a && a.url)
+              .map((a) => ({ name: a.filename || 'attachment', download: () => httpBuffer(a.url, { headers: auth }) }));
+            const content = typeof m.content === 'string' ? m.content : '';
+            if (!content.trim() && attachments.length === 0) continue;
             const roomId = String(m.channel_id || ch.id);
-            await onIncoming({ roomId, text: m.content.slice(0, MAX_IN_TEXT), label: ch.name || roomId, command: null });
+            await onIncoming({ roomId, text: content.slice(0, MAX_IN_TEXT), label: ch.name || roomId, attachments });
           }
         }
         if (changed) store.persist();
@@ -406,8 +479,12 @@ export function register(ctx) {
               .replace(/<#[A-Za-z0-9|]+>/g, '') // refs de salon <#C…|name>
               .replace(/\s{2,}/g, ' ')
               .trim();
-            if (!text) continue;
-            await onIncoming({ roomId: ch.id, text: text.slice(0, MAX_IN_TEXT), label: ch.name || ch.id });
+            // §29 — fichiers Slack (url_private_download nécessite le Bearer)
+            const attachments = (Array.isArray(m.files) ? m.files : []).slice(0, 4)
+              .filter((f) => f && f.url_private_download)
+              .map((f) => ({ name: f.name || 'file', download: () => httpBuffer(f.url_private_download, { headers: auth }) }));
+            if (!text && attachments.length === 0) continue;
+            await onIncoming({ roomId: ch.id, text: text.slice(0, MAX_IN_TEXT), label: ch.name || ch.id, attachments });
           }
         }
         if (changed) store.persist();
@@ -465,13 +542,34 @@ export function register(ctx) {
             };
             const messages = Array.isArray(value.messages) ? value.messages : [];
             for (const m of messages) {
-              if (!m || m.type !== 'text' || !m.text || typeof m.text.body !== 'string') continue;
+              if (!m || typeof m.type !== 'string') continue;
               const roomId = String(m.from || '');
               if (!/^\d{5,20}$/.test(roomId)) continue;
-              const text = m.text.body.trim();
-              if (!text) continue;
+              // §29 — médias WhatsApp : image/document/audio/video → media id → download_url
+              const attachments = [];
+              if (m.type === 'image' || m.type === 'document' || m.type === 'audio' || m.type === 'video') {
+                const media = m[m.type];
+                if (media && media.id) {
+                  attachments.push({
+                    name: media.filename || m.type,
+                    download: async () => {
+                      const meta = await httpJson(`${base}/${encodeURIComponent(media.id)}`, { headers: auth });
+                      const dlUrl = meta.json && meta.json.download_url;
+                      if (!dlUrl) throw new Error('media sans download_url');
+                      return httpBuffer(dlUrl, { headers: auth });
+                    },
+                  });
+                }
+              }
+              let text = '';
+              if (m.type === 'text' && m.text && typeof m.text.body === 'string') text = m.text.body.trim();
+              else if (m.type === 'image' || m.type === 'document') {
+                const cap = m[m.type] && typeof m[m.type].caption === 'string' ? m[m.type].caption.trim() : '';
+                text = cap;
+              }
+              if (!text && attachments.length === 0) continue;
               n++;
-              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId) });
+              await onIncoming({ roomId, text: text.slice(0, MAX_IN_TEXT), label: nameOf(roomId), attachments });
             }
           }
         }
@@ -617,13 +715,37 @@ export function register(ctx) {
 
   async function handleIncoming(pf, inc) {
     if (!pf.validateRoomId(inc.roomId)) return;
-    const text = String(inc.text || '');
-    if (text.trim().startsWith('/')) {
-      // commande bot (pas de run) — telegram avait un champ command='/start', désormais détecté ici
-      await handleCommand(pf, inc.roomId, inc.label, text);
+    const rawText = String(inc.text || '');
+    if (rawText.trim().startsWith('/')) {
+      // commande bot (pas de run) — détectée ici pour toutes les plateformes
+      await handleCommand(pf, inc.roomId, inc.label, rawText);
       return;
     }
     ensureRoom(pf, inc.roomId, inc.label);
+    let text = rawText.slice(0, MAX_IN_TEXT);
+    // §29 — pièces jointes : téléchargées puis écrites dans le workdir de la session,
+    // le run reçoit « [pièce jointe: <nom>] » en plus de la légende
+    const atts = Array.isArray(inc.attachments) ? inc.attachments.slice(0, 4) : [];
+    if (atts.length) {
+      const mapping = store.data[pf.key].chats[inc.roomId];
+      const session = mapping && ctx.store.getSession(mapping.sessionId);
+      if (session) {
+        const tags = [];
+        for (const att of atts) {
+          try {
+            const dl = await att.download();
+            if (!dl || !dl.buf || !dl.buf.length || dl.buf.length > 20_000_000) continue;
+            const rel = writeAttachmentToSession(session, att.name, dl.buf);
+            tags.push(`[pièce jointe: ${rel}]`);
+            auditCall(ctx, pf.key, 'gateway.attachment', `${pf.key}:${inc.roomId}`, rel); // nom de fichier seulement
+          } catch (e) {
+            logger.warn(`gateway ${pf.key}: pièce jointe ignorée:`, String((e && e.message) || e).slice(0, 100));
+          }
+        }
+        if (tags.length) text = (text ? text + '\n' : '') + tags.join(' ');
+      }
+    }
+    if (!text.trim()) return;
     enqueue(pf, inc.roomId, text);
     await drain(pf, inc.roomId);
   }

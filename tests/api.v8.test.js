@@ -112,6 +112,12 @@ function startDiscordMock() {
       if (req.method === 'GET' && parts[0] === 'users' && parts[1] === '@me') {
         return json({ id: 'bot-1', username: 'vcw-bot' });
       }
+      if (req.method === 'GET' && parts[0] === 'files') {
+        // téléchargement de pièce jointe Discord (URL CDN factice)
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(Buffer.from('PNG-FACTICE'));
+        return;
+      }
       if (req.method === 'GET' && parts[0] === 'channels' && parts[2] === 'messages') {
         return json(dcQueue.splice(0, dcQueue.length));
       }
@@ -134,8 +140,19 @@ function startTgMock() {
   return new Promise((resolve) => {
     const srv = http.createServer((req, res) => {
       const u = new URL(req.url, 'http://localhost');
-      const parts = u.pathname.split('/').filter(Boolean); // ['bot<token>', method]
+      const parts = u.pathname.split('/').filter(Boolean); // ['bot<token>', method] ou ['file','bot<token>',...path]
+      if (parts[0] === 'file') {
+        // téléchargement de fichier Telegram : /file/bot<token>/<file_path>
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(Buffer.from('CONTENU-FICHIER-TEST'));
+        return;
+      }
       const method = parts[1] || '';
+      if (method === 'getFile') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { file_id: u.searchParams.get('file_id'), file_path: 'docs/rapport.txt' } }));
+        return;
+      }
       if (method === 'getUpdates') {
         const pending = tgQueue.splice(0, tgQueue.length);
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1300,4 +1317,92 @@ test('cron : historique des runs (status final + runId) renseigné à la fin du 
   assert.equal(job.history[0].status, 'done');
   assert.equal(job.history[0].runId, run.json.runId);
   await api('DELETE', `/api/cron/${id}`);
+});
+
+/* ---------- v8 §29 : pièces jointes gateway ---------- */
+
+test('gateway Telegram : pièce jointe (document) téléchargée, écrite dans le workdir 0600, taggée dans le run', async () => {
+  // active la gateway si un autre test l'a laissée éteinte
+  const st = await api('GET', '/api/gateway/status');
+  if (!st.json.telegram.enabled) {
+    assert.equal((await api('POST', '/api/gateway/telegram/toggle', { enabled: true })).status, 200);
+  }
+  const homeDir = path.join(base, 'home');
+  const target = path.join(homeDir, 'rapport.txt');
+  try { fs.unlinkSync(target); } catch { /* absent */ }
+
+  const before = tgSent.length;
+  tgQueue.push({
+    update_id: 9001,
+    message: {
+      message_id: 9001,
+      date: 1,
+      chat: { id: 424243, type: 'private', first_name: 'Pj' },
+      from: { id: 2, first_name: 'Pj' },
+      document: { file_id: 'doc1', file_name: 'rapport.txt', mime_type: 'text/plain' },
+      caption: 'analyse ce fichier',
+    },
+  });
+
+  const deadline = Date.now() + 20_000;
+  while (tgSent.length <= before && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(tgSent.length > before, 'sendMessage reçu après la pièce jointe');
+  const last = tgSent[tgSent.length - 1];
+  assert.equal(String(last.chat_id), '424243');
+  // le prompt du run contient la légende + le tag de la pièce jointe
+  assert.match(String(last.text), /analyse ce fichier/);
+  assert.match(String(last.text), /\[pièce jointe: rapport\.txt\]/);
+  // le fichier a bien été écrit dans le workdir de la session, en 0600, avec le contenu du mock
+  assert.ok(fs.existsSync(target), 'rapport.txt présent dans le workdir');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'CONTENU-FICHIER-TEST');
+  assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+  // audit : nom de fichier audité, jamais le token
+  const raw = fs.readFileSync(path.join(base, 'data', 'audit.log'), 'utf8');
+  assert.ok(raw.includes('gateway.attachment'));
+  assert.ok(!raw.includes(TG_TOKEN));
+
+  // collision de nom → suffixe -1
+  const before2 = tgSent.length;
+  tgQueue.push({
+    update_id: 9002,
+    message: {
+      message_id: 9002,
+      date: 1,
+      chat: { id: 424243, type: 'private', first_name: 'Pj' },
+      from: { id: 2, first_name: 'Pj' },
+      document: { file_id: 'doc2', file_name: 'rapport.txt' },
+      caption: 'encore',
+    },
+  });
+  const deadline2 = Date.now() + 20_000;
+  while (tgSent.length <= before2 && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(fs.existsSync(path.join(homeDir, 'rapport-1.txt')), 'collision gérée (rapport-1.txt)');
+  assert.match(String(tgSent[tgSent.length - 1].text), /\[pièce jointe: rapport-1\.txt\]/);
+
+  await api('DELETE', '/api/gateway/telegram/chats/424243');
+});
+
+test('gateway Discord : pièce jointe (attachment url) téléchargée et taggée', async () => {
+  const st = await api('GET', '/api/gateway/status');
+  if (!st.json.discord.enabled) {
+    assert.equal((await api('POST', '/api/gateway/discord/toggle', { enabled: true })).status, 200);
+  }
+  const homeDir = path.join(base, 'home');
+  const target = path.join(homeDir, 'pic.png');
+  try { fs.unlinkSync(target); } catch { /* absent */ }
+
+  const before = dcSent.length;
+  dcQueue.push({
+    id: '9' + Date.now(),
+    channel_id: DC_CHANNEL,
+    content: 'regarde cette image',
+    author: { id: 'user1', bot: false },
+    attachments: [{ id: 'a1', url: `http://127.0.0.1:${dcPort}/files/pic.png`, filename: 'pic.png', size: 4 }],
+  });
+  const deadline = Date.now() + 20_000;
+  while (dcSent.length <= before && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(dcSent.length > before, 'réponse Discord reçue après la pièce jointe');
+  assert.match(String(dcSent[dcSent.length - 1].content), /\[pièce jointe: pic\.png\]/);
+  assert.ok(fs.existsSync(target), 'pic.png écrit dans le workdir');
+  assert.equal(fs.statSync(target).mode & 0o777, 0o600);
 });

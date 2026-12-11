@@ -225,6 +225,10 @@ En production, le premier accès se fait sur `https://vibe.example.com` (TLS obl
   run en cours), `/status` — sur toutes les plateformes ; plus côté agent les outils MCP
   `vcw_sessions_read {sessionId, maxEntries?}` (lire une session) et `vcw_memory_search {q}`
   (recherche plein texte dans la mémoire des profils).
+- **Pièces jointes gateway (v8 §29)** : photo/document Telegram, attachment Discord, fichier Slack,
+  média WhatsApp → téléchargés (≤ 20 Mo), écrits en **0600** dans le workdir de la session de la
+  room, et le run reçoit `[pièce jointe: <nom>]` en plus de la légende (max 4 PJ/message, noms
+  assainis, anti-collision `-1`, `-2`… ; audit = nom de fichier seul).
 - **CLI terminal (v8 §26)** — façon « hermes » CLI : `bin/vcw.js` (binaire `vcw` via `package.json`)
   pilote l'API du serveur en ligne de commande : `vcw sessions [search|read|export]`,
   **`vcw run <texte>`** (nouvelle session + streaming SSE jusqu'à la fin du run), `vcw cron …`,
