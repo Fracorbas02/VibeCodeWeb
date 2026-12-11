@@ -1544,3 +1544,38 @@ Rapport d'audit : 0 CRITIQUE, 3 HAUTE, 14 MOYENNE, 19 BASSE. Corrections intégr
   modales 18-20 px, scrollbars 8 px, `color-scheme: dark`. Aucun id/classe renommé.
 - Vérification : accolades CSS équilibrées, `node --check public/app.js` OK,
   suite complète → **79 tests, 0 fail**.
+
+## 45. Addendum v8 §45 — Peau « Atelier » (branche v8/ui-redesign)
+
+- **style.css réécrit de zéro** (≈ 1 000 lignes, remplace la base v6 + surcouches « aurora v2 » et
+  v3 empilées) : jetons de design uniques, une seule famille de texte (Hanken Grotesk) + JetBrains
+  Mono, un seul accent « braise » (#ff7a2f), rayons 7–18 px, ombres douces.
+- **Navigation** : `#topbar` devient un **rail vertical d'icônes SVG inline** (Chat, Équipes, Agents,
+  Tâches, Kanban ; en bas Thème, Réglages `#settings-btn`, Déconnexion `#logout-btn`). Sur mobile
+  (≤ 680 px) le rail devient une barre d'onglets en bas. `#model-badge` déplacé en pied de sidebar.
+- **Thème clair / sombre** : `#theme-btn` → `data-theme` sur `<html>` (persisté `vcw.theme`),
+  sinon `prefers-color-scheme`. `<meta name="color-scheme" content="dark light">`.
+- **Bandeau `#banner`** → toast flottant, fermable au clic.
+- Chat : messages assistant en texte libre + avatar, messages utilisateur en bulle à droite ;
+  flux de pensée en puces ; modales unifiées (sélecteurs `[id$="-modal…"]`) ; kanban à pastilles
+  de statut ; réglages en feuille flottante.
+- Aucun id/classe du contrat renommé ; `#agents-back` masqué (Agents est dans le rail).
+- Vérification : `node --check public/app.js`, grep croisé `byId()` ↔ index.html (0 absent),
+  suite complète → **79 tests, 0 fail** (test §44 : marqueur de peau mis à jour).
+
+## 46. Addendum v8 §46 — Apparence des agents (couleur + image de profil)
+
+- **Backend (`src/features/profiles.js`)** : `profile.toml` gagne `color` (`#rrggbb` ou vide, normalisé
+  en minuscules, conservé par les PUT partiels et l'auto-sync agent→profil) ; exposé dans le profil
+  JSON + export/import. Avatar stocké en **texte** (`avatar.txt` = data URL) pour traverser tel quel
+  la sauvegarde (backup.js lit en utf8). Routes (auth + CSRF + audit via `wrap`) :
+  `PUT /api/profiles/:name/avatar {dataUrl}` (png/jpeg/webp/gif base64 ≤ 180 000 car., **signature
+  binaire vérifiée**, SVG refusé), `GET /api/profiles/:name/avatar` (octets, Content-Type validé,
+  nosniff, cache immuable via `?v=<avatarRev>`), `DELETE /api/profiles/:name/avatar`. Profil JSON :
+  `hasAvatar`, `avatarRev` (mtime).
+- **Frontend** : bloc « Apparence » dans le formulaire d'agent (aperçu, 10 pastilles + automatique +
+  couleur libre, image recadrée 256×256 côté navigateur via canvas). Couleur effective = couleur du
+  profil, sinon couleur stable dérivée du nom. Appliquée : pastille/mini-avatar de la sidebar et de la
+  liste Agents, avatar des messages, **thème de la vue chat** (accent, citations, liens, envoi —
+  variables CSS posées par CSSOM, CSP inchangée), avatar + nom des membres dans les salles d'équipe.
+- Vérification : 80 tests, 0 fail (nouveau test d'intégration §46).

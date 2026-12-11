@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
 <title>VibeCodeWeb — chat Vibe</title>
 <link rel="stylesheet" href="/style.css">
@@ -26,20 +26,45 @@
 
 <!-- Application -->
 <div id="app" hidden>
-  <header id="topbar">
-    <span class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">VibeCodeWeb</span></span>
+  <!-- §45 « Atelier » : la top bar devient un rail vertical à icônes (SVG inline, aucun emoji).
+       Ids inchangés (#topbar, #nav a[data-route], #settings-btn, #logout-btn). -->
+  <header id="topbar" class="rail">
+    <span class="brand" title="VibeCodeWeb"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">VibeCodeWeb</span></span>
     <nav id="nav" aria-label="Navigation principale">
-      <a href="#/chat" data-route="#/chat">Chat</a>
-      <a href="#/teams" data-route="#/teams">Équipes</a>
-      <a href="#/agents" data-route="#/agents">Agents</a>
-      <a href="#/tasks" data-route="#/tasks">Tâches</a>
-      <a href="#/kanban" data-route="#/kanban">Kanban</a>
-      <!-- Réglages retiré de la top-nav : la roue crantée (⚙ #settings-btn) suffit -->
+      <a href="#/chat" data-route="#/chat" title="Chat">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5a8 8 0 0 1-11.7 7.1L4 19.8l1.2-4.5a8 8 0 1 1 15.3-3.8z"/></svg>
+        <span class="nav-label">Chat</span>
+      </a>
+      <a href="#/teams" data-route="#/teams" title="Équipes et projets">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8"/><path d="M18.2 14.3a6.5 6.5 0 0 1 3.3 5.7"/></svg>
+        <span class="nav-label">Équipes</span>
+      </a>
+      <a href="#/agents" data-route="#/agents" title="Agents et skills">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="7.5" width="16" height="12" rx="3.5"/><path d="M12 3.5v4"/><path d="M9 13.5v1M15 13.5v1"/><path d="M2 12.5v3M22 12.5v3"/></svg>
+        <span class="nav-label">Agents</span>
+      </a>
+      <a href="#/tasks" data-route="#/tasks" title="Tâches planifiées">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12.5" r="8.5"/><path d="M12 8v4.5l3 2"/><path d="M9.5 2.5h5"/></svg>
+        <span class="nav-label">Tâches</span>
+      </a>
+      <a href="#/kanban" data-route="#/kanban" title="Kanban">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="4.6" height="16" rx="1.6"/><rect x="9.7" y="4" width="4.6" height="10" rx="1.6"/><rect x="15.9" y="4" width="4.6" height="13" rx="1.6"/></svg>
+        <span class="nav-label">Kanban</span>
+      </a>
     </nav>
     <span class="topbar-right">
-      <span id="model-badge" class="badge model" title="Modèle actif">—</span>
-      <button type="button" id="settings-btn" class="icon-btn" title="Réglages" aria-label="Réglages">⚙</button>
-      <button type="button" id="logout-btn">Déconnexion</button>
+      <button type="button" id="theme-btn" class="icon-btn rail-btn" title="Thème clair / sombre" aria-label="Basculer le thème clair / sombre">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.6A8.2 8.2 0 0 1 9.4 4a8.2 8.2 0 1 0 10.6 10.6z"/></svg>
+        <span class="nav-label">Thème</span>
+      </button>
+      <button type="button" id="settings-btn" class="icon-btn rail-btn" title="Réglages" aria-label="Réglages">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h9M17 6.5h3M4 12h3M11 12h9M4 17.5h11M19 17.5h1"/><circle cx="15" cy="6.5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17.5" r="2"/></svg>
+        <span class="nav-label">Réglages</span>
+      </button>
+      <button type="button" id="logout-btn" class="icon-btn rail-btn" title="Déconnexion" aria-label="Déconnexion">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 4H18a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3.5"/><path d="M10 16.5 14.5 12 10 7.5"/><path d="M14.5 12H3.5"/></svg>
+        <span class="nav-label">Quitter</span>
+      </button>
     </span>
   </header>
   <div id="banner" class="banner" hidden></div>
@@ -86,6 +111,12 @@
           <ul id="rooms-list" class="side-list"></ul>
         </section>
       </div>
+
+      <!-- pied de sidebar : modèle actif (déplacé depuis l'ancienne top bar) -->
+      <div class="sidebar-foot">
+        <span class="sidebar-foot-dot" aria-hidden="true"></span>
+        <span id="model-badge" class="badge model" title="Modèle actif">—</span>
+      </div>
     </aside>
 
     <main id="content">
@@ -100,8 +131,10 @@
             <button type="button" id="project-bar-exit" class="project-bar-exit">Quitter le projet</button>
           </div>
           <div class="chat-head-row">
-            <h2 id="session-title">Aucune conversation sélectionnée</h2>
-            <div id="chat-badges"></div>
+            <div class="chat-title-block">
+              <h2 id="session-title">Aucune conversation sélectionnée</h2>
+              <div id="chat-badges" class="chat-meta"></div>
+            </div>
             <div id="chat-export" class="btn-row tight">
               <button type="button" id="fork-btn" class="btn-mini" title="Forker cette conversation (copie le transcript dans une nouvelle session)">Fork</button>
               <button type="button" id="export-json-btn" class="btn-mini" title="Exporter la session en JSON (pièce jointe)">JSON</button>
@@ -199,7 +232,7 @@
       <section id="view-teams" class="view" hidden>
         <div id="project-list-view">
           <h2>Projets</h2>
-          <p class="dim small">Un projet = un dossier (<code>~/.vibecodeweb/projects/&lt;id&gt;/</code>) avec contexte (AGENTS.md, TODO.md, DONE.md). « Ouvrir » ouvre la page du projet (discussions, contexte, fichiers) ; « Réglages » ouvre directement l’onglet contexte. Pour discuter avec les agents du projet : « Entrer dans le chat du projet » sur la page, ou le dossier du projet dans la sidebar (mode Chat) — le workdir des conversations du projet est ce dossier, ils héritent donc de son contexte.</p>
+          <p class="dim small">Chaque projet a son dossier (<code>~/.vibecodeweb/projects/&lt;id&gt;/</code>) et son contexte partagé (AGENTS.md, TODO.md, DONE.md), hérité par toutes ses conversations.</p>
           <div id="project-cards" class="card-list"></div>
         </div>
 
@@ -321,6 +354,20 @@
                 <input type="text" id="agent-display" maxlength="120" placeholder="Cyber">
                 <label for="agent-description">Description</label>
                 <input type="text" id="agent-description" maxlength="500" placeholder="Expert cybersécurité…">
+                <!-- §46 : apparence de l'agent (couleur + image de profil, stockées dans le profil) -->
+                <label>Apparence</label>
+                <div class="agent-look">
+                  <span id="agent-avatar-preview" class="avatar avatar-xl" aria-hidden="true">?</span>
+                  <div class="agent-look-ctrl">
+                    <div id="agent-color-swatches" class="swatches" role="radiogroup" aria-label="Couleur de l'agent"></div>
+                    <div class="btn-row tight">
+                      <label class="btn-like btn-mini" for="agent-avatar-file" id="agent-avatar-pick">Choisir une image…</label>
+                      <input type="file" id="agent-avatar-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+                      <button type="button" id="agent-avatar-remove" class="btn-mini">Retirer l’image</button>
+                    </div>
+                    <p id="agent-look-note" class="dim small"></p>
+                  </div>
+                </div>
                 <label for="agent-model">Modèle</label>
                 <select id="agent-model"></select>
                 <label for="agent-approval">Approbation</label>
@@ -459,7 +506,7 @@
             <div id="settings-content" class="settings-content">
               <section class="settings-cat" id="cat-general" data-cat="general">
           <h2>Réglages</h2>
-          <button type="button" id="settings-goto-agents" class="btn-like settings-shortcut">⌘ Gérer les agents →</button>
+          <button type="button" id="settings-goto-agents" class="btn-like settings-shortcut">Gérer les agents →</button>
           <form id="settings-form" class="panel">
             <h3>Choix appliqués automatiquement aux nouvelles sessions</h3>
             <div class="form-grid">

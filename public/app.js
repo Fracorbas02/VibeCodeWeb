@@ -47,6 +47,52 @@ function el(tag, className, text) {
   return n;
 }
 
+/* ---------- §46 apparence des agents : couleur + image de profil ----------
+ * Couleur effective = couleur choisie dans le profil (profile.color), sinon une couleur stable
+ * tirée du nom (palette ci-dessous). Image = GET /api/profiles/<nom>/avatar?v=<avatarRev>.
+ * Les variables CSS sont posées via element.style.setProperty (CSSOM, compatible CSP). */
+const AGENT_PALETTE = ['#ff7a2f', '#f5a524', '#22c55e', '#14b8a6', '#38bdf8', '#6366f1', '#a855f7', '#ec4899', '#ef4444', '#94a3b8'];
+function hashName(str) {
+  let h = 0;
+  for (const ch of String(str)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return h;
+}
+function profileFor(name) {
+  return name ? ((state.profiles || []).find((p) => p.name === name) || null) : null;
+}
+function agentLook(key, prof) {
+  const p = prof || profileFor(key);
+  const color = (p && p.color) || AGENT_PALETTE[hashName(key || '?') % AGENT_PALETTE.length];
+  const avatarUrl = p && p.hasAvatar ? '/api/profiles/' + encodeURIComponent(p.name) + '/avatar?v=' + (p.avatarRev || 0) : null;
+  return { color, avatarUrl };
+}
+function onColor(hex) {
+  const n = parseInt(String(hex).slice(1), 16) || 0;
+  const l = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+  return l > 0.55 ? '#16181d' : '#ffffff';
+}
+function setAgentVars(node, color) {
+  node.style.setProperty('--agent', color);
+  node.style.setProperty('--agent-on', onColor(color));
+}
+function paintAvatar(span, look, letter) {
+  span.replaceChildren();
+  span.dataset.letter = letter;
+  span.classList.add('agent-av');
+  setAgentVars(span, look.color);
+  if (look.avatarUrl) {
+    const img = el('img', 'avatar-img');
+    img.alt = '';
+    img.src = look.avatarUrl;
+    img.addEventListener('error', () => { span.classList.remove('has-img'); span.replaceChildren(document.createTextNode(letter)); });
+    span.appendChild(img);
+    span.classList.add('has-img');
+  } else {
+    span.classList.remove('has-img');
+    span.textContent = letter;
+  }
+}
+
 function safeJson(v) {
   try { return JSON.stringify(v, null, 2); } catch { return String(v); }
 }
@@ -105,6 +151,7 @@ const state = {
   settings: null,        // GET /api/settings
   agents: [],            // GET /api/agents (locaux)
   profiles: [],          // GET /api/profiles (profils façon Hermes)
+  formColor: '',         // §46 couleur choisie dans le formulaire d'agent ('' = automatique)
   skills: [],            // GET /api/skills (skills ~/.vibe/skills)
   mcp: [],
   tools: [],             // GET /api/tools (outils personnalisés, addendum v4 §13.4)
@@ -505,15 +552,18 @@ function renderBotsSidebar() {
     const btn = el('button', 'session-item room-item' + (t.id === state.currentTeamId ? ' active' : ''));
     btn.type = 'button';
     btn.dataset.id = t.id;
-    btn.appendChild(el('span', 's-title', t.name || 'Équipe'));
-    const meta = el('span', 's-meta');
-    // badge de rattachement : « hors projet » (salle autonome, profils seuls) ou nom du projet lié
-    meta.appendChild(el('span', 'badge ' + (t.projectId ? 'conv-team' : 'conv-chat'),
-      t.projectId ? ('projet : ' + (t.projectName || projectNameOf(t.projectId))) : 'hors projet'));
+    // §47 : point de statut + titre, puis une ligne de méta discrète (projet · date) — plus de pilules
     const status = t.status || 'idle';
-    meta.appendChild(el('span', 'badge st-' + status, TEAM_STATUS_LABEL[status] || status));
-    meta.appendChild(el('span', 's-date', fmtRel(t.updatedAt || t.createdAt)));
-    btn.appendChild(meta);
+    const statusLabel = TEAM_STATUS_LABEL[status] || status;
+    const proj = t.projectId ? (t.projectName || projectNameOf(t.projectId)) : 'Hors projet';
+    const row = el('span', 'room-row');
+    const dot = el('span', 'status-dot st-' + status);
+    dot.setAttribute('aria-label', statusLabel);
+    row.appendChild(dot);
+    row.appendChild(el('span', 's-title', t.name || 'Équipe'));
+    btn.appendChild(row);
+    btn.appendChild(el('span', 's-sub', proj + ' · ' + fmtRel(t.updatedAt || t.createdAt)));
+    btn.title = (t.name || 'Équipe') + '\nStatut : ' + statusLabel + '\nProjet : ' + proj;
     li.appendChild(btn);
     ul.appendChild(li);
   }
@@ -744,13 +794,21 @@ function buildAgentRailLi(it) {
   const li = el('li');
   const btn = el('button', 'session-item agent-item kind-' + it.kind);
   btn.type = 'button';
-  btn.title = 'Reprendre le dernier chat avec ' + it.label;
+  btn.title = 'Reprendre le dernier chat avec ' + it.label + (it.kind === 'mistral' ? ' (agent managé Mistral)' : ' (agent local vibe)');
   if (it.profile) btn.dataset.profile = it.profile;
   if (it.kind === 'vibe') btn.dataset.agent = it.agent;
   else btn.dataset.agentId = it.agentId;
-  btn.appendChild(el('span', 'a-dot'));
+  const look = agentLook(it.profile || it.agent || it.agentId, it.profile ? profileFor(it.profile) : null);
+  if (look.avatarUrl) {
+    const av = el('span', 'avatar avatar-xs');
+    paintAvatar(av, look, String(it.label || '?').slice(0, 1).toUpperCase());
+    btn.appendChild(av);
+  } else {
+    const dot = el('span', 'a-dot');
+    setAgentVars(dot, look.color);
+    btn.appendChild(dot);
+  }
   btn.appendChild(el('span', 'a-name', it.label));
-  btn.appendChild(el('span', 'badge ' + it.kind, it.kind === 'mistral' ? 'mistral' : 'vibe'));
   li.appendChild(btn);
   const nw = el('button', 'agent-new', '+');
   nw.type = 'button';
@@ -1127,28 +1185,70 @@ function renderProjectBar() {
   const bar = byId('project-bar');
   if (!bar) return;
   bar.hidden = !state.projectMode;
-  if (state.projectMode) byId('project-bar-name').textContent = '▪ ' + projectNameOf(state.projectMode);
+  if (state.projectMode) byId('project-bar-name').textContent = projectNameOf(state.projectMode);
 }
 
 /* badges de la conversation courante (kind, agent, modèle, approbation, workdir) */
+function sessionLook(s) {
+  if (!s) return null;
+  let prof = profileFor(s.profile) || profileFor(s.agent);
+  if (!prof && s.kind === 'mistral' && s.mistralAgentId) {
+    prof = (state.profiles || []).find((p) => p.mistralAgentId === s.mistralAgentId) || null;
+  }
+  const key = (prof && prof.name) || s.agent || (s.kind === 'mistral' ? s.mistralAgentId : null);
+  return key ? agentLook(key, prof) : null; // session vibe « nue » : thème par défaut
+}
+// §46 : la vue chat prend la couleur de l'agent (accent, citations, liens, bouton d'envoi…)
+function applyChatTheme() {
+  const view = byId('chat-view');
+  if (!view) return;
+  const look = sessionLook(state.currentSession);
+  if (look) {
+    view.classList.add('agent-themed');
+    setAgentVars(view, look.color);
+  } else {
+    view.classList.remove('agent-themed');
+    view.style.removeProperty('--agent');
+    view.style.removeProperty('--agent-on');
+  }
+  for (const av of $$('#chat-log .msg.assistant .avatar')) {
+    if (look) paintAvatar(av, look, av.dataset.letter || av.textContent || '?');
+  }
+}
+
 function renderChatBadges() {
   renderProjectBar();
+  applyChatTheme();
   const box = byId('chat-badges');
   if (!box) return;
   box.replaceChildren();
   const s = state.currentSession;
   if (!s) return;
+  // §45 : une ligne de méta discrète (« Neo · mistral-large · smart-approve ») au lieu d'une
+  // rangée de badges ; le détail complet (moteur, profil, dossier) est dans l'infobulle.
+  const parts = [];
+  const tip = [];
   if (s.kind === 'mistral') {
     const a = (state.mistralAgents || []).find((x) => x.id === s.mistralAgentId);
-    box.appendChild(el('span', 'badge mistral', 'mistral · ' + ((a && a.name) || s.mistralAgentId || '')));
+    parts.push((a && a.name) || s.mistralAgentId || 'Agent Mistral');
+    tip.push('Moteur : agent managé Mistral');
   } else {
-    box.appendChild(el('span', 'badge vibe', 'vibe'));
-    if (s.agent) box.appendChild(el('span', 'badge model', '@' + s.agent));
+    if (s.agent) parts.push(s.agent);
+    tip.push('Moteur : vibe (local)');
+    if (s.agent) tip.push('Agent : @' + s.agent);
   }
-  if (s.profile) box.appendChild(el('span', 'badge mistral', 'profil · ' + s.profile));
-  if (s.model) box.appendChild(el('span', 'badge model', s.model));
-  if (s.approvalPolicy) box.appendChild(el('span', 'badge', s.approvalPolicy));
-  if (s.workdir) box.appendChild(el('span', 'badge dir', s.workdir));
+  if (s.profile) {
+    if (!parts.some((x) => x.toLowerCase() === String(s.profile).toLowerCase())) parts.push(s.profile);
+    tip.push('Profil : ' + s.profile);
+  }
+  if (s.model) { parts.push(s.model); tip.push('Modèle : ' + s.model); }
+  if (s.approvalPolicy) { parts.push(s.approvalPolicy); tip.push('Approbation : ' + s.approvalPolicy); }
+  if (s.workdir) tip.push('Dossier : ' + s.workdir);
+  parts.forEach((txt, i) => {
+    if (i) box.appendChild(el('span', 'chat-meta-sep', '·'));
+    box.appendChild(el('span', 'chat-meta-item' + (i === 0 && (s.agent || s.kind === 'mistral') ? ' who' : ''), txt));
+  });
+  box.title = tip.join('\n');
 }
 
 async function selectSession(id) {
@@ -1792,7 +1892,13 @@ function buildMessage(entry, kind) {
   const name = kind === 'user' ? 'Vous' : assistantName();
   const wrap = el('div', 'msg ' + kind);
   const head = el('div', 'msg-head');
-  head.appendChild(el('span', 'avatar ' + kind, kind === 'user' ? 'V' : name.slice(0, 1).toUpperCase()));
+  const av = el('span', 'avatar ' + kind, kind === 'user' ? 'V' : name.replace(/^@/, '').slice(0, 1).toUpperCase());
+  av.dataset.letter = av.textContent;
+  if (kind !== 'user') {
+    const look = sessionLook(state.currentSession);
+    if (look) paintAvatar(av, look, av.dataset.letter);
+  }
+  head.appendChild(av);
   head.appendChild(el('span', 'role', name));
   const ts = entryTs(entry);
   if (ts) head.appendChild(el('span', 'msg-time', fmtTime(ts)));
@@ -2439,8 +2545,8 @@ function renderProjectSidebar() {
     head.dataset.id = p.id;
     head.dataset.action = 'toggle-or-open';
     head.title = (p.id === state.projectMode ? 'Replier « ' : 'Ouvrir « ') + p.name + ' » (espace de chat du projet)';
-    head.appendChild(el('span', 'fold-chev', isFolded ? '▸' : '▾'));
-    head.appendChild(el('span', 's-title', '▪ ' + p.name));
+    head.appendChild(el('span', 'fold-chev' + (isFolded ? ' folded' : '')));
+    head.appendChild(el('span', 's-title', p.name));
     head.appendChild(el('span', 's-date', children.length + ' conv.'));
     const nw = el('button', 'folder-new', '+');
     nw.type = 'button';
@@ -2667,7 +2773,7 @@ function renderTeamEntry(te) {
   const idx = isYou ? 0 : (te.memberIndex | 0) % 8;
   const wrap = el('div', isYou ? 'team-msg you' : 'team-msg m' + idx);
   const head = el('div', 'msg-head');
-  if (!isYou) head.appendChild(el('span', 'avatar member-' + idx, String(te.label || '?').slice(0, 1).toUpperCase()));
+  if (!isYou) head.appendChild(teamAvatar(wrap, idx, te.label));
   head.appendChild(el('span', 'role', te.label || ('Membre ' + (te.memberIndex + 1))));
   if (te.ts) head.appendChild(el('span', 'msg-time', fmtTime(te.ts)));
   wrap.appendChild(head);
@@ -2710,11 +2816,34 @@ function renderTeamEntry(te) {
 const teamThoughtEls = new Map(); // clé tm:… -> parts (buildThoughtLine) — mise à jour live
 const teamMsgEls = new Map();     // clé tm:… -> nœud .team-msg (message assistant partiel)
 
+// §46 : avatar + teinte d'un membre d'équipe d'après son profil (couleur / image)
+function teamMemberLook(idx) {
+  const t = state.currentTeam;
+  const m = t && Array.isArray(t.members) ? t.members[idx] : null;
+  if (!m) return null;
+  const name = m.profile || m.agent;
+  let prof = profileFor(name);
+  if (!prof && m.agentId) prof = (state.profiles || []).find((p) => p.mistralAgentId === m.agentId) || null;
+  const key = (prof && prof.name) || name || m.agentId || m.name;
+  return key ? agentLook(key, prof) : null;
+}
+function teamAvatar(wrap, idx, label) {
+  const letter = String(label || '?').replace(/^@/, '').slice(0, 1).toUpperCase();
+  const av = el('span', 'avatar member-' + idx, letter);
+  const look = teamMemberLook(idx);
+  if (look) {
+    paintAvatar(av, look, letter);
+    wrap.classList.add('agent-tinted');
+    setAgentVars(wrap, look.color);
+  }
+  return av;
+}
+
 // Bulle message (assistant partiel) d'un membre, dans sa couleur .team-msg.mN
 function buildTeamMemberMsg(idx, label, entry) {
   const wrap = el('div', 'team-msg m' + idx + ' team-live');
   const head = el('div', 'msg-head');
-  head.appendChild(el('span', 'avatar member-' + idx, String(label || '?').slice(0, 1).toUpperCase()));
+  head.appendChild(teamAvatar(wrap, idx, label));
   head.appendChild(el('span', 'role', label || 'Membre'));
   const ts = entryTs(entry);
   if (ts) head.appendChild(el('span', 'msg-time', fmtTime(ts)));
@@ -2769,7 +2898,7 @@ function renderTeamMemberEntry(runId, memberIndex, label, entry) {
   teamThoughtEls.set(key, parts);
   const wrap = el('div', 'team-msg m' + idx + ' team-live');
   const head = el('div', 'msg-head');
-  head.appendChild(el('span', 'avatar member-' + idx, String(label || '?').slice(0, 1).toUpperCase()));
+  head.appendChild(teamAvatar(wrap, idx, label));
   head.appendChild(el('span', 'role', label || 'Membre'));
   wrap.appendChild(head);
   wrap.appendChild(parts.root);
@@ -3156,40 +3285,49 @@ function renderProjectCards() {
   }
   for (const p of [...state.projects].sort((a, b) =>
     String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))) {
-    const card = el('div', 'card');
-    const head = el('div', 'card-head');
-    head.appendChild(el('strong', null, p.name));
-    if (p.objective) head.appendChild(el('span', 'dim', truncate(p.objective, 100)));
-    head.appendChild(el('span', 'dim small', (p.members || []).length + ' membre(s)'));
-    const btns = el('div', 'btn-row');
-    const open = el('button', 'primary', 'Ouvrir');
+    // §47 : carte cliquable (= Ouvrir), titre + objectif, pied « membres · date » + actions discrètes
+    const card = el('div', 'card project-card');
+    card.dataset.action = 'open';
+    card.dataset.id = p.id;
+    card.title = 'Ouvrir « ' + p.name + ' »';
+    const head = el('div', 'project-card-head');
+    const mark = el('span', 'project-mark', String(p.name || '?').slice(0, 1).toUpperCase());
+    setAgentVars(mark, AGENT_PALETTE[hashName(p.id || p.name) % AGENT_PALETTE.length]);
+    head.appendChild(mark);
+    const ttl = el('div', 'project-card-title');
+    ttl.appendChild(el('strong', null, p.name));
+    const nMembers = (p.members || []).length;
+    ttl.appendChild(el('span', 'dim small', nMembers + ' membre' + (nMembers > 1 ? 's' : '') + ' · modifié ' + fmtRel(p.updatedAt || p.createdAt)));
+    head.appendChild(ttl);
+    card.appendChild(head);
+    if (p.objective) card.appendChild(el('p', 'project-card-obj', truncate(p.objective, 160)));
+    else if (p.description) card.appendChild(el('p', 'project-card-obj', truncate(p.description, 160)));
+    const btns = el('div', 'btn-row project-card-actions');
+    const open = el('button', 'primary btn-mini', 'Ouvrir');
     open.type = 'button';
     open.dataset.action = 'open';
     open.dataset.id = p.id;
     open.title = 'Ouvrir la page du projet (discussions, contexte, fichiers)';
-    const settings = el('button', null, 'Réglages');
+    const settings = el('button', 'btn-ghost btn-mini', 'Contexte');
     settings.type = 'button';
     settings.dataset.action = 'settings';
     settings.dataset.id = p.id;
     settings.title = 'Ouvrir la page du projet directement sur l’onglet contexte (AGENTS.md, membres…)';
-    const del = el('button', 'danger', 'Supprimer');
+    const del = el('button', 'btn-ghost btn-mini danger-ghost', 'Supprimer');
     del.type = 'button';
     del.dataset.action = 'delete';
     del.dataset.id = p.id;
     btns.appendChild(open);
     btns.appendChild(settings);
     btns.appendChild(del);
-    head.appendChild(btns);
-    card.appendChild(head);
-    if (p.description) card.appendChild(el('p', 'dim', truncate(p.description, 200)));
-    card.appendChild(el('div', 'dim small',
-      'créé ' + fmtRel(p.createdAt) + ' · modifié ' + fmtRel(p.updatedAt || p.createdAt)));
+    card.appendChild(btns);
     box.appendChild(card);
   }
 }
 
 function onProjectListClick(ev) {
-  const b = ev.target.closest('button[data-action]');
+  // bouton d'abord (closest), sinon la carte elle-même (data-action="open")
+  const b = ev.target.closest('[data-action]');
   if (!b) return;
   if (b.dataset.action === 'open') openProject(b.dataset.id);                 // page du projet (onglet discussions)
   else if (b.dataset.action === 'settings') openProject(b.dataset.id, 'context'); // page du projet, onglet contexte
@@ -3657,6 +3795,9 @@ function renderAgentList() {
     const btn = el('button', 'session-item agent-item' + (state.currentAgent === it.name ? ' active' : ''));
     btn.type = 'button';
     btn.dataset.name = it.name;
+    const av = el('span', 'avatar avatar-xs');
+    paintAvatar(av, agentLook(it.name), String(it.name || '?').slice(0, 1).toUpperCase());
+    btn.appendChild(av);
     btn.appendChild(el('span', 'a-name', it.label));
     btn.appendChild(el('span', 'badge ' + (it.profile ? 'mistral' : 'vibe'), it.profile ? 'profil' : 'toml'));
     if (it.description) btn.title = it.description;
@@ -3758,6 +3899,7 @@ function collectAgentForm() {
     approvalPolicy: byId('agent-approval').value,
     skills: Array.from(byId('agent-skills').querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value),
     tools: [...new Set([...checked, ...extra])],
+    color: state.formColor || '',
     soul: byId('agent-soul').value, // SOUL.md → sync auto vers ~/.vibe/prompts/<name>.md (backend)
   };
 }
@@ -3777,6 +3919,8 @@ function fillAgentForm(f) {
   byId('agent-tools-extra').value = (f.tools || []).filter((t) => !known.has(t)).join(' ');
   byId('agent-soul').value = f.soul || ''; // vide à la création → SOUL par défaut côté serveur
   byId('agent-toml-preview').textContent = buildAgentToml({ ...f, name: f.name || byId('agent-name').value.trim() });
+  state.formColor = f.color || '';
+  renderAgentLook();
 }
 
 async function onAgentListClick(ev) {
@@ -3789,7 +3933,7 @@ async function onAgentListClick(ev) {
     if (prof) {
       const d = await api('/api/profiles/' + encodeURIComponent(name));
       const p = d.profile;
-      fillAgentForm({ name, displayName: p.displayName, description: p.description, model: p.model, approvalPolicy: p.approvalPolicy, skills: p.skills, tools: p.tools, soul: p.soul });
+      fillAgentForm({ name, displayName: p.displayName, description: p.description, model: p.model, approvalPolicy: p.approvalPolicy, skills: p.skills, tools: p.tools, soul: p.soul, color: p.color });
       byId('agent-profile-note').textContent = 'Géré par le profil « ' + name + ' » (home ~/.vibecodeweb/profiles/' + name + '/). Enregistrement → met à jour le profil + le TOML vibe + le SOUL.md.';
     } else {
       const d = await api('/api/agents/' + encodeURIComponent(name)); // GET → { name, toml, soul, hasProfile }
@@ -3826,13 +3970,13 @@ async function onAgentSave() {
     if (prof) {
       await api('/api/profiles/' + encodeURIComponent(f.name), {
         method: 'PUT',
-        body: { displayName: f.displayName, description: f.description, model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools, soul: f.soul },
+        body: { displayName: f.displayName, description: f.description, model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools, soul: f.soul, color: f.color },
       });
       banner('Profil « ' + f.name + ' » mis à jour (TOML vibe + SOUL.md resynchronisés).', false);
     } else if (isNew) {
       await api('/api/profiles', {
         method: 'POST',
-        body: { name: f.name, displayName: f.displayName || f.name, description: f.description, kind: 'vibe', model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools, soul: f.soul },
+        body: { name: f.name, displayName: f.displayName || f.name, description: f.description, kind: 'vibe', model: f.model, approvalPolicy: f.approvalPolicy, skills: f.skills, tools: f.tools, soul: f.soul, color: f.color },
       });
       banner('Agent « ' + f.name + ' » créé comme profil.', false);
     } else {
@@ -3846,6 +3990,13 @@ async function onAgentSave() {
     state.currentAgent = f.name;
     await loadAgents();
     await loadProfiles();
+    // agent TOML simple : le profil est créé par l'auto-sync → on y pose la couleur ensuite
+    const synced = profileFor(f.name);
+    if (synced && (synced.color || '') !== (f.color || '')) {
+      await api('/api/profiles/' + encodeURIComponent(f.name), { method: 'PUT', body: { color: f.color || '' } });
+      await loadProfiles();
+    }
+    renderAgentLook();
     fillAllSelects();
     fillAgentFormSelects();
     renderAgentList();
@@ -3891,6 +4042,7 @@ async function loadProfiles() {
   const data = await api('/api/profiles');
   state.profiles = (data && data.profiles) || [];
   renderAgentRail();
+  applyChatTheme();
   // couvre l'ordre de chargement : les sélecteurs de profils (projets + réglages)
   fillProfileSelects(['project-default-profile', 'project-edit-default-profile', 'set-profile'],
     (state.settings && state.settings.defaultProfile) || '');
@@ -4273,14 +4425,29 @@ function renderAudit(entries, containerId) {
  * #settings-content (index.html) + 1 entrée ici. Les ids existants du contrat §8 sont
  * inchangés. La dernière catégorie ouverte est persistée (localStorage). */
 // icônes = symboles monochromes uniquement (pas d'emoji) — choix de l'utilisateur
+// §45 : icônes en SVG (tracés), construites via createElementNS — les glyphes Unicode
+// s'affichaient en points minuscules selon les polices installées.
 const SETTINGS_CATS = [
-  { id: 'general', icon: '⌘', label: 'Général' },
-  { id: 'mcp', icon: '↔', label: 'Connecteurs MCP' },
-  { id: 'gateway', icon: '→', label: 'Gateway messagerie' },
-  { id: 'backup', icon: '■', label: 'Sauvegarde' },
-  { id: 'tools', icon: '±', label: 'Outils personnalisés' },
-  { id: 'server', icon: '▲', label: 'Serveur & audit' },
+  { id: 'general', label: 'Général', icon: ['M4 6.5h9', 'M17 6.5h3', 'M4 12h3', 'M11 12h9', 'M4 17.5h11', 'M19 17.5h1', 'M13 6.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0', 'M7 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0', 'M15 17.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0'] },
+  { id: 'mcp', label: 'Connecteurs MCP', icon: ['M9 3v5', 'M15 3v5', 'M6 8h12v3a6 6 0 0 1-12 0z', 'M12 17v4'] },
+  { id: 'gateway', label: 'Gateway messagerie', icon: ['M21 3 10 14', 'M21 3l-6.5 18-4.5-7-7-4.5z'] },
+  { id: 'backup', label: 'Sauvegarde', icon: ['M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4', 'M12 3v12', 'M7.5 10.5 12 15l4.5-4.5'] },
+  { id: 'tools', label: 'Outils personnalisés', icon: ['M14.7 6.3a4 4 0 0 0-5.4 5.4l-5.8 5.8a1.8 1.8 0 0 0 2.5 2.5l5.8-5.8a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z'] },
+  { id: 'server', label: 'Serveur & audit', icon: ['M4 4.5h16v6H4z', 'M4 13.5h16v6H4z', 'M8 7.5h.01', 'M8 16.5h.01'] },
 ];
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function svgIcon(paths) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'ico');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
 const SETTINGS_CAT_KEY = 'vcw.settingsCat';
 
 function settingsActivate(catId) {
@@ -4304,7 +4471,9 @@ function renderSettingsNav() {
     b.type = 'button';
     b.dataset.cat = c.id;
     b.setAttribute('role', 'tab');
-    b.appendChild(el('span', 'nav-icon', c.icon));
+    const ic = el('span', 'nav-icon');
+    ic.appendChild(svgIcon(c.icon));
+    b.appendChild(ic);
     b.appendChild(el('span', null, c.label));
     b.addEventListener('click', () => settingsActivate(c.id));
     nav.appendChild(b);
@@ -6291,6 +6460,143 @@ function wireEvents() {
   byId('kanban-view-modal-backdrop').addEventListener('click', closeKanbanTaskView);
 }
 
+/* ---------- §46 bloc « Apparence » du formulaire d'agent ---------- */
+function renderAgentLook() {
+  const name = (byId('agent-name') && byId('agent-name').value.trim()) || state.currentAgent || '';
+  const prof = profileFor(name);
+  const look = agentLook(name || '?', prof ? { ...prof, color: state.formColor } : { color: state.formColor });
+  const prev = byId('agent-avatar-preview');
+  if (prev) paintAvatar(prev, look, String((byId('agent-display') && byId('agent-display').value.trim()) || name || '?').slice(0, 1).toUpperCase());
+  const box = byId('agent-color-swatches');
+  if (box) {
+    box.replaceChildren();
+    const mk = (value, title) => {
+      const b = el('button', 'swatch' + (value ? '' : ' swatch-auto') + ((state.formColor || '') === value ? ' active' : ''));
+      b.type = 'button';
+      b.title = title;
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', String((state.formColor || '') === value));
+      if (value) setAgentVars(b, value);
+      b.addEventListener('click', () => { state.formColor = value; renderAgentLook(); });
+      return b;
+    };
+    box.appendChild(mk('', 'Automatique (couleur dérivée du nom)'));
+    for (const c of AGENT_PALETTE) box.appendChild(mk(c, c));
+    const custom = el('input', 'swatch-custom');
+    custom.type = 'color';
+    custom.title = 'Couleur personnalisée';
+    custom.value = state.formColor || look.color;
+    if (state.formColor && !AGENT_PALETTE.includes(state.formColor)) custom.classList.add('active');
+    custom.addEventListener('change', () => { state.formColor = custom.value.toLowerCase(); renderAgentLook(); });
+    box.appendChild(custom);
+  }
+  const rm = byId('agent-avatar-remove');
+  if (rm) rm.hidden = !(prof && prof.hasAvatar);
+  const note = byId('agent-look-note');
+  if (note) {
+    note.textContent = prof
+      ? 'La couleur s’applique à l’enregistrement ; l’image est envoyée tout de suite (recadrée en 256 × 256).'
+      : 'Enregistrez d’abord l’agent pour pouvoir lui donner une image.';
+  }
+}
+
+// lit le fichier, le recadre au carré 256 px sur un canvas → data URL compacte (webp, sinon jpeg/png)
+function imageFileToAvatar(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onerror = () => reject(new Error('lecture du fichier impossible'));
+    fr.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('image illisible'));
+      img.onload = () => {
+        const S = 256;
+        const cv = document.createElement('canvas');
+        cv.width = S; cv.height = S;
+        const g = cv.getContext('2d');
+        const side = Math.min(img.naturalWidth, img.naturalHeight);
+        const sx = (img.naturalWidth - side) / 2;
+        const sy = (img.naturalHeight - side) / 2;
+        g.drawImage(img, sx, sy, side, side, 0, 0, S, S);
+        let url = cv.toDataURL('image/webp', 0.88);
+        if (!url.startsWith('data:image/webp')) url = cv.toDataURL('image/png');
+        if (url.length > 170000) url = cv.toDataURL('image/jpeg', 0.85);
+        resolve(url);
+      };
+      img.src = String(fr.result);
+    };
+    fr.readAsDataURL(file);
+  });
+}
+
+async function afterAvatarChange() {
+  await loadProfiles();
+  renderAgentList();
+  renderAgentLook();
+}
+
+async function onAgentAvatarFile(ev) {
+  const input = ev.target;
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  const name = state.currentAgent;
+  if (!name || !profileFor(name)) { banner('Enregistrez d’abord l’agent, puis choisissez son image.', true); return; }
+  if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) { banner('Format non pris en charge (PNG, JPEG, WebP ou GIF).', true); return; }
+  try {
+    const dataUrl = await imageFileToAvatar(file);
+    await api('/api/profiles/' + encodeURIComponent(name) + '/avatar', { method: 'PUT', body: { dataUrl } });
+    await afterAvatarChange();
+    banner('Image de « ' + name + ' » mise à jour.', false);
+  } catch (e) {
+    if (e.status !== 401) banner('Image : ' + e.message, true);
+  }
+}
+
+async function onAgentAvatarRemove() {
+  const name = state.currentAgent;
+  if (!name || !profileFor(name)) return;
+  try {
+    await api('/api/profiles/' + encodeURIComponent(name) + '/avatar', { method: 'DELETE' });
+    await afterAvatarChange();
+  } catch (e) {
+    if (e.status !== 401) banner(e.message, true);
+  }
+}
+
+/* ---------- §45 « Atelier » : thème clair / sombre + bandeau-toast refermable ----------
+ * Thème : attribut data-theme sur <html> (« light » | « dark »), persisté en localStorage ;
+ * sans choix explicite, la préférence système (prefers-color-scheme) s'applique via le CSS. */
+const THEME_KEY = 'vcw.theme';
+function applyTheme(t) {
+  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+}
+function currentTheme() {
+  const t = document.documentElement.dataset.theme;
+  if (t) return t;
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+function wireAtelier() {
+  try { applyTheme(localStorage.getItem(THEME_KEY)); } catch { /* ignore */ }
+  const tb = byId('theme-btn');
+  if (tb) tb.addEventListener('click', () => {
+    const next = currentTheme() === 'light' ? 'dark' : 'light';
+    applyTheme(next);
+    try { localStorage.setItem(THEME_KEY, next); } catch { /* ignore */ }
+  });
+  // §46 apparence de l'agent
+  byId('agent-avatar-file').addEventListener('change', onAgentAvatarFile);
+  byId('agent-avatar-remove').addEventListener('click', onAgentAvatarRemove);
+  byId('agent-name').addEventListener('input', renderAgentLook);
+  byId('agent-display').addEventListener('input', renderAgentLook);
+  // le bandeau est un toast flottant : un clic le referme (les erreurs ne s'effacent pas seules)
+  const b = byId('banner');
+  if (b) {
+    b.title = 'Cliquer pour fermer';
+    b.addEventListener('click', () => { b.hidden = true; });
+  }
+}
+
 /* ---------- démarrage ---------- */
 async function boot() {
   try {
@@ -6307,5 +6613,6 @@ async function boot() {
   syncSidebarMode(location.hash === '#/teams' ? 'bots' : 'chat');
 }
 
+wireAtelier();
 wireEvents();
 boot();

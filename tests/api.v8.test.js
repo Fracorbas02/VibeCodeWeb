@@ -454,6 +454,53 @@ test('/api/sessions/search (pas shadowé par /:id) + validation q + export json/
   assert.equal((await api('GET', `/api/sessions/${sid}`)).status, 200);
 });
 
+test('§46 apparence des profils : couleur validée + avatar (PUT/GET/DELETE, signature, sauvegarde)', async () => {
+  const name = 'look-test';
+  let r = await api('POST', '/api/profiles', { name, displayName: 'Look', color: '#3366FF' });
+  assert.equal(r.status, 201, r.text);
+  assert.equal(r.json.profile.color, '#3366ff', 'couleur normalisée en minuscules');
+  assert.equal(r.json.profile.hasAvatar, false);
+  r = await api('PUT', `/api/profiles/${name}`, { color: 'red' });
+  assert.equal(r.status, 400, 'couleur hors #rrggbb refusée');
+  r = await api('PUT', `/api/profiles/${name}`, { description: 'sans couleur fournie' });
+  assert.equal(r.json.profile.color, '#3366ff', 'couleur conservée par un PUT partiel');
+
+  // PNG 1×1 valide
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  r = await api('PUT', `/api/profiles/${name}/avatar`, { dataUrl: 'data:image/png;base64,' + png });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.profile.hasAvatar, true);
+  assert.ok(r.json.profile.avatarRev > 0);
+  const img = await fetch(`${BASE}/api/profiles/${name}/avatar?v=1`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+  assert.equal(img.status, 200);
+  assert.equal(img.headers.get('content-type'), 'image/png');
+  const bytes = Buffer.from(await img.arrayBuffer());
+  assert.equal(bytes.toString('latin1', 1, 4), 'PNG');
+
+  // type déclaré ≠ contenu, SVG, sans auth/CSRF → refus
+  r = await api('PUT', `/api/profiles/${name}/avatar`, { dataUrl: 'data:image/png;base64,' + Buffer.from('<html>pas une image</html>').toString('base64') });
+  assert.equal(r.status, 400, 'signature PNG vérifiée');
+  r = await api('PUT', `/api/profiles/${name}/avatar`, { dataUrl: 'data:image/svg+xml;base64,' + Buffer.from('<svg/>').toString('base64') });
+  assert.equal(r.status, 400, 'SVG refusé');
+  r = await api('PUT', `/api/profiles/${name}/avatar`, { dataUrl: 'data:image/png;base64,' + png }, { xw: false });
+  assert.equal(r.status, 403, 'CSRF exigé');
+  const anon = await fetch(`${BASE}/api/profiles/${name}/avatar`);
+  assert.equal(anon.status, 401, 'avatar non public');
+
+  // l'avatar (texte) voyage dans la sauvegarde
+  r = await api('GET', '/api/backup/export');
+  const bundle = JSON.parse(r.text);
+  const bp = bundle.profiles.find((p) => p.name === name);
+  assert.ok(bp && typeof bp.files['avatar.txt'] === 'string' && bp.files['avatar.txt'].startsWith('data:image/png;base64,'));
+
+  r = await api('DELETE', `/api/profiles/${name}/avatar`);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.profile.hasAvatar, false);
+  r = await api('GET', `/api/profiles/${name}/avatar`);
+  assert.equal(r.status, 404);
+  await api('DELETE', `/api/profiles/${name}`, { removeVibeAgent: true });
+});
+
 test('statique : index.html servi contient la vue Tâches (UI v8)', async () => {
   const r = await fetch(`${BASE}/`);
   assert.equal(r.status, 200);
