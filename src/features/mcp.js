@@ -337,13 +337,24 @@ export function parseToml(text) {
     }
   }
 
+  // CWE-1321 — clés réservées INTERDITES (toutes les clés passent par parseKey : clés nues,
+  // entre guillemets, chemins pointés, sections, tableaux de tables, tables inline) :
+  // « __proto__ » polluerait Object.prototype via descend/setPath (« o[key] = {} » sur
+  // l'objet racine déclenche le setter __proto__), « constructor »/« prototype » sont
+  // rejetées par défense en profondeur.
+  const RE_RESERVED_KEY = /^(__proto__|constructor|prototype)$/;
+
   function parseKey() {
     skipInlineWs();
-    if (text[pos] === '"' || text[pos] === "'") return parseString();
-    const start = pos;
-    while (pos < n && /[A-Za-z0-9_-]/.test(text[pos])) pos++;
-    const key = text.slice(start, pos);
+    let key;
+    if (text[pos] === '"' || text[pos] === "'") key = parseString();
+    else {
+      const start = pos;
+      while (pos < n && /[A-Za-z0-9_-]/.test(text[pos])) pos++;
+      key = text.slice(start, pos);
+    }
     if (!key) err('clé invalide');
+    if (RE_RESERVED_KEY.test(key)) err(`clé réservée interdite « ${key} »`);
     return key;
   }
 

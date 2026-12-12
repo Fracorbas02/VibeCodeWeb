@@ -24,6 +24,7 @@ const ENV_DENYLIST = new Set([
   'WHATSAPP_ACCESS_TOKEN', // addendum v8 §22 — gateway WhatsApp (Graph API) : idem
   'WHATSAPP_VERIFY_TOKEN', // secret du handshake webhook Meta
   'WHATSAPP_WEBHOOK_SECRET', // secret dans le path du webhook
+  'VIBECODEWEB_WHATSAPP_APP_SECRET', // App Secret Meta (HMAC X-Hub-Signature-256, lu par gateway.js) — jamais dans l'env des fils
 ]);
 
 // M4 — filtre générique : TOUTE variable d'env dont le NOM matche ce motif est retirée
@@ -31,12 +32,15 @@ const ENV_DENYLIST = new Set([
 // secret demain (CWE-526)
 const RE_ENV_NAME_SENSITIVE = /TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE/i;
 
-// M4 — allowlist explicite des noms "sûrs" conservés même s'ils matchent le filtre
+// M4 — allowlist explicite des noms "sûrs" conservés même s'ils matchent le filtre.
+// CWE-526 — le filtre « nom sensible » gagne TOUJOURS sur l'allowlist VIBECODEWEB_* :
+// une variable nommée VIBECODEWEB_*_KEY/TOKEN/SECRET/… ne doit jamais partir vers un fils
+// (ex. VIBECODEWEB_WHATSAPP_APP_SECRET, cf. denylist ci-dessus).
 function envNameAllowed(k) {
   if (k === 'PATH' || k === 'HOME' || k === 'LANG' || k === 'TERM' || k === 'VIBE_HOME') return true;
   if (/^LC_[A-Z0-9_]+$/i.test(k)) return true; // LC_ALL, LC_CTYPE, …
   if (/^NODE_[A-Z0-9_]*$/i.test(k)) return true; // NODE_OPTIONS, NODE_PATH, …
-  if (/^VIBECODEWEB_[A-Z0-9_]*$/i.test(k)) return true; // VIBECODEWEB_* (sauf denylist explicite ci-dessus)
+  if (/^VIBECODEWEB_[A-Z0-9_]*$/i.test(k) && !RE_ENV_NAME_SENSITIVE.test(k)) return true; // VIBECODEWEB_* non sensibles (sauf denylist explicite ci-dessus)
   return false;
 }
 

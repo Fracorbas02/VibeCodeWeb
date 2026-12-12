@@ -351,11 +351,36 @@ export function register(ctx) {
     sendJson(res, 201, { tool: publicTool(tool) });
   }));
 
-  // GET /api/tools/export → JSON téléchargeable (Content-Disposition: attachment)
+  // À l'import, un header dont la valeur est le masque d'export (••••••) signifie « secret non
+  // exporté » : on conserve la valeur courante de l'outil existant, sinon le round-trip
+  // export → import casserait l'outil. Retourne { tool, maskedKept }.
+  function preserveMaskedHeaders(existing, incoming) {
+    let maskedKept = 0;
+    const tool = { ...incoming };
+    if (
+      tool.http && existing.http &&
+      tool.http.headers && typeof tool.http.headers === 'object' && !Array.isArray(tool.http.headers) &&
+      existing.http.headers && typeof existing.http.headers === 'object' && !Array.isArray(existing.http.headers)
+    ) {
+      const headers = { ...tool.http.headers };
+      for (const [k, v] of Object.entries(headers)) {
+        if (v === MASKED && typeof existing.http.headers[k] === 'string') {
+          headers[k] = existing.http.headers[k];
+          maskedKept++;
+        }
+      }
+      tool.http = { ...tool.http, headers };
+    }
+    return { tool, maskedKept };
+  }
+
+  // GET /api/tools/export → JSON téléchargeable (Content-Disposition: attachment).
+  // CWE-200 — comme GET /api/tools, les headers sensibles sont MASQUÉS dans l'export :
+  // un fichier exporté ne contient aucun secret (réimporté tel quel, voir preserveMaskedHeaders).
   app.get('/api/tools/export', wrap(ctx, 'GET', '/api/tools/export', async (c) => {
     const { res, ip } = c;
     auditCall(ctx, ip, 'tools.export', `count:${store.list().length}`, 'ok');
-    const payload = { version: 1, exportedAt: new Date().toISOString(), tools: store.list() };
+    const payload = { version: 1, exportedAt: new Date().toISOString(), tools: store.list().map(publicTool) };
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Disposition': 'attachment; filename="vibecodeweb-tools.json"',
@@ -389,17 +414,24 @@ export function register(ctx) {
       }
       seen.add(t.name);
     });
-    if (store.list().length + incoming.length > MAX_TOOLS) {
+    // plafond : seules les CRÉATIONS comptent (un import qui met à jour des outils existants
+    // ne doit pas échouer « trop d'outils » alors qu'aucun outil n'est créé)
+    const creations = incoming.filter((t) => !store.findByName(t.name)).length;
+    if (store.list().length + creations > MAX_TOOLS) {
       throw new HttpError(400, 'bad_request', `trop d'outils au total (max ${MAX_TOOLS})`);
     }
     const now = new Date().toISOString();
     let created = 0;
     let updated = 0;
+    let maskedKept = 0;
     for (const t of incoming) {
       const existing = store.findByName(t.name);
       if (existing) {
-        // merge par name : remplace le contenu, conserve id/createdAt
-        store.save({ ...t, id: existing.id, createdAt: existing.createdAt, updatedAt: now });
+        // merge par name : remplace le contenu, conserve id/createdAt ; les headers masqués
+        // à l'export (••••••) reprennent la valeur courante (round-trip sans perdre le secret)
+        const { tool, maskedKept: mk } = preserveMaskedHeaders(existing, t);
+        maskedKept += mk;
+        store.save({ ...tool, id: existing.id, createdAt: existing.createdAt, updatedAt: now });
         updated++;
       } else {
         store.save({ ...t, id: randomUUID(), createdAt: now, updatedAt: now });
@@ -407,7 +439,7 @@ export function register(ctx) {
       }
     }
     auditCall(ctx, ip, 'tools.import', `created:${created},updated:${updated}`, 'ok');
-    sendJson(res, 200, { ok: true, imported: incoming.length, created, updated });
+    sendJson(res, 200, { ok: true, imported: incoming.length, created, updated, maskedSecretsKept: maskedKept });
   }));
 
   // POST /api/tools/install → enregistre le pont MCP dans vibe (idempotent)

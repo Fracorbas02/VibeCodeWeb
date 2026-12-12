@@ -102,6 +102,9 @@ function createCronStore(ctx) {
       // v9 §48.3 — rétrocompatibilité : les jobs persistés avant B3 n'ont pas de champ delivery
       for (const j of jobs) {
         if (!j.delivery || typeof j.delivery !== 'object') j.delivery = { type: 'session', sessionId: null };
+        // H8 — schedule illisible (fichier édité à la main) : le job est désactivé + flagué en
+        // mémoire (le tick l'ignore alors) au lieu de bloquer tous les jobs suivants dans la boucle
+        try { parseSchedule(j.schedule); } catch { j.enabled = false; j.__invalidSchedule = true; }
       }
       try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
     } catch {
@@ -461,7 +464,10 @@ async function runJob(ctx, store, rt, job, { manual = false, ip = 'cron' } = {})
   job.lastStatus = 'running';
   job.lastError = null;
   job.runCount = (job.runCount || 0) + 1;
-  job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now()) : null;
+  // H8 — le recalcul de nextRunAt ne doit JAMAIS faire échouer le job APRÈS le lancement du run
+  try {
+    job.nextRunAt = job.enabled ? nextRunFor(job.schedule, Date.now()) : null;
+  } catch { job.nextRunAt = null; } // schedule illisible : plus d'exécution auto
   job.updatedAt = nowIso;
   store.save(job);
   // v9 §48.3 — exécution « pendante » : finalisée (status/endedAt/durationMs) par le hook onRunFinished,
@@ -492,6 +498,9 @@ export function register(ctx) {
   // Au boot : recalcule nextRunAt des jobs actifs sans prochaine échéance valide, persiste une fois
   let bootFixed = 0;
   for (const job of store.list()) {
+    if (job.__invalidSchedule && logger) {
+      logger.error(`cron: job ${job.id} « ${job.name} » — schedule illisible (fichier édité à la main ?), job désactivé`);
+    }
     if (job.enabled && (!Number.isFinite(job.nextRunAt) || job.nextRunAt <= 0)) {
       try {
         job.nextRunAt = nextRunFor(parseSchedule(job.schedule), Date.now());
@@ -518,7 +527,15 @@ export function register(ctx) {
         } catch (err) {
           job.lastStatus = 'error';
           job.lastError = String((err && err.message) || err).slice(0, MAX.lastError); // jamais le prompt
-          job.nextRunAt = nextRunFor(parseSchedule(job.schedule), now);
+          // H8 — ce recalcul ne doit JAMAIS faire sortir de la boucle for (sinon tous les jobs
+          // suivants seraient sautés à chaque tick) : fallback +60 s, et job désactivé si le
+          // schedule est illisible
+          try {
+            job.nextRunAt = nextRunFor(parseSchedule(job.schedule), now);
+          } catch {
+            job.nextRunAt = now + 60_000;
+            job.enabled = false;
+          }
           job.updatedAt = new Date().toISOString();
           try { store.save(job); } catch { /* ignore */ }
           if (logger) logger.error(`cron job ${job.id} en erreur: ${job.lastError.slice(0, 120)}`);

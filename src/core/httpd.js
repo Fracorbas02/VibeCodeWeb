@@ -153,13 +153,14 @@ function compilePath(pattern) {
   return { regex: new RegExp('^' + rx + '$'), keys };
 }
 
-function readBody(req) {
+function readBody(req, maxBytes = MAX_BODY_BYTES) {
+  const capMib = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length'] || 0);
-    if (declared > MAX_BODY_BYTES) {
+    if (declared > maxBytes) {
       // on ne détruit PAS la socket : on draine pour pouvoir envoyer le 413 (Connection: close posé plus haut)
       req.resume();
-      reject(new HttpError(413, 'too_large', 'corps JSON > 1 MiB'));
+      reject(new HttpError(413, 'too_large', `corps > ${capMib} MiB`));
       return;
     }
     const chunks = [];
@@ -168,10 +169,10 @@ function readBody(req) {
     req.on('data', (c) => {
       if (done) return;
       size += c.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         done = true;
         req.resume(); // draine le reste, la réponse 413 partira avec Connection: close
-        reject(new HttpError(413, 'too_large', 'corps JSON > 1 MiB'));
+        reject(new HttpError(413, 'too_large', `corps > ${capMib} MiB`));
         return;
       }
       chunks.push(c);
@@ -203,27 +204,31 @@ export function createApp({ publicDir, logger, trustProxy } = {}) {
     publicDirReal = null; // public/ absent (bloc frontend pas encore livré) → statiques 404
   }
 
-  function add(method, pattern, handler) {
+  function add(method, pattern, handler, opts = {}) {
     const { regex, keys } = compilePath(pattern);
-    routes.push({ method, pattern, regex, keys, handler });
+    // maxBody optionnel par route (défaut MAX_BODY_BYTES 1 MiB) : les routes à gros payload
+    // (images base64, import de session, restore de backup, PJ d'équipe) le rehaussent explicitement.
+    const maxBody =
+      opts && Number.isFinite(opts.maxBody) && opts.maxBody > 0 ? Math.floor(opts.maxBody) : undefined;
+    routes.push({ method, pattern, regex, keys, handler, maxBody });
   }
 
   const app = {
-    get: (p, h) => add('GET', p, h),
-    post: (p, h) => add('POST', p, h),
-    put: (p, h) => add('PUT', p, h),
-    patch: (p, h) => add('PATCH', p, h),
-    delete: (p, h) => add('DELETE', p, h),
-    route: (m, p, h) => add(String(m).toUpperCase(), p, h),
+    get: (p, h, opts) => add('GET', p, h, opts),
+    post: (p, h, opts) => add('POST', p, h, opts),
+    put: (p, h, opts) => add('PUT', p, h, opts),
+    patch: (p, h, opts) => add('PATCH', p, h, opts),
+    delete: (p, h, opts) => add('DELETE', p, h, opts),
+    route: (m, p, h, opts) => add(String(m).toUpperCase(), p, h, opts),
   };
 
-  async function parseJsonBody(req) {
+  async function parseJsonBody(req, maxBytes) {
     const method = req.method.toUpperCase();
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return {};
     const hasBody =
       req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined;
     if (!hasBody) return {};
-    const buf = await readBody(req);
+    const buf = await readBody(req, maxBytes);
     if (buf.length === 0) return {};
     const ct = String(req.headers['content-type'] || '').toLowerCase();
     if (!ct.includes('application/json')) {
@@ -281,7 +286,16 @@ export function createApp({ publicDir, logger, trustProxy } = {}) {
       'Cache-Control': ext === '.html' ? 'no-store' : 'no-cache',
       'Content-Length': stat.size,
     });
-    fs.createReadStream(real).pipe(res);
+    // CWE-754 — un stream sans gestionnaire « error » ferait crasher TOUT le process
+    // (uncaughtException, ex. EACCES entre le stat et le open) : on détruit la réponse
+    // proprement (les headers sont déjà partis) et on loggue côté serveur uniquement.
+    const stream = fs.createReadStream(real);
+    stream.on('error', (e) => {
+      try { if (logger && typeof logger.error === 'function') logger.error('stream statique', real, String((e && e.message) || e).slice(0, 200)); } catch { /* ignore */ }
+      try { res.destroy(); } catch { /* ignore */ }
+    });
+    res.on('error', () => { try { stream.destroy(); } catch { /* ignore */ } });
+    stream.pipe(res);
     return true;
   }
 
@@ -327,11 +341,13 @@ export function createApp({ publicDir, logger, trustProxy } = {}) {
           );
           return;
         }
-        const body = await parseJsonBody(req);
         for (const r of routes) {
           if (r.method !== req.method) continue;
           const m = r.regex.exec(pathname);
           if (!m) continue;
+          // le corps est lu APRÈS le match de route : le plafond est celui de la route
+          // (r.maxBody, défaut MAX_BODY_BYTES = 1 MiB)
+          const body = await parseJsonBody(req, r.maxBody || MAX_BODY_BYTES);
           const params = {};
           r.keys.forEach((k, i) => {
             try {
@@ -367,6 +383,7 @@ export function createApp({ publicDir, logger, trustProxy } = {}) {
           }
           return;
         }
+        req.resume(); // route inconnue : on draine le corps non lu avant le 404
         httpError(res, 404, 'not_found', 'route inconnue');
         return;
       }

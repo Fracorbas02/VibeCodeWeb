@@ -71,7 +71,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import crypto, { randomUUID } from 'node:crypto';
+import { isBlockedIp, safeLookup } from '../core/netguard.js'; // CWE-918 — même denylist que le pont MCP
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
 import { entryText, entryRole } from '../core/search.js';
 import {
@@ -230,15 +232,43 @@ function httpJson(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs
   });
 }
 
-/* Téléchargement brut (pièces jointes gateway) avec plafond 20 Mo */
+/* Origines de confiance EXPLICITES : les bases API des plateformes configurées par l'opérateur
+ * (VIBECODEWEB_*_API_BASE — en test, les mocks 127.0.0.1). Un téléchargement de pièce jointe vers
+ * l'une d'elles est autorisé tel quel (c'est la base où part déjà le token bot). Toute AUTRE
+ * URL est soumise à la denylist netguard (CWE-918). */
+const ALLOWED_FETCH_ORIGINS = new Set(
+  [
+    'VIBECODEWEB_TELEGRAM_API_BASE',
+    'VIBECODEWEB_DISCORD_API_BASE',
+    'VIBECODEWEB_SLACK_API_BASE',
+    'VIBECODEWEB_WHATSAPP_API_BASE',
+  ]
+    .map((k) => parseApiBase(process.env[k], ''))
+    .filter(Boolean)
+    .map((b) => new URL(b).origin)
+);
+
+/* Téléchargement brut (pièces jointes gateway) avec plafond 20 Mo.
+ * CWE-918 — comme le pont MCP (core/netguard.js, VULN-01) : hors origines configurées, une IP
+ * littérale interne est refusée AVANT la requête (Node ne passe pas les littéraux par lookup),
+ * et le hostname est résolu via safeLookup qui refuse toute IP interne (loopback, RFC1918,
+ * métadonnées cloud…) — aucune fuite du token bot vers une cible interne, pas de TOCTOU DNS. */
 function httpBuffer(urlStr, { headers = {}, timeoutMs = HTTP_TIMEOUT_MS, maxBytes = 20_000_000 } = {}) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(urlStr); } catch { reject(new Error('url invalide')); return; }
     if (u.protocol !== 'https:' && u.protocol !== 'http:') { reject(new Error('protocole non supporté')); return; }
+    const trustedOrigin = ALLOWED_FETCH_ORIGINS.has(u.origin);
+    if (!trustedOrigin) {
+      const hostLit = u.hostname.replace(/^\[(.*)\]$/, '$1'); // littéral [IPv6] → IPv6
+      if (net.isIP(hostLit) !== 0 && isBlockedIp(hostLit)) {
+        reject(new Error(`SSRF bloqué : l'hôte « ${u.hostname.slice(0, 120)} » est une adresse interne non autorisée`));
+        return;
+      }
+    }
     const mod = u.protocol === 'https:' ? https : http;
     const req = mod.request(
-      { method: 'GET', hostname: u.hostname, port: u.port || undefined, path: u.pathname + u.search, headers, timeout: timeoutMs },
+      { method: 'GET', hostname: u.hostname, port: u.port || undefined, path: u.pathname + u.search, headers, timeout: timeoutMs, lookup: trustedOrigin ? undefined : safeLookup },
       (res) => {
         const chunks = [];
         let size = 0;

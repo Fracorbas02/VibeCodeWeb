@@ -3,9 +3,28 @@
 // chargement (durcit les perms héritées d'une version antérieure du fichier sur disque).
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { sanitizeV9 } from './runopts.js'; // addendum v9 §48.5 — normalisation de settings.v9 (module pur, aucun cycle)
 
-export function createStore(dataDir) {
+// CWE-755 — JSON corrompu sur disque : JAMAIS de reset silencieux. Le fichier est renommé
+// (<file>.corrupt-<ts>, préservé pour forensic) + une erreur explicite est loguée, puis on
+// repart sur l'état vide (le prochain persist écrasera proprement). ENOENT = premier boot,
+// rien à logger.
+export function preserveCorruptJson(file, err, logger) {
+  try {
+    const bak = `${file}.corrupt-${Date.now()}`;
+    fs.renameSync(file, bak);
+    const msg = `store: ${path.basename(file)} illisible/corrompu (${err && err.code ? err.code : 'JSON invalide'}) — renommé en ${path.basename(bak)}, état reparti à vide`;
+    if (logger && typeof logger.error === 'function') logger.error(msg);
+    else console.error(`[store] ${msg}`);
+  } catch { /* renommage impossible : on logue au moins l'erreur d'origine */ 
+    const msg = `store: ${path.basename(file)} illisible/corrompu (${err && err.code ? err.code : 'JSON invalide'}) — état reparti à vide`;
+    if (logger && typeof logger.error === 'function') logger.error(msg);
+    else console.error(`[store] ${msg}`);
+  }
+}
+
+export function createStore(dataDir, logger = null) {
   fs.mkdirSync(dataDir, { recursive: true });
   const sessionsFile = path.join(dataDir, 'sessions.json');
   const teamsFile = path.join(dataDir, 'teams.json');
@@ -22,14 +41,16 @@ export function createStore(dataDir) {
       if (Array.isArray(raw)) return raw;
       if (raw && Array.isArray(raw[key])) return raw[key];
       return [];
-    } catch {
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') preserveCorruptJson(file, e, logger);
       return [];
     }
   }
 
-  // écriture atomique : fichier tmp (0600) + rename, puis chmod 0600 sur la cible
+  // écriture atomique : fichier tmp UNIQUE (0600) + rename, puis chmod 0600 sur la cible
+  // (tmp unique : deux instances partageant le dataDir ne s'entrelacent pas sur le même tmp)
   function persist(file, data) {
-    const tmp = `${file}.tmp`;
+    const tmp = `${file}.tmp-${randomUUID()}`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
     fs.chmodSync(tmp, 0o600); // 0600 même si l'umask est permissif
     fs.renameSync(tmp, file);
@@ -41,7 +62,8 @@ export function createStore(dataDir) {
     try {
       const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
       return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-    } catch {
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') preserveCorruptJson(file, e, logger);
       return {};
     }
   }

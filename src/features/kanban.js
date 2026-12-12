@@ -34,6 +34,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HttpError, RE_ID, wrap, auditCall, sendJson, dataDir } from './mcp.js';
+import { withLockSync } from '../core/lock.js';
 
 const STATUSES = ['todo', 'in_progress', 'blocked', 'done'];
 const MAX = { boards: 50, tasks: 2000, title: 200, description: 20_000, history: 500, name: 120 };
@@ -76,10 +77,17 @@ function createKanbanStore(ctx) {
 
   load();
 
-  // Le pont MCP (vcw_kanban_*) écrit data/kanban.json directement : chaque accès recharge
-  // depuis le disque (dernier écrivain gagne), la mémoire du process ne sert jamais de cache.
+  // Le pont MCP (vcw_kanban_*) écrit data/kanban.json directement (process séparé) : chaque accès
+  // recharge depuis le disque, la mémoire du process ne sert jamais de cache.
   function fresh() {
     load();
+  }
+
+  // M9 — chaque read-modify-write (fresh + mutation + persist) est exécuté sous un verrou
+  // fichier cross-process partagé avec le pont MCP : sinon une écriture du MCP entre notre
+  // fresh() et notre persist() serait écrasée (perte silencieuse, « dernier écrivain gagne »).
+  function withKanbanLock(fn) {
+    return withLockSync(file + '.lock', fn);
   }
 
   return {
@@ -96,21 +104,25 @@ function createKanbanStore(ctx) {
       return data.boards.find((b) => b && b.id === id) || null;
     },
     saveBoard(board) {
-      fresh();
-      const i = data.boards.findIndex((b) => b && b.id === board.id);
-      if (i >= 0) data.boards[i] = board;
-      else data.boards.push(board);
-      persist();
-      return board;
+      return withKanbanLock(() => {
+        fresh();
+        const i = data.boards.findIndex((b) => b && b.id === board.id);
+        if (i >= 0) data.boards[i] = board;
+        else data.boards.push(board);
+        persist();
+        return board;
+      });
     },
     removeBoard(id) {
-      fresh();
-      const i = data.boards.findIndex((b) => b && b.id === id);
-      if (i < 0) return false;
-      data.boards.splice(i, 1);
-      data.tasks = data.tasks.filter((t) => t && t.boardId !== id);
-      persist();
-      return true;
+      return withKanbanLock(() => {
+        fresh();
+        const i = data.boards.findIndex((b) => b && b.id === id);
+        if (i < 0) return false;
+        data.boards.splice(i, 1);
+        data.tasks = data.tasks.filter((t) => t && t.boardId !== id);
+        persist();
+        return true;
+      });
     },
     listTasks() {
       fresh();
@@ -121,20 +133,24 @@ function createKanbanStore(ctx) {
       return data.tasks.find((t) => t && t.id === id) || null;
     },
     saveTask(task) {
-      fresh();
-      const i = data.tasks.findIndex((t) => t && t.id === task.id);
-      if (i >= 0) data.tasks[i] = task;
-      else data.tasks.push(task);
-      persist();
-      return task;
+      return withKanbanLock(() => {
+        fresh();
+        const i = data.tasks.findIndex((t) => t && t.id === task.id);
+        if (i >= 0) data.tasks[i] = task;
+        else data.tasks.push(task);
+        persist();
+        return task;
+      });
     },
     removeTask(id) {
-      fresh();
-      const i = data.tasks.findIndex((t) => t && t.id === id);
-      if (i < 0) return false;
-      data.tasks.splice(i, 1);
-      persist();
-      return true;
+      return withKanbanLock(() => {
+        fresh();
+        const i = data.tasks.findIndex((t) => t && t.id === id);
+        if (i < 0) return false;
+        data.tasks.splice(i, 1);
+        persist();
+        return true;
+      });
     },
   };
 }

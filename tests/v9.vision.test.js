@@ -46,7 +46,12 @@ async function bootServer(base, port, extraEnv) {
     if (srv.exitCode !== null) throw new Error('serveur de test mort au démarrage (exit ' + srv.exitCode + ')');
     try {
       const r = await fetch(`http://127.0.0.1:${port}/api/health`);
-      if (r.ok) return { srv, port };
+      if (r.ok) {
+        // M14 — ownership : /api/health est PUBLIQUE (un serveur orphelin y répond 200 aussi) ;
+        // /api/meta avec NOTRE token ne répond 200 que sur le serveur lancé par ce test
+        const m = await fetch(`http://127.0.0.1:${port}/api/meta`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+        if (m.status === 200) return { srv, port };
+      }
     } catch { /* pas encore prêt ou port pris par un autre process */ }
     if (Date.now() - t0 > 8000) {
       try { srv.kill('SIGKILL'); } catch { /* ignore */ }

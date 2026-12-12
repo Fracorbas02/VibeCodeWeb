@@ -43,7 +43,17 @@ for (const dir of [config.dataDir, config.runsDir]) {
 
 const logger = createLogger(config.dataDir);
 
-const store = createStore(config.dataDir);
+// CWE-754 — aucun crash process sur erreur non catchée : on loggue la stack côté serveur
+// (jamais renvoyée au client) et le process continue de servir. Les streams de fichiers
+// sont en plus protégés individuellement (httpd.js serveStatic, route files ci-dessous).
+process.on('unhandledRejection', (err) => {
+  logger.error('unhandledRejection', err && err.stack ? err.stack : String(err));
+});
+process.on('uncaughtException', (err) => {
+  logger.error('uncaughtException', err && err.stack ? err.stack : String(err));
+});
+
+const store = createStore(config.dataDir, logger);
 
 // addendum v7 §16.1.1 — runs fantômes au boot : les process fils meurent avec le serveur,
 // les activeRunId persistés deviennent fantômes (UI bloquée « run en cours » impossible à stopper)
@@ -82,6 +92,11 @@ const RE_MISTRAL_AGENT_ID = /^ag_[A-Za-z0-9_-]+$/; // addendum v3 §12.4
 const MUTANTS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const APPROVAL_POLICIES = ['ask', 'accept-edits', 'smart-approve', 'auto-approve'];
 const MAX_TEXT_LEN = 100_000;
+// Plafonds de body PAR ROUTE (défaut 1 MiB dans httpd.js) — rehaussés explicitement pour les
+// routes à gros payload, sinon la feature est inopérante (ex. images base64, restore de backup) :
+const MAX_BODY_MESSAGES = 84 * 1024 * 1024; // 8 images × 10 MiB encodés (MAX_IMAGES_PER_MSG × MAX_IMAGE_B64_LEN) + marge JSON
+const MAX_BODY_IMPORT = 4 * 1024 * 1024; // import de session : entries plafonnées à 2 Mo sérialisées côté handler
+const MAX_BODY_ATTACH = 2 * 1024 * 1024; // pièce jointe session : 400 000 car. + marge d'échappement JSON
 
 // addendum §11.4 — defaults effectifs = settings persistées (data/settings.json) sinon config
 function effectiveDefaults() {
@@ -110,7 +125,7 @@ function api(method, pattern, handler, opts = {}) {
       return httpError(res, 403, 'forbidden', 'header X-Requested-With: vibecodeweb requis');
     }
     return handler(ctx);
-  });
+  }, { maxBody: opts.maxBody });
 }
 
 function stripEntries(s) {
@@ -334,7 +349,9 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
       try {
         fs.mkdirSync(ctxDir, { recursive: true });
       } catch (err) {
-        return httpError(res, 500, 'internal', `création du contexte profil impossible: ${err.message}`);
+        // CWE-209 — détail (chemin absolu) loggué côté serveur, message générique au client
+        logger.error('création contexte profil impossible', String((err && err.message) || err).slice(0, 200));
+        return httpError(res, 500, 'internal', 'création du contexte profil impossible');
       }
       w = checkWorkdir(ctxDir);
       if (w.error) return httpError(res, 400, 'bad_request', w.error);
@@ -354,7 +371,8 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
         try {
           fs.mkdirSync(ctxDir, { recursive: true });
         } catch (err) {
-          return httpError(res, 500, 'internal', `création du contexte profil impossible: ${err.message}`);
+          logger.error('création contexte profil impossible', String((err && err.message) || err).slice(0, 200));
+          return httpError(res, 500, 'internal', 'création du contexte profil impossible');
         }
         w = checkWorkdir(ctxDir);
       } else {
@@ -364,7 +382,8 @@ api('POST', '/api/sessions', ({ res, body, ip }) => {
         try {
           fs.mkdirSync(agentDir, { recursive: true });
         } catch (err) {
-          return httpError(res, 500, 'internal', `création du workdir agent impossible: ${err.message}`);
+          logger.error('création workdir agent impossible', String((err && err.message) || err).slice(0, 200));
+          return httpError(res, 500, 'internal', 'création du workdir agent impossible');
         }
         w = checkWorkdir(agentDir);
       }
@@ -520,7 +539,7 @@ api('POST', '/api/sessions/import', ({ res, body, ip }) => {
   store.insertSession(session);
   audit(ip, 'session.import', session.id, `kind:${kind},entries:${entries.length}`);
   sendJson(res, 201, { session });
-});
+}, { maxBody: MAX_BODY_IMPORT });
 
 // addendum v8 §31 — fork d'une session (façon Hermes) : copie complète (transcript inclus) dans une
 // NOUVELLE session, vibeSessionId remis à zéro (le prochain run repart à neuf côté vibe avec le
@@ -618,6 +637,7 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
   }
   if (text.length > MAX_TEXT_LEN) return httpError(res, 400, 'bad_request', 'text trop long');
   let images = [];
+  const prepared = []; // images validées mais PAS encore écrites sur disque
   if (rawImages.length) {
     if (s.kind === 'mistral') {
       return httpError(res, 400, 'bad_request', 'images non supportées en session managée (mistral) — session vibe uniquement');
@@ -626,6 +646,7 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
       return httpError(res, 400, 'bad_request', `trop d'images (max ${MAX_IMAGES_PER_MSG} par message)`);
     }
     const workdirReal = fs.realpathSync(s.workdir);
+    // 1re passe : validation de TOUT le lot (aucune écriture partielle sur 400/413)
     for (const im of rawImages) {
       const name = im && typeof im.name === 'string' ? im.name : '';
       const mimeType = im && typeof im.mimeType === 'string' ? im.mimeType : '';
@@ -636,7 +657,10 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
       if (!allowedExt || !allowedExt.includes(ext)) {
         return httpError(res, 400, 'bad_request', `image: mimeType ${mimeType || '?'} incompatible avec l'extension ${ext || '?'}`);
       }
-      if (dataBase64.length > MAX_IMAGE_B64_LEN || !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64) || dataBase64.length % 4 !== 0) {
+      if (dataBase64.length > MAX_IMAGE_B64_LEN) {
+        return httpError(res, 413, 'too_large', `image trop lourde (max ${MAX_IMAGE_B64_LEN} octets encodés base64)`);
+      }
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64) || dataBase64.length % 4 !== 0) {
         return httpError(res, 400, 'bad_request', 'image: dataBase64 invalide');
       }
       const buf = Buffer.from(dataBase64, 'base64');
@@ -644,10 +668,7 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
       const file = path.join(workdirReal, name);
       const real = fs.realpathSync(path.dirname(file)) + path.sep + name;
       if (!real.startsWith(workdirReal + path.sep)) return httpError(res, 403, 'forbidden', 'hors workdir');
-      const tmp = file + '.tmp-' + crypto.randomUUID();
-      fs.writeFileSync(tmp, buf, { mode: 0o600 });
-      fs.renameSync(tmp, file);
-      try { fs.chmodSync(file, 0o600); } catch { /* best-effort */ }
+      prepared.push({ name, mimeType, dataBase64, buf, file });
       images.push({ name, mimeType, dataBase64 });
     }
   }
@@ -661,8 +682,24 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
   // addendum v3 §12.4 — dispatch selon le kind de la session
   const isMistral = s.kind === 'mistral';
   const active = isMistral ? mistral.hasActiveRun(s) : vibe.hasActiveRun(s);
+  // 409 AVANT toute écriture disque : une requête refusée ne doit laisser aucun fichier orphelin
   if (active || vibe.hasActiveRun(s)) {
     return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
+  }
+  // 2e passe : écriture des images validées (atomique tmp+rename 0600) ; en cas d'erreur
+  // d'écriture on nettoie ce qui a déjà été écrit (pas de fichier partiel)
+  const written = [];
+  try {
+    for (const p of prepared) {
+      const tmp = p.file + '.tmp-' + crypto.randomUUID();
+      fs.writeFileSync(tmp, p.buf, { mode: 0o600 });
+      fs.renameSync(tmp, p.file);
+      try { fs.chmodSync(p.file, 0o600); } catch { /* best-effort */ }
+      written.push(p.file);
+    }
+  } catch (err) {
+    for (const f of written) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+    throw err; // 500 via httpd — aucun run lancé, aucun fichier laissé
   }
   let runId;
   try {
@@ -670,8 +707,12 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
     runId = isMistral ? mistral.startRun(s, text, { ip }) : await vibe.startRun(s, text, { ip, images });
   } catch (err) {
     if (err && err.code === 'conflict') {
+      // course : startRun a détecté un run actif entre-temps → on nettoie les images écrites
+      for (const f of written) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
       return httpError(res, 409, 'conflict', 'un run est déjà actif sur cette session');
     }
+    // autre erreur après écriture des images : le run n'a pas démarré, on nettoie aussi
+    for (const f of written) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
     throw err; // HttpError duck-typée (ex. 503 no_mistral_key) → gérée par httpd
   }
   // v9 vision — annote l'entrée user (si déjà pushée) avec les images, pour les vignettes dans l'UI
@@ -686,7 +727,7 @@ api('POST', '/api/sessions/:id/messages', async ({ res, params, body, ip }) => {
   }
   audit(ip, 'message.send', s.id, `accepted:${runId}` + (images.length ? `+${images.length}img` : ''));
   sendJson(res, 202, { runId });
-});
+}, { maxBody: MAX_BODY_MESSAGES });
 
 // v9 vision — sert une image jointe d'une session (vignettes dans le transcript) : workdir uniquement,
 // extensions image uniquement, taille plafonnée, jamais de contenu loggué.
@@ -716,7 +757,15 @@ api('GET', '/api/sessions/:id/files/:name', ({ res, params }) => {
   try { st = fs.statSync(real); } catch { return httpError(res, 404, 'not_found', 'fichier absent'); }
   if (!st.isFile() || st.size > MAX_IMAGE_B64_LEN) return httpError(res, 404, 'not_found', 'fichier absent ou trop gros');
   res.writeHead(200, { 'Content-Type': ct, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' });
-  fs.createReadStream(real).pipe(res);
+  // CWE-754 — stream protégé : une erreur E/S (fichier supprimé/illisible entre le stat et le
+  // open) ne doit JAMAIS crasher le process (uncaughtException) → on détruit la réponse.
+  const stream = fs.createReadStream(real);
+  stream.on('error', (e) => {
+    logger.error('stream fichier session', real, String((e && e.message) || e).slice(0, 200));
+    try { res.destroy(); } catch { /* ignore */ }
+  });
+  res.on('error', () => { try { stream.destroy(); } catch { /* ignore */ } });
+  stream.pipe(res);
 });
 
 api('POST', '/api/sessions/:id/stop', ({ res, params, ip }) => {
@@ -801,13 +850,15 @@ api('POST', '/api/sessions/:id/attachments', ({ res, params, body, ip }) => {
     fs.chmodSync(targetAbs, 0o600);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch { /* tmp absent : rien à nettoyer */ }
-    return httpError(res, 500, 'internal', `écriture impossible: ${String(err.message).slice(0, 120)}`);
+    // CWE-209 — détail de l'erreur système (chemin) loggué côté serveur uniquement
+    logger.error('écriture pièce jointe impossible', String((err && err.message) || err).slice(0, 200));
+    return httpError(res, 500, 'internal', 'écriture de la pièce jointe impossible');
   }
   const size = fs.statSync(targetAbs).size;
   const realPath = fs.realpathSync(targetAbs);
   audit(ip, 'session.attachment', `${s.id}:${name}`, `size:${size}`); // JAMAIS le contenu
   sendJson(res, 200, { file: { name, size, path: realPath } });
-});
+}, { maxBody: MAX_BODY_ATTACH });
 
 // Liste les subagents (sessions filles vibe) d'une session + leurs dernières entrées journal
 api('GET', '/api/sessions/:id/subagents', ({ res, params, query }) => {

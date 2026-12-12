@@ -399,6 +399,7 @@ export function register(ctx) {
   }));
 
   // POST /api/backup/restore — réécrit les fichiers (atomique 0600) + upsert le store en mémoire
+  // maxBody rehaussé : un vrai bundle (transcripts) dépasse le plafond par défaut de 1 MiB
   ctx.app.post('/api/backup/restore', wrap(ctx, 'POST', '/api/backup/restore', async (c) => {
     const v = validateBundle(c.body, ctx); // H1 : revalidation complète (workdir sandbox, ids, existence)
     const dir = dataDir(ctx);
@@ -463,5 +464,5 @@ export function register(ctx) {
       // un redémarrage du serveur est conseillé pour prendre tout le bundle en compte
       restartRequired: true,
     });
-  }));
+  }), { maxBody: 64 * 1024 * 1024 }); // bundle de backup : 64 MiB max
 }

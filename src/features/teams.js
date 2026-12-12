@@ -378,12 +378,33 @@ export function buildPrompt(team, label, roster) {
 
 /* ================= Routes + orchestration ================= */
 
+// H5 — stopRun vit dans le closure de register() ; on l'expose pour stopAndDeleteTeam (utilisé
+// aussi par projects.js, qui supprime les équipes liées à un projet supprimé).
+let stopRunFn = null;
+
+// H5 — suppression sûre d'une équipe : marque l'objet supprimé (les persistTeam du run en cours
+// ne la ressuscitent pas — plus d'équipe « zombie » après DELETE mid-run), stoppe le run actif,
+// puis supprime du store.
+export function stopAndDeleteTeam(store, team) {
+  if (!team) return;
+  team.__deleted = true;
+  try { if (stopRunFn) stopRunFn(team); } catch { /* ignore */ }
+  store.deleteTeam(team.id);
+}
+
 export function register(ctx) {
   const { app, config, store, logger } = ctx;
   const hub = createTeamHub(logger);
   const runs = new Map(); // runId -> { stopRequested, child }
 
   const hasActiveRun = (team) => Boolean(team && team.activeRunId && runs.has(team.activeRunId));
+
+  // H5 — ne persiste une équipe que si elle existe encore dans le store : une équipe supprimée
+  // pendant un run ne doit pas réapparaître via les saveTeam du run (finally / étapes).
+  function persistTeam(team) {
+    if (!team || team.__deleted || !store.getTeam(team.id)) return;
+    store.saveTeam(team);
+  }
 
   function getTeamOrError(params, res) {
     const id = params.id;
@@ -404,6 +425,7 @@ export function register(ctx) {
     } catch { /* ignore */ }
     return true;
   }
+  stopRunFn = stopRun;
 
   /* ---------- Membre vibe : spawn CLI ---------- */
   function runVibeMember(team, member, prompt, run, runId, memberIndex) {
@@ -567,7 +589,7 @@ export function register(ctx) {
       }
       team.pendingMentions = [];
       team.updatedAt = new Date().toISOString();
-      store.saveTeam(team);
+      persistTeam(team);
     }
     let rr = 0; // index round-robin (membre suivant)
     if (!run.spoken) run.spoken = new Set(); // §39 — membres ayant déjà parlé pendant ce run (anti ping multiple)
@@ -608,7 +630,7 @@ export function register(ctx) {
       };
       team.transcript.push(entry);
       team.updatedAt = new Date().toISOString();
-      store.saveTeam(team); // persist à chaque étape
+      persistTeam(team); // persist à chaque étape
       hub.broadcast(team.id, 'team-entry', entry);
       // la réponse mentionne peut-être un membre → il parlera en priorité au prochain tour
       queueMentions(run, team, text);
@@ -633,7 +655,7 @@ export function register(ctx) {
     team.status = 'running';
     team.activeRunId = runId;
     team.updatedAt = new Date().toISOString();
-    store.saveTeam(team);
+    persistTeam(team);
     hub.broadcast(team.id, 'status', { runId, state: 'running' });
     auditCall(ctx, ip, 'team.run', `${team.id}/${runId}`, 'started');
     void (async () => {
@@ -653,7 +675,7 @@ export function register(ctx) {
         team.activeRunId = null;
         team.status = state;
         team.updatedAt = new Date().toISOString();
-        store.saveTeam(team);
+        persistTeam(team);
         hub.broadcast(team.id, 'status', { runId, state });
         auditCall(ctx, ip, 'team.run.finish', `${team.id}/${runId}`, state);
       }
@@ -696,7 +718,7 @@ export function register(ctx) {
       createdAt: now,
       updatedAt: now,
     };
-    store.saveTeam(team);
+    store.saveTeam(team); // création : insert direct (persistTeam ne servirait qu'aux mises à jour d'équipes existantes)
     auditCall(ctx, ip, 'team.create', team.id, `members:${team.members.length}`);
     sendJson(res, 201, { team });
   }));
@@ -707,12 +729,12 @@ export function register(ctx) {
     sendJson(c.res, 200, { team });
   }));
 
-  // DELETE /api/teams/:id
+  // DELETE /api/teams/:id — H5 : stopAndDeleteTeam marque la team supprimée (le run en cours ne
+  // la ressuscite pas via ses persistTeam) + stoppe le run actif + supprime du store
   app.delete('/api/teams/:id', wrap(ctx, 'DELETE', '/api/teams/:id', async (c) => {
     const { res, params, ip } = c;
     const team = getTeamOrError(params, res);
-    stopRun(team); // tue le run actif s'il y en a un
-    store.deleteTeam(team.id);
+    stopAndDeleteTeam(store, team);
     auditCall(ctx, ip, 'team.delete', team.id, 'ok');
     sendJson(res, 200, { ok: true });
   }));
@@ -801,6 +823,7 @@ export function register(ctx) {
   }
 
   // POST /api/teams/:id/messages → body { text, attachments?: [{name, content}] } : ajoute une entrée
+  // (maxBody rehaussé : 4 PJ × 400 000 car. + texte 20 000 car. peuvent dépasser le défaut 1 MiB)
   // « Vous » au transcript (diffusée en SSE comme les autres) puis relance l'équipe si aucun run
   // n'est actif — permet de piloter/réorienter une conversation d'équipe comme un chat, pas seulement
   // « Lancer/Stop ». Si un run est déjà actif, l'entrée est simplement lue par les membres à leur
@@ -852,13 +875,13 @@ export function register(ctx) {
     }
     team.transcript.push(entry);
     team.updatedAt = new Date().toISOString();
-    store.saveTeam(team);
+    persistTeam(team);
     hub.broadcast(team.id, 'team-entry', entry);
     auditCall(ctx, ip, 'team.message', team.id, `len:${entry.text.length}`); // jamais de contenu
     let runId = null;
     if (!hasActiveRun(team)) runId = startTeamRun(team, ip);
     sendJson(res, 202, { ok: true, started: Boolean(runId), runId });
-  }));
+  }), { maxBody: 4 * 1024 * 1024 }); // 4 PJ × 400 000 car. + texte 20 000 car. peuvent dépasser 1 MiB
 
   // GET /api/teams/:id/stream → SSE hello/team-entry/team-member-start/team-member-end/team-member-entry/status + heartbeat
   app.get('/api/teams/:id/stream', wrap(ctx, 'GET', '/api/teams/:id/stream', async (c) => {

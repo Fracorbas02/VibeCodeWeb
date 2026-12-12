@@ -49,6 +49,7 @@ import {
   sendJson,
   parseToml,
 } from './mcp.js';
+import { stopAndDeleteTeam } from './teams.js'; // H5 — stoppe le run actif avant suppression d'une équipe liée
 
 const RE_PROJECT_NAME = /^[\p{L}\p{N}_ .-]{1,80}$/u;
 const CONV_TYPES = ['default', 'agent', 'team'];
@@ -530,8 +531,10 @@ export function register(ctx) {
     const { res, ip } = c;
     const index = getProjectOrError(ctx, c.params.id);
     const dir = projectDir(ctx, index.id);
+    // H5 — les équipes liées sont supprimées via stopAndDeleteTeam : leur run actif est stoppé
+    // et marqué supprimé (pas de run orphelin ni d'équipe « zombie » ressuscitée par le run)
     for (const t of store.listTeams()) {
-      if (t && t.projectId === index.id) store.deleteTeam(t.id);
+      if (t && t.projectId === index.id) stopAndDeleteTeam(store, t);
     }
     fs.rmSync(dir, { recursive: true, force: true });
     store.deleteProject(index.id);
